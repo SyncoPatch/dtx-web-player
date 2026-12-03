@@ -6,6 +6,7 @@
 //   division,                         // ticks per quarter note
 //   bars: [{ ticks, notes: [{ tick, ch }] }],  // tick is relative to the bar
 //   tempos: [{ bar, tick, bpm }],     // sorted; the first one is the start tempo
+//   level, genre,                     // optional: #DLEVEL / #GENRE
 // }
 // options.wavs: Map<channel, file> of the sound played by each drum channel.
 // options.kitVolume: 0-100 volume of those sounds (default 100).
@@ -106,8 +107,10 @@ export function writeDtx(model, tempoMap = model.tempos, { wavs = new Map(), kit
     `#TITLE: ${headerValue(model.title)}`,
     `#ARTIST: ${headerValue(model.artist)}`,
     `#BPM: ${tempos[0].bpm}`,
-    '',
   ];
+  if (model.level != null && Number.isFinite(+model.level)) lines.push(`#DLEVEL: ${+model.level}`);
+  if (headerValue(model.genre)) lines.push(`#GENRE: ${headerValue(model.genre)}`);
+  lines.push('');
   for (const [ch, file] of wavs) {
     const id = base36(wavIds.get(ch));
     lines.push(`#WAV${id}: ${headerValue(file)}`);

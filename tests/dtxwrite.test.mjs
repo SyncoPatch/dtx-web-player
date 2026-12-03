@@ -81,3 +81,15 @@ test('rejects positions outside their measure', () => {
   assert.throws(() => writeDtx(m2, m2.tempos, { wavs: KIT, bgm: { file: 'x', bar: 5, tick: 0 } }), /recording position/);
   assert.throws(() => writeDtx(model({ bars: [] })), /no measures/);
 });
+
+test('level and genre are written as #DLEVEL / #GENRE when set', () => {
+  const withMeta = writeDtx(model({ level: 3.25, genre: 'Pop; Rock' }), undefined, { wavs: KIT });
+  const d = parseDTX(withMeta);
+  assert.equal(d.level, 3.25);
+  assert.equal(d.genre, 'Pop； Rock');
+  const zero = parseDTX(writeDtx(model({ level: 0 }), undefined, { wavs: KIT }));
+  assert.equal(zero.level, 0);
+  const plain = writeDtx(model(), undefined, { wavs: KIT });
+  assert.doesNotMatch(plain, /#DLEVEL|#GENRE/);
+  assert.equal(parseDTX(plain).level, null);
+});
