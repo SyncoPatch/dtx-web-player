@@ -471,6 +471,8 @@ export function fromModel(model, wavs = new Map()) {
     `#ARTIST: ${model.artist || ''}`,
     `#BPM: ${fmtBpm(startBpm)}`,
   ];
+  if (model.level != null) headers.push(`#DLEVEL: ${model.level}`);
+  if (model.genre) headers.push(`#GENRE: ${model.genre}`);
   const wavVal = new Map();
   let idx = 1;
   for (const [ch, file] of wavs) {
@@ -544,7 +546,41 @@ export function toModel(doc, baseModel = {}) {
     if (prev && prev.bar === t.bar && prev.tick === t.tick) dedup[dedup.length - 1] = t;
     else dedup.push(t);
   }
-  return { ...baseModel, title, artist, division, bars, tempos: dedup };
+  const out = { ...baseModel, title, artist, division, bars, tempos: dedup };
+  const lvRaw = getHeader(doc, 'DLEVEL') ?? getHeader(doc, 'PLAYLEVEL');
+  const level = lvRaw == null ? NaN : parseFloat(lvRaw);
+  if (Number.isNaN(level)) delete out.level; else out.level = level;
+  const genre = getHeader(doc, 'GENRE');
+  if (genre) out.genre = genre; else delete out.genre;
+  return out;
+}
+
+// ---- bar mapping (measure inserts/deletes against the stored model) ----
+
+// barSource[m] is the stored model's bar index that measure m came from, or
+// -1 for an inserted measure. Returns Map(original index -> new index); a
+// deleted bar has no entry.
+export function remapBarIndices(barSource) {
+  const map = new Map();
+  (barSource || []).forEach((orig, m) => { if (orig >= 0 && !map.has(orig)) map.set(orig, m); });
+  return map;
+}
+
+const isIdentity = (src, count) => src.length === count && src.every((v, i) => v === i);
+
+// After the document has been saved as the new model, its measures are the
+// model's bars: barSource becomes 0..n-1.
+export function resetBarSource(doc) {
+  const n = Math.max(1, measureCount(doc));
+  return { ...doc, barSource: Array.from({ length: n }, (_, i) => i) };
+}
+
+// Re-express a (history) document's barSource against the just-saved bars:
+// saved is the saved document's barSource (same original indexing).
+export function rebaseBarSource(doc, saved) {
+  if (!doc.barSource) return doc;
+  const map = remapBarIndices(saved);
+  return { ...doc, barSource: doc.barSource.map((o) => (o >= 0 ? map.get(o) ?? -1 : -1)) };
 }
 
 // Adjust auto-aligned barTimes after measure insertions/deletions while
@@ -553,9 +589,7 @@ export function remapBarTimes(barTimes, doc) {
   if (!barTimes?.length || !doc.barSource) return barTimes;
   const origCount = barTimes.length - 1;
   const count = Math.max(1, measureCount(doc));
-  if (doc.barSource.length === origCount && doc.barSource.every((v, i) => v === i)) {
-    return barTimes;
-  }
+  if (count === origCount && isIdentity(doc.barSource, origCount)) return barTimes;
   const t = timing(doc);
   const out = [barTimes[0]];
   for (let m = 0; m < count; m++) {
