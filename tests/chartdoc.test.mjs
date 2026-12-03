@@ -7,6 +7,7 @@ import {
   getHeader, setHeader, commonWav, frac, measureCount, extend,
   toFrac, insertMeasures, deleteMeasures, setMeasureLength, eventsPastLength, lengthRunEnd,
   setBpm, removeBpm, bpmEventAt, wavUsage, setEventsVal,
+  fromModel, toModel, remapBarTimes, remapBarIndices, resetBarSource, rebaseBarSource,
 } from '../js/chartdoc.js';
 
 // Same timeline: chips (time, channel, sound), bars, tempo changes.
@@ -228,4 +229,118 @@ test('sound usage and changing a note’s sound', () => {
   doc = setEventsVal(doc, doc.events.filter((e) => e.ch === 0x11), '02');
   assert.match(toDtx(doc), /#00011: 0202/);
   assert.deepEqual([...wavUsage(doc)].sort(), [['01', 1], ['02', 3]]);
+});
+
+test('fromModel / toModel round trip and remapBarTimes preserves untouched measures', () => {
+  const model = {
+    title: 'GP Song',
+    artist: 'Tester',
+    division: 960,
+    bars: [
+      { ticks: 3840, notes: [{ tick: 0, ch: 0x13 }, { tick: 960, ch: 0x12 }] },
+      { ticks: 2880, notes: [{ tick: 0, ch: 0x11 }, { tick: 1920, ch: 0x12 }] },
+      { ticks: 3840, notes: [{ tick: 0, ch: 0x16 }] },
+    ],
+    tempos: [
+      { bar: 0, tick: 0, bpm: 120 },
+      { bar: 1, tick: 0, bpm: 150 },
+    ],
+  };
+  const wavs = new Map([[0x11, 'hh.wav'], [0x12, 'sd.wav'], [0x13, 'bd.wav'], [0x16, 'cy.wav']]);
+  let doc = fromModel(model, wavs);
+  assert.deepEqual(doc.lens, [1, 0.75, 1]);
+  assert.deepEqual(doc.barSource, [0, 1, 2]);
+  const rt = toModel(doc, model);
+  assert.equal(rt.title, 'GP Song');
+  assert.equal(rt.artist, 'Tester');
+  assert.deepEqual(rt.bars, model.bars);
+  assert.deepEqual(rt.tempos, model.tempos);
+
+  // Auto-aligned barTimes: untouched measures keep their exact durations across insert/delete.
+  const barTimes = [0.5, 2.55, 3.75, 5.75];
+  assert.equal(remapBarTimes(barTimes, doc), barTimes);
+  doc = insertMeasures(doc, 1, 1);
+  doc = deleteMeasures(doc, 2, 1); // removes original bar 1
+  const remapped = remapBarTimes(barTimes, doc);
+  assert.equal(remapped.length, 4);
+  near(remapped[0], 0.5, 'intro preserved');
+  near(remapped[1] - remapped[0], 2.05, 'bar 0 duration preserved');
+  near(remapped[3] - remapped[2], 2.0, 'bar 2 duration preserved');
+});
+
+const GP_MODEL = () => ({
+  title: 'GP Song',
+  artist: 'Tester',
+  division: 960,
+  bars: [
+    { ticks: 3840, notes: [{ tick: 0, ch: 0x13 }] },
+    { ticks: 3840, notes: [{ tick: 0, ch: 0x12 }] },
+    { ticks: 3840, notes: [{ tick: 0, ch: 0x11 }] },
+  ],
+  tempos: [{ bar: 0, tick: 0, bpm: 120 }],
+});
+
+test('remapBarTimes: measures added at the end are not an identity', () => {
+  const barTimes = [0, 2, 4, 6];
+  const doc = extend(fromModel(GP_MODEL()), 4); // barSource still [0, 1, 2]
+  assert.equal(measureCount(doc), 4);
+  const out = remapBarTimes(barTimes, doc);
+  assert.notEqual(out, barTimes);
+  assert.equal(out.length, 5);
+  assert.deepEqual(out.slice(0, 4), barTimes);
+  near(out[4] - out[3], 2, 'new measure timed by its tempo');
+});
+
+test('a second save does not shift barTimes again (barSource reset)', () => {
+  const barTimes = [0.5, 2.5, 4.7, 6.6]; // aligned: 2.0, 2.2, 1.9
+  // First edit: insert a measure before bar 1, then "save".
+  let doc = insertMeasures(fromModel(GP_MODEL()), 1, 1);
+  assert.deepEqual(doc.barSource, [0, -1, 1, 2]);
+  const saved1 = remapBarTimes(barTimes, doc);
+  assert.equal(saved1.length, 5);
+  near(saved1[3] - saved1[2], 2.2, 'bar 1 moved to measure 2');
+  doc = resetBarSource(doc);
+  assert.deepEqual(doc.barSource, [0, 1, 2, 3]);
+  // Saving again with no structural change keeps the times as they are.
+  assert.equal(remapBarTimes(saved1, doc), saved1);
+  // A further delete is applied once, against the saved times.
+  doc = deleteMeasures(doc, 0, 1);
+  const saved2 = remapBarTimes(saved1, doc);
+  assert.equal(saved2.length, 4);
+  near(saved2[2] - saved2[1], 2.2, 'old bar 1 keeps its duration');
+  near(saved2[3] - saved2[2], 1.9, 'old bar 2 keeps its duration');
+});
+
+test('remapBarIndices and rebaseBarSource follow inserts and deletes', () => {
+  const map = remapBarIndices([0, -1, 2, 3]); // bar 1 deleted, one inserted
+  assert.deepEqual([...map], [[0, 0], [2, 2], [3, 3]]);
+  assert.equal(map.has(1), false);
+  // An undo snapshot from before the save is re-indexed against it.
+  const before = { barSource: [0, 1, 2, 3] };
+  assert.deepEqual(rebaseBarSource(before, [0, -1, 2, 3]).barSource, [0, -1, 2, 3]);
+  assert.deepEqual(rebaseBarSource(before, [1, 2, 3]).barSource, [-1, 0, 1, 2]);
+});
+
+test('#DLEVEL and #GENRE survive fromModel / toModel', () => {
+  const model = { ...GP_MODEL(), level: 4.5, genre: 'Rock' };
+  const doc = fromModel(model);
+  assert.equal(getHeader(doc, 'DLEVEL'), '4.5');
+  assert.equal(getHeader(doc, 'GENRE'), 'Rock');
+  const h = parseDTX(toDtx(doc), { headersOnly: true });
+  assert.equal(h.level, 4.5);
+  assert.equal(h.genre, 'Rock');
+  const back = toModel(doc, model);
+  assert.equal(back.level, 4.5);
+  assert.equal(back.genre, 'Rock');
+  // Edited in the chart properties, then removed.
+  const edited = toModel(setHeader(setHeader(doc, 'DLEVEL', '6'), 'GENRE', 'Metal'), model);
+  assert.equal(edited.level, 6);
+  assert.equal(edited.genre, 'Metal');
+  const cleared = toModel(setHeader(setHeader(doc, 'DLEVEL', null), 'GENRE', null), model);
+  assert.equal('level' in cleared, false);
+  assert.equal('genre' in cleared, false);
+  // No level or genre: no headers.
+  const plain = fromModel(GP_MODEL());
+  assert.equal(getHeader(plain, 'DLEVEL'), null);
+  assert.equal(getHeader(plain, 'GENRE'), null);
 });

@@ -33,7 +33,7 @@ jobs:
           publish_branch: gh-pages
           # Preserve pr-preview/ subfolders created by open PRs
           keep_files: true
-          exclude_assets: '.github,serve.py,tests'
+          exclude_assets: '.github,serve.py,tests,.agents,.claudeignore,CLAUDE.md,GEMINI.md,docs,tools'
 
       # A preview update can push to gh-pages at the same moment; the push is
       # then rejected. Wait and publish again (it re-fetches gh-pages).
@@ -49,4 +49,4 @@ jobs:
           publish_dir: .
           publish_branch: gh-pages
           keep_files: true
-          exclude_assets: '.github,serve.py,tests'
+          exclude_assets: '.github,serve.py,tests,.agents,.claudeignore,CLAUDE.md,GEMINI.md,docs,tools'

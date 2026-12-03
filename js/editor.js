@@ -216,6 +216,15 @@ export class Editor {
 
   markSaved() { this.dirty = false; this.onChange?.(this); }
 
+  // Rewrite every undo / redo snapshot with fn and the current document with
+  // current (doc -> doc), e.g. to re-index measures against a just-saved
+  // model. Not an edit: dirty and the history stay as they are.
+  mapDocs(fn, current = fn) {
+    this.doc = current(this.doc);
+    for (const s of [...this.undoStack, ...this.redoStack]) s.doc = fn(s.doc);
+    this._timing = null;
+  }
+
   // Sound for a new note: the one used most on that type, then in the lane,
   // then the last one used, then the most common drum sound.
   valFor(ch) {

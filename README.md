@@ -126,8 +126,13 @@ aren't served from the offline cache; pass `--sw` to test offline mode.
   with the kit sounds, recording, stems and the original Guitar Pro file;
   re-imported, they become plain DTX songs (no re-alignment or foot editing).
 - **Chart editor** (a card's ⋯ menu → **Edit chart**, or **Edit** in the
-  player) — a DTXCreator-style grid with time running upward, for imported
-  DTX charts (editing Guitar Pro charts comes later).
+  player, or **New chart** in the library bar) — a DTXCreator-style grid with
+  time running upward, for both imported DTX charts and Guitar Pro charts
+  (editing a Guitar Pro chart updates its beat-domain model, so recording
+  alignment, shift, pins and stems keep working; **Convert to DTX…** in the
+  card menu detaches a Guitar Pro song into a plain DTX song for custom `#WAV`
+  editing). You can also **Duplicate** a chart from the card menu to create a
+  new difficulty.
   - **Pen** (P): click to place a note on the snap grid, click a note to remove it.
   - **Select** (V): click, shift-click or drag a box; drag notes to move them in
     time and across lanes; arrow keys nudge.

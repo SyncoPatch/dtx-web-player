@@ -22,8 +22,9 @@ import { assignFeet, kickKey, pedalKey, DEFAULT_FEET, CH_BD, CH_LBD, CH_LP } fro
 import { SoundBank } from './audio.js';
 import { ROLES, listModels, removeModel, installFromFiles, installFromUrl, opfsAvailable } from './models.js';
 import {
-  fromDtx, toDtx, frac, fracValue, lenOf, measureCount, lengthRunEnd, eventsPastLength, bpmEventAt,
-  getHeader, setHeader, setBpm, wavList, wavUsage, addWav,
+  fromDtx, toDtx, fromModel, toModel, remapBarTimes, remapBarIndices, resetBarSource, rebaseBarSource,
+  frac, fracValue, lenOf, measureCount,
+  lengthRunEnd, eventsPastLength, bpmEventAt, getHeader, setHeader, setBpm, wavList, wavUsage, addWav,
 } from './chartdoc.js';
 import { Editor, GRIDS } from './editor.js';
 
@@ -334,7 +335,9 @@ function importNotes(...notes) {
 // feet: foot-assignment options (feet.js) plus per-chart note edits,
 // { [chartPath]: { [key]: action } }. Off unless chosen at import or in
 // Settings, so songs imported before this feature stay as they were.
-const NO_FEET = { ...DEFAULT_FEET, kickSplit: false, hhClose: false, edits: {} };
+// manual: { [chartPath]: true } for charts saved from the editor, whose
+// feet are written in the model as the user left them (only note edits apply).
+const NO_FEET = { ...DEFAULT_FEET, kickSplit: false, hhClose: false, edits: {}, manual: {} };
 const NO_SYNC = { audio: null, kit: true, shiftMs: 0, barTimes: null, align: null, pins: [], feet: NO_FEET, stems: null };
 const NO_TIMING = { shiftMs: 0, barTimes: null, align: null, pins: [] };
 
@@ -342,10 +345,60 @@ function feetOf(sync) {
   return { ...NO_FEET, ...sync?.feet };
 }
 
+// Foot options for one chart: an editor-saved chart keeps its own feet, so
+// the automatic kick split and hi-hat closes don't rewrite them.
+function chartFeet(sync, path) {
+  const feet = feetOf(sync);
+  return feet.manual?.[path] ? { ...feet, kickSplit: false, hhClose: false } : feet;
+}
+
 // The chart model with feet assigned, for one chart of a song.
 function footedModel(model, sync, path) {
-  const feet = feetOf(sync);
+  const feet = chartFeet(sync, path);
   return assignFeet(model, feet, feet.edits[path] || {});
+}
+
+// The sync state an edited Guitar Pro chart saves (and Editor Play previews)
+// with: aligned measure times, pins and uncertain measures follow inserted /
+// deleted measures (barSource maps them to baseModel's bars), and the
+// chart's feet become manual, its note edits now baked into the model.
+function buildGpNextSync(baseSync, baseModel, doc, path) {
+  const sync = { ...NO_SYNC, ...baseSync };
+  if (sync.barTimes?.length === baseModel.bars.length + 1) sync.barTimes = remapBarTimes(sync.barTimes, doc);
+  if (doc.barSource) {
+    const map = remapBarIndices(doc.barSource);
+    sync.pins = (sync.pins || []).filter((p) => map.has(p.bar)).map((p) => ({ ...p, bar: map.get(p.bar) }));
+    if (sync.align) {
+      const uncertain = (sync.align.uncertain || []).filter((b) => map.has(b)).map((b) => map.get(b));
+      sync.align = { ...sync.align, uncertain };
+    }
+  }
+  const feet = feetOf(sync);
+  const edits = { ...feet.edits };
+  delete edits[path];
+  sync.feet = { ...feet, edits, manual: { ...feet.manual, [path]: true } };
+  return sync;
+}
+
+// .dtx files for every chart of a Guitar Pro song under a sync state.
+// models: Map(chart path -> model) overriding the stored model.json;
+// files: Map(path -> { path, origPath, blob }). Returns { put, delta }.
+async function gpChartPuts(song, files, sync, models) {
+  const put = [];
+  let delta = 0;
+  for (const d of song.dtxs) {
+    let model = models.get(d.path);
+    if (!model) {
+      const rec = d.model && files.get(d.model);
+      if (!rec) continue;
+      model = JSON.parse(await rec.blob.text());
+    }
+    const rec = files.get(d.path);
+    const blob = dtxBlob(gpChartText(model, sync, d.path));
+    put.push({ path: d.path, origPath: rec?.origPath || d.path, blob });
+    delta += blob.size - (rec?.blob.size || 0);
+  }
+  return { put, delta };
 }
 
 // DTX text for a Guitar Pro chart under a song's sync state: the score's own
@@ -1002,6 +1055,8 @@ $('btn-new-box').onclick = async () => {
   await renderSongList();
 };
 
+$('btn-new-chart').onclick = () => createNewChart();
+
 async function editBox(b) {
   const v = await askBox('Edit box', b);
   if (!v?.title) return;
@@ -1190,12 +1245,21 @@ function showCardMenu(btn, song) {
     const edit = document.createElement('button');
     edit.className = 'card-menu-item';
     edit.textContent = `Edit chart \u2014 ${name}`;
-    if (song.source === 'guitarpro') edit.title = 'Guitar Pro charts can\u2019t be edited yet';
     edit.onclick = () => {
       closeCardMenu();
       openEditor(song, d);
     };
     menu.append(edit);
+    if (song.source !== 'guitarpro') {
+      const dup = document.createElement('button');
+      dup.className = 'card-menu-item';
+      dup.textContent = `Duplicate \u2014 ${name}`;
+      dup.onclick = () => {
+        closeCardMenu();
+        duplicateChart(song, d);
+      };
+      menu.append(dup);
+    }
     const view = document.createElement('button');
     view.className = 'card-menu-item';
     view.textContent = `Chart image — ${name}`;
@@ -1212,6 +1276,16 @@ function showCardMenu(btn, song) {
       exportChartPdfFromLibrary(song, d);
     };
     menu.append(item);
+  }
+  if (song.source === 'guitarpro') {
+    const conv = document.createElement('button');
+    conv.className = 'card-menu-item';
+    conv.textContent = 'Convert to DTX\u2026';
+    conv.onclick = () => {
+      closeCardMenu();
+      convertGpToDtx(song);
+    };
+    menu.append(conv);
   }
   placeMenu(menu, btn);
 }
@@ -1590,7 +1664,8 @@ function updateEditorChrome() {
   $('ed-delete').disabled = !hasSel;
   $('ed-copy').disabled = !hasSel;
   $('ed-paste').disabled = !editor._clip?.length;
-  $('ed-revert').hidden = !ed.files.has(ORIG_PREFIX + ed.chartInfo.path);
+  const origPath = ORIG_PREFIX + (ed.isGp ? ed.chartInfo.model : ed.chartInfo.path);
+  $('ed-revert').hidden = !ed.files.has(origPath);
   for (const b of document.querySelectorAll('.ed-toolbar [data-tool]')) b.classList.toggle('active', b.dataset.tool === editor.tool);
   $('ed-canvas').classList.toggle('select', editor.tool === 'select');
   const notes = editor.doc.events.filter((e) => editor.chLane.has(e.ch)).length;
@@ -1646,24 +1721,32 @@ function ensureEditor() {
 // Open a chart in the editor. from: 'library' | 'player' (where Close
 // returns); at: song time to show first.
 async function openEditor(song, chartInfo, { from = 'library', at = 0 } = {}) {
-  if (song.source === 'guitarpro') {
-    alert('Guitar Pro charts can’t be edited yet: they are rebuilt from the Guitar Pro data whenever the recording timing changes. Editing them comes in a later update.');
-    return;
-  }
   try {
     showOverlay('Opening the editor…');
     const fresh = (await getSong(song.id)) || song;
     const info = fresh.dtxs.find((d) => d.path === chartInfo.path) || chartInfo;
     const files = new Map((await getSongFiles(song.id)).map((f) => [f.path, f]));
-    const rec = files.get(info.path);
-    if (!rec) throw new Error('Chart file missing from local storage.');
-    const text = decodeText(await rec.blob.arrayBuffer());
-    const doc = fromDtx(text);
+    const isGp = fresh.source === 'guitarpro';
+    let doc, baseModel = null, meta;
+    if (isGp) {
+      const mRec = info.model ? files.get(info.model) : null;
+      if (!mRec) throw new Error('Guitar Pro model missing from local storage.');
+      baseModel = JSON.parse(await mRec.blob.text());
+      const model = footedModel(baseModel, fresh.sync, info.path);
+      doc = fromModel(model, KIT_FILES);
+      meta = { title: model.title || '', artist: model.artist || '' };
+    } else {
+      const rec = files.get(info.path);
+      if (!rec) throw new Error('Chart file missing from local storage.');
+      const text = decodeText(await rec.blob.arrayBuffer());
+      doc = fromDtx(text);
+      const h0 = parseDTX(text, { headersOnly: true });
+      meta = { title: h0.title, artist: h0.artist || '' };
+    }
     ensureEditor();
     player?.pause();
     el.btnPlay.textContent = 'Play';
-    const h0 = parseDTX(text, { headersOnly: true });
-    ed = { song: fresh, chartInfo: info, files, from, at, saved: false, meta: { title: h0.title, artist: h0.artist || '' } };
+    ed = { song: fresh, chartInfo: info, files, from, at, saved: false, isGp, baseModel, meta };
     edsKey = null;
     $('eds-filter').value = '';
     editor.colors = settings.colors;
@@ -1725,7 +1808,11 @@ async function toggleEditorPlay() {
     ensureEdPlayer();
     if (edLoaded !== editor.doc) {
       showOverlay('Loading sounds…');
-      const dtx = parseDTX(toDtx(editor.doc));
+      const path = ed.chartInfo.path;
+      const dtxText = ed.isGp
+        ? gpChartText(toModel(editor.doc, ed.baseModel), buildGpNextSync(ed.song.sync, ed.baseModel, editor.doc, path), path)
+        : toDtx(editor.doc);
+      const dtx = parseDTX(dtxText);
       if (!dtx.chips.length) throw new Error('This chart has no notes or sounds to play yet.');
       await edPlayer.load(dtx, chartResolver());
       edLoaded = editor.doc;
@@ -1752,19 +1839,50 @@ async function toggleEditorPlay() {
 async function saveEditor() {
   if (!ed || !editor.dirty) return true;
   try {
-    const text = toDtx(editor.doc);
-    const blob = new Blob([encodeChart(text)]);
     const path = ed.chartInfo.path;
-    const rec = ed.files.get(path);
-    const origKey = ORIG_PREFIX + path;
-    const put = [{ path, origPath: rec?.origPath || path, blob }];
-    let delta = blob.size - (rec?.blob.size || 0);
-    if (rec && !ed.files.has(origKey)) {
-      put.push({ path: origKey, origPath: ORIG_PREFIX + (rec.origPath || path), blob: rec.blob });
-      delta += rec.blob.size;
+    const put = [];
+    let delta = 0;
+    let h, nextSync = null, editedModel = null;
+    if (ed.isGp) {
+      editedModel = toModel(editor.doc, ed.baseModel);
+      nextSync = buildGpNextSync(ed.song.sync, ed.baseModel, editor.doc, path);
+      const modelPath = ed.chartInfo.model;
+      const modelRec = ed.files.get(modelPath);
+      const origModelKey = ORIG_PREFIX + modelPath;
+      const modelBlob = new Blob([JSON.stringify(editedModel)], { type: 'application/json' });
+      put.push({ path: modelPath, origPath: modelRec?.origPath || modelPath, blob: modelBlob });
+      delta = modelBlob.size - (modelRec?.blob.size || 0);
+      if (modelRec && !ed.files.has(origModelKey)) {
+        put.push({ path: origModelKey, origPath: ORIG_PREFIX + (modelRec.origPath || modelPath), blob: modelRec.blob });
+        delta += modelRec.blob.size;
+      }
+      // The sync state is the song's, so every chart is rewritten for it.
+      const charts = await gpChartPuts(ed.song, ed.files, nextSync, new Map([[path, editedModel]]));
+      put.push(...charts.put);
+      delta += charts.delta;
+      modelCache.delete(`${ed.song.id}::${modelPath}`);
+      h = {
+        title: editedModel.title || '',
+        artist: editedModel.artist || '',
+        bpm: Math.round((editedModel.tempos[0]?.bpm || 120) * 100) / 100,
+        level: editedModel.level ?? null,
+        genre: editedModel.genre || '',
+      };
+    } else {
+      const text = toDtx(editor.doc);
+      const blob = new Blob([encodeChart(text)]);
+      const rec = ed.files.get(path);
+      const origKey = ORIG_PREFIX + path;
+      put.push({ path, origPath: rec?.origPath || path, blob });
+      delta = blob.size - (rec?.blob.size || 0);
+      if (rec && !ed.files.has(origKey)) {
+        put.push({ path: origKey, origPath: ORIG_PREFIX + (rec.origPath || path), blob: rec.blob });
+        delta += rec.blob.size;
+      }
+      h = parseDTX(text, { headersOnly: true });
     }
-    const h = parseDTX(text, { headersOnly: true });
     const saved = await patchSong(ed.song.id, (s) => {
+      if (nextSync) s.sync = nextSync;
       const d = s.dtxs.find((x) => x.path === path);
       if (d) {
         if (h.title) d.title = h.title;
@@ -1779,6 +1897,14 @@ async function saveEditor() {
     }, put);
     if (!saved) throw new Error('This song was deleted from the library.');
     for (const f of put) ed.files.set(f.path, f);
+    if (editedModel) {
+      // The saved measures are the model's bars now: re-index the document
+      // (and its undo history) so a later save doesn't shift them again.
+      ed.baseModel = editedModel;
+      const savedSource = editor.doc.barSource;
+      editor.mapDocs((d) => rebaseBarSource(d, savedSource), resetBarSource);
+      edLoaded = null;
+    }
     ed.song = saved;
     ed.chartInfo = saved.dtxs.find((x) => x.path === path) || ed.chartInfo;
     ed.meta = { title: h.title, artist: h.artist || '' };
@@ -1796,11 +1922,57 @@ async function saveEditor() {
 async function revertEditor() {
   if (!ed) return;
   const path = ed.chartInfo.path;
-  const orig = ed.files.get(ORIG_PREFIX + path);
+  const targetPath = ed.isGp ? ed.chartInfo.model : path;
+  const orig = ed.files.get(ORIG_PREFIX + targetPath);
   if (!orig) return;
   if (!confirm('Discard every saved edit to this chart and restore it as it was imported? This can’t be undone.')) return;
   try {
     stopEditorPlay();
+    if (ed.isGp) {
+      const origModel = JSON.parse(await orig.blob.text());
+      const modelRec = ed.files.get(targetPath);
+      const nextSync = { ...NO_SYNC, ...ed.song.sync };
+      if (nextSync.barTimes && nextSync.barTimes.length !== origModel.bars.length + 1) {
+        // The measures changed: the alignment no longer fits the score.
+        nextSync.barTimes = null;
+        nextSync.align = null;
+        nextSync.pins = [];
+      }
+      // Back to the automatic feet, without note edits made on the edited chart.
+      const feet = feetOf(nextSync);
+      const edits = { ...feet.edits };
+      const manual = { ...feet.manual };
+      delete edits[path];
+      delete manual[path];
+      nextSync.feet = { ...feet, edits, manual };
+      const charts = await gpChartPuts(ed.song, ed.files, nextSync, new Map([[path, origModel]]));
+      const put = [{ path: targetPath, origPath: modelRec?.origPath || targetPath, blob: orig.blob }, ...charts.put];
+      const delta = (orig.blob.size - (modelRec?.blob.size || 0)) + charts.delta - orig.blob.size;
+      const saved = await patchSong(ed.song.id, (s) => {
+        s.sync = nextSync;
+        const d = s.dtxs.find((x) => x.path === path);
+        if (d) {
+          d.title = origModel.title || d.title;
+          d.bpm = Math.round((origModel.tempos[0]?.bpm || 120) * 100) / 100;
+          d.level = origModel.level ?? null;
+          d.genre = origModel.genre || '';
+        }
+        s.size = Math.max(0, (s.size || 0) + delta);
+      }, put, [ORIG_PREFIX + targetPath]);
+      if (!saved) throw new Error('This song was deleted from the library.');
+      modelCache.delete(`${ed.song.id}::${targetPath}`);
+      for (const f of put) ed.files.set(f.path, f);
+      ed.files.delete(ORIG_PREFIX + targetPath);
+      ed.baseModel = origModel;
+      ed.song = saved;
+      ed.chartInfo = saved.dtxs.find((x) => x.path === path) || ed.chartInfo;
+      ed.meta = { title: origModel.title || '', artist: origModel.artist || '' };
+      ed.saved = true;
+      editor.setDoc(fromModel(footedModel(origModel, nextSync, path), KIT_FILES), { keepView: true });
+      edLoaded = null;
+      updateEditorChrome();
+      return;
+    }
     const rec = ed.files.get(path);
     const h = parseDTX(decodeText(await orig.blob.arrayBuffer()), { headersOnly: true });
     const put = [{ path, origPath: rec?.origPath || path, blob: orig.blob }];
@@ -1842,6 +2014,156 @@ async function closeEditor() {
   } else {
     el.screenSelect.hidden = false;
     if (saved) renderSongList();
+  }
+}
+
+async function convertGpToDtx(song) {
+  if (song.source !== 'guitarpro') return;
+  const msg = 'Convert this Guitar Pro song to plain DTX?\n\n'
+    + 'Its charts keep their notes and timing, with the kit sounds and any attached recording. '
+    + 'The Guitar Pro controls (alignment, shift, pins, foot assignment) are removed.\n\n'
+    + 'Drum stem files stay in the song, but drum notes no longer play hits sliced from the stems: '
+    + 'they use the kit sounds (the drumless backing keeps playing if it was in use).\n\n'
+    + 'This can’t be undone.';
+  if (!confirm(msg)) return;
+  try {
+    showOverlay('Converting to DTX…');
+    const fresh = (await getSong(song.id)) || song;
+    const files = await getSongFiles(song.id);
+    const fileRecs = new Map(files.map((f) => [f.path, f]));
+    // With stems in use the kit is muted (the stems played each hit); once
+    // slicing stops the kit has to sound, so those charts are rewritten.
+    const sync = { ...NO_SYNC, ...fresh.sync };
+    const put = stemsInUse(sync)
+      ? (await gpChartPuts(fresh, fileRecs, { ...sync, kit: true }, new Map())).put
+      : [];
+    for (const f of put) fileRecs.set(f.path, f);
+    const del = [];
+    for (const f of files) {
+      if (f.path.endsWith('.model.json') || f.path.startsWith('source/')) del.push(f.path);
+    }
+    for (const p of del) fileRecs.delete(p);
+    const size = [...fileRecs.values()].reduce((a, f) => a + f.blob.size, 0);
+    const saved = await patchSong(song.id, (s) => {
+      delete s.source;
+      delete s.sync;
+      for (const d of s.dtxs) delete d.model;
+      s.size = size;
+    }, put, del);
+    if (!saved) throw new Error('This song was deleted from the library.');
+    for (const d of fresh.dtxs) if (d.model) modelCache.delete(`${song.id}::${d.model}`);
+    if (current?.song.id === song.id) {
+      current.song = saved;
+      current.chartInfo = saved.dtxs.find((d) => d.path === current.chartInfo.path) || saved.dtxs[0];
+      for (const p of del) current.fileMap?.delete(p);
+      for (const f of put) current.fileMap?.set(f.path, f.blob);
+      setEditingFeet(false);
+      if (!el.screenPlayer.hidden) {
+        // Reload so stem slices and Guitar Pro tempo labels are dropped.
+        const at = Math.max(0, player?.time || 0);
+        player?.pause();
+        await openChart(saved, current.chartInfo, { fileMap: current.fileMap, at, autoplay: false });
+      } else {
+        // Leaving the library always reopens the chart, which reloads it.
+        player?.pause();
+      }
+      buildSyncSection();
+    }
+    hideOverlay();
+    await renderSongList();
+  } catch (err) {
+    console.error(err);
+    hideOverlay();
+    alert(`Couldn’t convert the song:\n${err.message}`);
+  }
+}
+
+async function createNewChart() {
+  const dlg = $('new-chart-dialog');
+  $('nc-title').value = 'Untitled';
+  $('nc-artist').value = '';
+  $('nc-label').value = 'Basic';
+  $('nc-bpm').value = '120';
+  $('nc-meter').selectedIndex = 0;
+  $('nc-bars').value = '16';
+  const ok = await new Promise((resolve) => {
+    dlg.onclose = () => resolve(dlg.returnValue === 'ok');
+    dlg.returnValue = '';
+    dlg.showModal();
+  });
+  if (!ok) return;
+  const title = $('nc-title').value.trim() || 'Untitled';
+  const artist = $('nc-artist').value.trim();
+  const label = $('nc-label').value.trim() || 'Basic';
+  const bpm = Math.max(1, parseFloat($('nc-bpm').value) || 120);
+  const len = parseFloat($('nc-meter').value) || 1;
+  const count = Math.max(1, Math.min(999, parseInt($('nc-bars').value, 10) || 16));
+  try {
+    showOverlay('Creating chart…');
+    const kit = await renderDrumKit();
+    const ticks = Math.max(1, Math.round(len * 4 * 960));
+    const model = {
+      title,
+      artist,
+      division: 960,
+      bars: Array.from({ length: count }, () => ({ ticks, notes: [] })),
+      tempos: [{ bar: 0, tick: 0, bpm }],
+    };
+    const text = writeDtx(model, model.tempos, { wavs: KIT_FILES });
+    const files = [{ path: 'drums.dtx', origPath: 'drums.dtx', blob: dtxBlob(text) }];
+    for (const k of kit.values()) files.push({ path: k.file, origPath: k.file, blob: k.blob });
+    const song = {
+      id: newId(),
+      title,
+      artist,
+      dtxs: [{ path: 'drums.dtx', title, label, level: null, bpm }],
+      addedAt: Date.now(),
+      size: files.reduce((a, f) => a + f.blob.size, 0),
+      box: libraryBox(),
+    };
+    await storeSong(song, files);
+    hideOverlay();
+    await renderSongList();
+    openEditor(song, song.dtxs[0]);
+  } catch (err) {
+    console.error(err);
+    hideOverlay();
+    alert(`Couldn’t create the chart:\n${err.message}`);
+  }
+}
+
+async function duplicateChart(song, chartInfo) {
+  const defLabel = `${chartInfo.label || chartInfo.title || basename(chartInfo.path)} copy`;
+  const label = prompt('Difficulty label for the duplicated chart:', defLabel);
+  if (label == null) return;
+  try {
+    showOverlay('Duplicating chart…');
+    const files = await getSongFiles(song.id);
+    const fileMap = new Map(files.map((f) => [f.path, f]));
+    const src = fileMap.get(chartInfo.path);
+    if (!src) throw new Error('Chart file missing from local storage.');
+    const dir = dirname(chartInfo.path);
+    const stem = basename(chartInfo.path).replace(/\.dtx$/i, '');
+    let n = 2;
+    let newPath = (dir ? `${dir}/` : '') + `${stem}-copy.dtx`;
+    // Paths resolve case-insensitively (like the original Windows files).
+    const taken = new Set(files.map((f) => f.path.toLowerCase()));
+    while (taken.has(newPath.toLowerCase())) newPath = (dir ? `${dir}/` : '') + `${stem}-copy-${n++}.dtx`;
+    const newRec = { path: newPath, origPath: newPath, blob: src.blob };
+    const newEntry = { ...chartInfo, path: newPath, label: label.trim() || defLabel };
+    delete newEntry.model;
+    const saved = await patchSong(song.id, (s) => {
+      s.dtxs = [...s.dtxs, newEntry];
+      s.size = (s.size || 0) + src.blob.size;
+    }, [newRec]);
+    if (!saved) throw new Error('This song was deleted from the library.');
+    hideOverlay();
+    await renderSongList();
+    openEditor(saved, saved.dtxs.find((d) => d.path === newPath) || newEntry);
+  } catch (err) {
+    console.error(err);
+    hideOverlay();
+    alert(`Couldn’t duplicate the chart:\n${err.message}`);
   }
 }
 
@@ -1985,9 +2307,11 @@ function renderSounds() {
   const sel = editor.selected();
   const selVals = new Set(sel.map((e) => e.val));
   const resolve = chartResolver();
-  $('eds-sel').textContent = sel.length
-    ? `${sel.length} selected note${sel.length > 1 ? 's' : ''} ${sel.length > 1 ? 'use' : 'uses'} ${[...selVals].sort().join(', ')}. Use gives ${sel.length > 1 ? 'them' : 'it'} another sound; new notes of ${sel.length > 1 ? 'those types' : 'that type'} use it too.`
-    : 'Select notes (Select tool) to change their sound. New notes get the sound used most on their type.';
+  $('eds-sel').textContent = ed.isGp
+    ? 'Guitar Pro charts use the built-in kit per lane. Convert to DTX from the song menu to use custom sounds.'
+    : sel.length
+      ? `${sel.length} selected note${sel.length > 1 ? 's' : ''} ${sel.length > 1 ? 'use' : 'uses'} ${[...selVals].sort().join(', ')}. Use gives ${sel.length > 1 ? 'them' : 'it'} another sound; new notes of ${sel.length > 1 ? 'those types' : 'that type'} use it too.`
+      : 'Select notes (Select tool) to change their sound. New notes get the sound used most on their type.';
   const list = $('eds-list');
   list.replaceChildren();
   for (const [val, file] of wavs) {
@@ -2015,8 +2339,8 @@ function renderSounds() {
     const use = document.createElement('button');
     use.className = 'btn small eds-use';
     use.textContent = 'Use';
-    use.disabled = !sel.length || (selVals.size === 1 && selVals.has(val));
-    use.title = sel.length ? `Give the selected notes ${file}` : 'Select notes first';
+    use.disabled = ed.isGp || !sel.length || (selVals.size === 1 && selVals.has(val));
+    use.title = ed.isGp ? 'Convert to DTX to change sounds' : sel.length ? `Give the selected notes ${file}` : 'Select notes first';
     li.append(play, code, name, count, use);
     list.append(li);
   }
@@ -2031,8 +2355,9 @@ function renderSounds() {
   add.replaceChildren(new Option('Choose a file…', ''));
   const unused = unusedAudio(wavs, resolve);
   for (const p of unused) add.append(new Option(p, p));
-  add.disabled = !unused.length;
-  if (!unused.length) add.options[0].textContent = 'All of the song’s audio files are in use';
+  add.disabled = ed.isGp || !unused.length;
+  if (ed.isGp) add.options[0].textContent = 'Convert to DTX to add custom sounds';
+  else if (!unused.length) add.options[0].textContent = 'All of the song’s audio files are in use';
 }
 
 async function previewSound(file) {
@@ -3602,7 +3927,7 @@ async function footEditPatch(chip, sync) {
   if (!model.bars[bar]) return null;
   const tick = Math.round(chip.pos * model.bars[bar].ticks);
 
-  const feet = feetOf(sync);
+  const feet = chartFeet(sync, chartInfo.path);
   const edits = { ...(feet.edits[chartInfo.path] || {}) };
   const notesAt = (m) => m.bars[bar].notes.filter((n) => n.tick === tick).map((n) => n.ch);
   let key, want, auto;
@@ -3620,7 +3945,7 @@ async function footEditPatch(chip, sync) {
   if (want !== auto) edits[key] = want;
   const all = { ...feet.edits, [chartInfo.path]: edits };
   if (!Object.keys(edits).length) delete all[chartInfo.path];
-  return { feet: { ...feet, edits: all } };
+  return { feet: { ...feetOf(sync), edits: all } };
 }
 
 function editCount(sync) {
