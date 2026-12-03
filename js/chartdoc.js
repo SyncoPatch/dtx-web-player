@@ -341,8 +341,14 @@ export function insertMeasures(doc, at, count = 1) {
   const len = lenOf(doc, at);
   const lens = withLens(doc, at);
   lens.splice(at, 0, ...new Array(count).fill(len));
+  let barSource = doc.barSource;
+  if (barSource) {
+    barSource = [...barSource];
+    while (barSource.length < at) barSource.push(-1);
+    barSource.splice(at, 0, ...new Array(count).fill(-1));
+  }
   const events = doc.events.map((e) => (e.m >= at ? { ...e, m: e.m + count } : e));
-  return { ...doc, lens, events };
+  return { ...doc, lens, events, ...(barSource ? { barSource } : {}) };
 }
 
 // Delete measures [at, at + count) with their notes. A tempo change inside
@@ -351,6 +357,11 @@ export function deleteMeasures(doc, at, count = 1) {
   const end = at + count;
   const lens = [...doc.lens];
   lens.splice(at, count);
+  let barSource = doc.barSource;
+  if (barSource) {
+    barSource = [...barSource];
+    barSource.splice(at, count);
+  }
   const gone = doc.events.filter((e) => e.m >= at && e.m < end);
   const events = doc.events.filter((e) => e.m < at || e.m >= end).map((e) => (e.m >= end ? { ...e, m: e.m - count } : e));
   const lastBpm = gone.filter((e) => isBpmCh(e.ch)).at(-1);
@@ -358,7 +369,7 @@ export function deleteMeasures(doc, at, count = 1) {
   if (lastBpm && at < total && !events.some((e) => isBpmCh(e.ch) && e.m === at && e.pos.n === 0)) {
     events.push({ ...lastBpm, m: at, pos: frac(0, 1) });
   }
-  return sortEvents({ ...doc, lens, events });
+  return sortEvents({ ...doc, lens, events, ...(barSource ? { barSource } : {}) });
 }
 
 // Events that a new length would cut off, for measures [from, to).
@@ -445,4 +456,114 @@ export function wavUsage(doc) {
 
 export function setEventsVal(doc, list, val) {
   return updateEvents(doc, list, (e) => ({ ...e, val }));
+}
+
+// ---- beat-domain model <-> ChartDoc (for Guitar Pro editing) ----
+
+// Convert a beat-domain model ({ title, artist, division, bars, tempos })
+// into an editable ChartDoc, tracking each bar's original index in barSource.
+export function fromModel(model, wavs = new Map()) {
+  const division = model.division || 960;
+  const tempos = [...(model.tempos || [])].sort((a, b) => a.bar - b.bar || a.tick - b.tick);
+  const startBpm = tempos[0]?.bpm > 0 ? tempos[0].bpm : 120;
+  const headers = [
+    `#TITLE: ${model.title || ''}`,
+    `#ARTIST: ${model.artist || ''}`,
+    `#BPM: ${fmtBpm(startBpm)}`,
+  ];
+  const wavVal = new Map();
+  let idx = 1;
+  for (const [ch, file] of wavs) {
+    const val = base36(idx++);
+    wavVal.set(ch, val);
+    headers.push(`#WAV${val}: ${file}`);
+  }
+  const fallbackVal = (ch) => wavVal.get(ch) || base36((ch - 0x10) || 1);
+  const lens = model.bars.map((b) => b.ticks / (4 * division));
+  const events = [];
+  for (let m = 0; m < model.bars.length; m++) {
+    const bar = model.bars[m];
+    for (const n of bar.notes) {
+      events.push({ m, ch: n.ch, pos: frac(n.tick, bar.ticks), val: fallbackVal(n.ch) });
+    }
+  }
+  let doc = sortEvents({
+    kind: 'dtx',
+    headers,
+    lens,
+    events,
+    barSource: model.bars.map((_, i) => i),
+  });
+  for (let i = 1; i < tempos.length; i++) {
+    const t = tempos[i];
+    const bar = model.bars[t.bar];
+    if (bar && t.bpm > 0) doc = setBpm(doc, t.bar, frac(t.tick, bar.ticks), t.bpm);
+  }
+  return doc;
+}
+
+// Convert an edited ChartDoc back into a beat-domain model.
+export function toModel(doc, baseModel = {}) {
+  const division = baseModel.division || 960;
+  const title = getHeader(doc, 'TITLE') ?? baseModel.title ?? '';
+  const artist = getHeader(doc, 'ARTIST') ?? baseModel.artist ?? '';
+  const startBpm = parseFloat(getHeader(doc, 'BPM')) > 0
+    ? parseFloat(getHeader(doc, 'BPM'))
+    : (baseModel.tempos?.[0]?.bpm || 120);
+  const bpmDefs = new Map();
+  for (const raw of doc.headers) {
+    const c = command(raw);
+    const b = c?.cmd.match(/^BPM([0-9A-Z]{2})$/);
+    if (b) { const v = parseFloat(c.val); if (v > 0) bpmDefs.set(b36(b[1]), v); }
+  }
+  const count = Math.max(1, measureCount(doc));
+  const bars = [];
+  for (let m = 0; m < count; m++) {
+    const ticks = Math.max(1, Math.round(lenOf(doc, m) * 4 * division));
+    bars.push({ ticks, notes: [] });
+  }
+  const tempos = [{ bar: 0, tick: 0, bpm: startBpm }];
+  for (const e of doc.events) {
+    const bar = bars[e.m];
+    if (!bar) continue;
+    const tick = Math.min(bar.ticks - 1, Math.max(0, Math.round(fracValue(e.pos) * bar.ticks)));
+    if (e.ch >= 0x11 && e.ch <= 0x1C) {
+      bar.notes.push({ tick, ch: e.ch });
+    } else if (isBpmCh(e.ch)) {
+      const bpm = e.ch === 0x03 ? b36(e.val) : bpmDefs.get(b36(e.val));
+      if (bpm > 0) {
+        if (e.m === 0 && tick === 0) tempos[0].bpm = bpm;
+        else tempos.push({ bar: e.m, tick, bpm });
+      }
+    }
+  }
+  tempos.sort((a, b) => a.bar - b.bar || a.tick - b.tick);
+  const dedup = [];
+  for (const t of tempos) {
+    const prev = dedup[dedup.length - 1];
+    if (prev && prev.bar === t.bar && prev.tick === t.tick) dedup[dedup.length - 1] = t;
+    else dedup.push(t);
+  }
+  return { ...baseModel, title, artist, division, bars, tempos: dedup };
+}
+
+// Adjust auto-aligned barTimes after measure insertions/deletions while
+// preserving the duration of every untouched measure.
+export function remapBarTimes(barTimes, doc) {
+  if (!barTimes?.length || !doc.barSource) return barTimes;
+  const origCount = barTimes.length - 1;
+  const count = Math.max(1, measureCount(doc));
+  if (doc.barSource.length === origCount && doc.barSource.every((v, i) => v === i)) {
+    return barTimes;
+  }
+  const t = timing(doc);
+  const out = [barTimes[0]];
+  for (let m = 0; m < count; m++) {
+    const orig = doc.barSource[m] ?? -1;
+    const dur = orig >= 0 && orig < origCount
+      ? (barTimes[orig + 1] - barTimes[orig])
+      : Math.max(0.1, t.timeOfBeat(t.starts[m + 1]) - t.timeOfBeat(t.starts[m]));
+    out.push(out[m] + dur);
+  }
+  return out;
 }

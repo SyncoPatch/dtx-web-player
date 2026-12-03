@@ -7,6 +7,7 @@ import {
   getHeader, setHeader, commonWav, frac, measureCount, extend,
   toFrac, insertMeasures, deleteMeasures, setMeasureLength, eventsPastLength, lengthRunEnd,
   setBpm, removeBpm, bpmEventAt, wavUsage, setEventsVal,
+  fromModel, toModel, remapBarTimes,
 } from '../js/chartdoc.js';
 
 // Same timeline: chips (time, channel, sound), bars, tempo changes.
@@ -228,4 +229,41 @@ test('sound usage and changing a note’s sound', () => {
   doc = setEventsVal(doc, doc.events.filter((e) => e.ch === 0x11), '02');
   assert.match(toDtx(doc), /#00011: 0202/);
   assert.deepEqual([...wavUsage(doc)].sort(), [['01', 1], ['02', 3]]);
+});
+
+test('fromModel / toModel round trip and remapBarTimes preserves untouched measures', () => {
+  const model = {
+    title: 'GP Song',
+    artist: 'Tester',
+    division: 960,
+    bars: [
+      { ticks: 3840, notes: [{ tick: 0, ch: 0x13 }, { tick: 960, ch: 0x12 }] },
+      { ticks: 2880, notes: [{ tick: 0, ch: 0x11 }, { tick: 1920, ch: 0x12 }] },
+      { ticks: 3840, notes: [{ tick: 0, ch: 0x16 }] },
+    ],
+    tempos: [
+      { bar: 0, tick: 0, bpm: 120 },
+      { bar: 1, tick: 0, bpm: 150 },
+    ],
+  };
+  const wavs = new Map([[0x11, 'hh.wav'], [0x12, 'sd.wav'], [0x13, 'bd.wav'], [0x16, 'cy.wav']]);
+  let doc = fromModel(model, wavs);
+  assert.deepEqual(doc.lens, [1, 0.75, 1]);
+  assert.deepEqual(doc.barSource, [0, 1, 2]);
+  const rt = toModel(doc, model);
+  assert.equal(rt.title, 'GP Song');
+  assert.equal(rt.artist, 'Tester');
+  assert.deepEqual(rt.bars, model.bars);
+  assert.deepEqual(rt.tempos, model.tempos);
+
+  // Auto-aligned barTimes: untouched measures keep their exact durations across insert/delete.
+  const barTimes = [0.5, 2.55, 3.75, 5.75];
+  assert.equal(remapBarTimes(barTimes, doc), barTimes);
+  doc = insertMeasures(doc, 1, 1);
+  doc = deleteMeasures(doc, 2, 1); // removes original bar 1
+  const remapped = remapBarTimes(barTimes, doc);
+  assert.equal(remapped.length, 4);
+  near(remapped[0], 0.5, 'intro preserved');
+  near(remapped[1] - remapped[0], 2.05, 'bar 0 duration preserved');
+  near(remapped[3] - remapped[2], 2.0, 'bar 2 duration preserved');
 });

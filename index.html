@@ -34,6 +34,7 @@
     <div class="lib-row">
       <nav id="lib-crumbs" aria-label="Library location"></nav>
       <button id="btn-new-box" class="btn small" title="Create a box (folder) in the box you're in">New box</button>
+      <button id="btn-new-chart" class="btn small" title="Create a new blank DTX chart in the box you're in">New chart</button>
       <button id="btn-export-lib" class="btn small" title="Download this box, or the whole library at the top level, as DTXMania folders">Export</button>
     </div>
     <div class="lib-row">
@@ -80,6 +81,30 @@
       <div class="panel-foot">
         <button value="cancel" class="btn" formnovalidate>Cancel</button>
         <button value="ok" class="btn primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="new-chart-dialog" class="panel-box ed-dialog">
+    <form method="dialog">
+      <h2>New chart</h2>
+      <label class="field-row">Title <input id="nc-title" required maxlength="300" value="Untitled"></label>
+      <label class="field-row">Artist <input id="nc-artist" maxlength="300"></label>
+      <label class="field-row">Label <input id="nc-label" maxlength="60" value="Basic"></label>
+      <label class="field-row">BPM <input id="nc-bpm" type="number" min="1" max="9999" step="any" inputmode="decimal" value="120" required></label>
+      <label class="field-row">Time signature
+        <select id="nc-meter">
+          <option value="1" selected>4/4</option>
+          <option value="0.75">3/4</option>
+          <option value="0.75">6/8</option>
+          <option value="0.625">5/8</option>
+          <option value="0.875">7/8</option>
+          <option value="0.5">2/4</option>
+        </select>
+      </label>
+      <label class="field-row">Measures <input id="nc-bars" type="number" min="1" max="999" step="1" value="16" required></label>
+      <div class="panel-foot">
+        <button value="cancel" class="btn" formnovalidate>Cancel</button>
+        <button value="ok" class="btn primary">Create</button>
       </div>
     </form>
   </dialog>
