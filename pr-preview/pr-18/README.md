@@ -125,41 +125,6 @@ aren't served from the offline cache; pass `--sw` to test offline mode.
   DTXMania and re-imports here. Guitar Pro songs export their generated charts
   with the kit sounds, recording, stems and the original Guitar Pro file;
   re-imported, they become plain DTX songs (no re-alignment or foot editing).
-- **Chart editor** (a card's ⋯ menu → **Edit chart**, or **Edit** in the
-  player, or **New chart** in the library bar) — a DTXCreator-style grid with
-  time running upward, for both imported DTX charts and Guitar Pro charts
-  (editing a Guitar Pro chart updates its beat-domain model, so recording
-  alignment, shift, pins and stems keep working; **Convert to DTX…** in the
-  card menu detaches a Guitar Pro song into a plain DTX song for custom `#WAV`
-  editing). You can also **Duplicate** a chart from the card menu to create a
-  new difficulty.
-  - **Pen** (P): click to place a note on the snap grid, click a note to remove it.
-  - **Select** (V): click, shift-click or drag a box; drag notes to move them in
-    time and across lanes; arrow keys nudge.
-  - Tap the **HH** / **LP** labels (or press O / L) to switch between closed and
-    open hi-hat, and left pedal and left bass drum.
-  - **Snap** sets the grid, 1/4 to 1/192 including triplets (`[` `]`).
-  - Copy and paste (⌘C / ⌘V, pasted at the last clicked spot or the playhead),
-    Delete, undo and redo (⌘Z / ⇧⌘Z), zoom (+ / − or ⌘-wheel; pinch on touch).
-  - Drag the measure numbers to scroll; tap them to move the playhead (the
-    dashed blue line is the cursor, where Paste, Play and tempo changes go).
-  - **Measure…** (or right-click / long-press a measure number): insert a
-    measure before or after, delete it, set its length (e.g. 3/4, 7/8; notes
-    keep their beat) for it alone or up to the next length change, and set or
-    remove a tempo change at the cursor. Later notes move with their measures.
-  - **Sounds** lists the chart's `#WAV` sounds with how often each is used and
-    a ▶ preview. Select notes and press **Use** to give them a sound (new notes
-    of those types use it too); **Add a sound** defines one of the song's audio
-    files that the chart doesn't use yet.
-  - **Chart…** sets the title, artist, genre, level and start BPM.
-  - Every edit, structure and sounds included, can be undone.
-  - **Play** (Space) plays the chart as edited from the last clicked spot, with
-    a playhead that follows.
-  - **Save** (⌘S) writes the chart in place. The DTX file keeps everything the
-    editor doesn't touch: comments, unknown commands, BGM, BGA, sound effects
-    and the original resolution of every line. The first save keeps the
-    imported file, so **Revert to original** can restore it; exports never
-    include that copy.
 - Click a difficulty chip to play. Controls: play/pause (Space), restart, seek;
   Esc returns to the song list.
 

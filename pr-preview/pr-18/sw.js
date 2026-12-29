@@ -55,8 +55,6 @@ const SHELL = [
   './js/folderdl.js',
   './js/archive.js',
   './js/countin.js',
-  './js/chartdoc.js',
-  './js/editor.js',
   './js/vendor/onnxruntime/ort.webgpu.min.mjs',
   './js/vendor/onnxruntime/ort-wasm-simd-threaded.asyncify.mjs',
   './js/vendor/alphatab/alphaTab.core.min.mjs',
