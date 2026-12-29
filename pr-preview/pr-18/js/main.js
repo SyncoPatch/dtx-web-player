@@ -19,6 +19,7 @@ import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
   applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex,
+  lookupItunesPreview,
 } from './catalog.js';
 import { createSearchEngine } from './search.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
@@ -4798,7 +4799,7 @@ function paintCardActs(c) {
   const st = it?.status || null;
   const installed = isEntryInstalled(e, catMatcher);
   const inLib = installed || st === 'done' || st === 'skipped';
-  const sig = [inLib, st, previewUid === e.uid, previewFailed.has(e.uid)].join('|');
+  const sig = [inLib, st, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
   if (sig === c.sig) {
     if (c.prog && st === 'running') c.prog.textContent = dlProgressText(it.phase ? it : null);
     return;
@@ -4814,7 +4815,7 @@ function paintCardActs(c) {
   c.prog = null;
 
   const nodes = [];
-  if (e.previewUrl) nodes.push(previewButton(e));
+  nodes.push(previewButton(e));
   if (e.youtube) nodes.push(linkBtn('YouTube ↗', `https://www.youtube.com/watch?v=${encodeURIComponent(e.youtube)}`, 'Watch on YouTube'));
   const push = document.createElement('span');
   push.className = 'cat-push';
@@ -4858,65 +4859,172 @@ function repaintCard(uid) {
   if (c) paintCardActs(c);
 }
 
-// ---- catalog: preview audio (one standalone element) ----
+// ---- catalog: previews (standalone of SoundBank / player.js, AUDIO_CONTRACT §7) ----
+// Tier 1: entry.previewUrl in one <audio>; tier 2: a 30 s YouTube clip
+// in #cat-yt-dock; tier 3: an iTunes 30 s .m4a looked up on demand. A tier that
+// can't play (OGG on Safari, a load error) falls through to the next.
 
 const previewAudio = new Audio();
 previewAudio.preload = 'none';
 let previewUid = null;
-const previewFailed = new Set();
+let previewEntry = null;
+let previewMode = null;     // 'audio' | 'yt' | 'finding' while previewUid is set
+let previewTier = null;     // 'direct' | 'itunes' while previewMode === 'audio'
+let previewAbort = null;    // AbortController of an iTunes lookup
+let previewYtTimer = 0;
+const previewFailed = new Set();       // no tier could play
+const previewDirectFailed = new Set(); // tier 1 failed: skip straight to 2 / 3
+const itunesPreviewCache = new Map();  // uid -> .m4a url | null
 const isOggUrl = (u) => /\.og[ga](?:[?#]|$)/i.test(String(u || ''));
+const YT_PREVIEW_MS = 32000;
 
 function previewButton(e) {
-  const url = safeUrl(e.previewUrl);
-  const unsupported = isOggUrl(url) && !previewAudio.canPlayType('audio/ogg');
-  if (!url || unsupported || previewFailed.has(e.uid)) {
+  if (previewFailed.has(e.uid)) {
     // A disabled button shows no tooltip in some browsers: put it on a wrapper.
     const wrap = document.createElement('span');
-    wrap.title = unsupported
-      ? `OGG preview unsupported in Safari${e.youtube ? ' — try YouTube' : ''}`
-      : 'Preview unavailable';
-    const b = smallBtn('Preview ▶', null);
+    wrap.title = 'No playable preview: no audio clip, YouTube video or iTunes match';
+    const b = smallBtn('No preview found', null);
     b.disabled = true;
     wrap.append(b);
     return wrap;
   }
+  if (previewUid === e.uid && previewMode === 'finding') {
+    const b = smallBtn('Finding…', null, { title: 'Looking for an iTunes preview' });
+    b.disabled = true;
+    return b;
+  }
   const on = previewUid === e.uid;
-  return smallBtn(on ? 'Preview ⏹' : 'Preview ▶', () => (on ? stopPreview() : playPreview(e, url)), { title: on ? 'Stop the preview' : 'Play the preview' });
+  return smallBtn(on ? 'Preview ⏹' : 'Preview ▶', () => (on ? stopPreview() : startPreview(e)), { title: on ? 'Stop the preview' : 'Play a preview' });
 }
 
-function playPreview(e, url) {
-  const prev = previewUid;
+function directPreviewUrl(e) {
+  const url = safeUrl(e.previewUrl);
+  if (!url || previewDirectFailed.has(e.uid)) return null;
+  if (isOggUrl(url) && !previewAudio.canPlayType('audio/ogg')) return null; // Safari / iPadOS
+  return url;
+}
+
+function startPreview(e) {
+  stopPreview();
   previewUid = e.uid;
+  previewEntry = e;
+  const url = directPreviewUrl(e);
+  if (url) playPreviewAudio(e, url, 'direct');
+  else fallbackPreview(e);
+}
+
+// Tier 2, else tier 3.
+function fallbackPreview(e) {
+  if (e.youtube) { playYouTubePreview(e); return; }
+  if (itunesPreviewCache.has(e.uid)) {
+    const url = itunesPreviewCache.get(e.uid);
+    if (url) playPreviewAudio(e, url, 'itunes');
+    else failPreview(e.uid);
+    return;
+  }
+  const ac = new AbortController();
+  previewAbort = ac;
+  previewMode = 'finding';
+  repaintCard(e.uid);
+  lookupItunesPreview(e, { signal: ac.signal }).then((url) => {
+    if (ac.signal.aborted) return;
+    itunesPreviewCache.set(e.uid, url || null);
+    previewAbort = null;
+    if (previewUid !== e.uid) return;
+    if (url) playPreviewAudio(e, url, 'itunes');
+    else failPreview(e.uid);
+  }, (err) => {
+    if (ac.signal.aborted || err?.name === 'AbortError') return;
+    console.warn('iTunes preview lookup failed', err);
+    previewAbort = null;
+    if (previewUid === e.uid) failPreview(e.uid);
+  });
+}
+
+function playPreviewAudio(e, url, tier) {
+  previewMode = 'audio';
+  previewTier = tier;
   previewAudio.src = url;
   previewAudio.play().catch((err) => {
-    if (previewUid !== e.uid || err?.name === 'AbortError') return;
+    if (previewUid !== e.uid || previewMode !== 'audio' || err?.name === 'AbortError') return;
     console.warn('preview failed', err);
-    previewFailed.add(e.uid);
-    stopPreview();
+    previewAudioFailed();
   });
-  repaintCard(prev);
   repaintCard(e.uid);
 }
 
-// Pause and release the preview (AUDIO_CONTRACT §7: on closing the catalog,
-// opening the player or the editor).
-function stopPreview() {
-  const uid = previewUid;
-  previewUid = null;
+function releasePreviewAudio() {
   if (previewAudio.getAttribute('src')) {
     previewAudio.pause();
     previewAudio.removeAttribute('src');
     previewAudio.load();
   }
+}
+
+// The <audio> couldn't play: a direct clip falls through, an iTunes one fails.
+function previewAudioFailed() {
+  const e = previewEntry;
+  if (!e) return;
+  previewMode = null;
+  releasePreviewAudio();
+  if (previewTier === 'direct') {
+    previewDirectFailed.add(e.uid);
+    fallbackPreview(e);
+  } else {
+    itunesPreviewCache.set(e.uid, null);
+    failPreview(e.uid);
+  }
+}
+
+function failPreview(uid) {
+  previewFailed.add(uid);
+  stopPreview();
+  repaintCard(uid);
+}
+
+function playYouTubePreview(e) {
+  previewMode = 'yt';
+  const frame = document.createElement('iframe');
+  frame.title = `YouTube preview: ${e.title}`;
+  frame.allow = 'autoplay; encrypted-media';
+  frame.referrerPolicy = 'strict-origin-when-cross-origin';
+  frame.src = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(e.youtube)}?autoplay=1&start=20&end=50&rel=0&modestbranding=1`;
+  $('cat-yt-title').textContent = e.title || '';
+  $('cat-yt-artist').textContent = e.artist || '';
+  $('cat-yt-frame').replaceChildren(frame);
+  $('cat-yt-dock').hidden = false;
+  previewYtTimer = setTimeout(() => { if (previewUid === e.uid && previewMode === 'yt') stopPreview(); }, YT_PREVIEW_MS);
+  repaintCard(e.uid);
+}
+
+function teardownYouTubePreview() {
+  clearTimeout(previewYtTimer);
+  previewYtTimer = 0;
+  const holder = $('cat-yt-frame');
+  for (const f of holder.querySelectorAll('iframe')) { f.src = 'about:blank'; f.remove(); }
+  $('cat-yt-dock').hidden = true;
+}
+
+// Stop every tier at once (AUDIO_CONTRACT §7: on another preview, the stop
+// button, closing the catalog, opening the player or the editor).
+function stopPreview() {
+  const uid = previewUid;
+  previewUid = null;
+  previewEntry = null;
+  previewMode = null;
+  previewTier = null;
+  if (previewAbort) { previewAbort.abort(); previewAbort = null; }
+  releasePreviewAudio();
+  teardownYouTubePreview();
   repaintCard(uid);
 }
 
 previewAudio.addEventListener('ended', () => stopPreview());
 previewAudio.addEventListener('error', () => {
-  if (previewUid == null) return;
-  previewFailed.add(previewUid);
-  stopPreview();
+  if (previewUid == null || previewMode !== 'audio' || !previewAudio.getAttribute('src')) return;
+  previewAudioFailed();
 });
+$('cat-yt-close').addEventListener('click', () => stopPreview());
 
 // ---- catalog: download queue ----
 
