@@ -25,6 +25,26 @@ Endpoints:
 
 The free Workers plan (100,000 requests/day) is plenty for personal use.
 
+## Deploy — GitHub Actions (automatic)
+
+[`.github/workflows/deploy-relay.yml`](../../.github/workflows/deploy-relay.yml)
+automatically deploys `worker.js` using [`wrangler.toml`](wrangler.toml)
+whenever `tools/cors-relay/**` changes on `main` (or on manual **Run workflow**):
+
+1. Create a free Cloudflare account at <https://dash.cloudflare.com/> (no credit
+   card required) and open **Workers & Pages** once so Cloudflare creates your
+   `*.workers.dev` subdomain.
+2. Copy your **Account ID** (from the right sidebar of **Workers & Pages**).
+3. Go to **My Profile → API Tokens → Create Token → Edit Cloudflare Workers**
+   template, select your account, and create the token.
+4. In your GitHub repo (**Settings → Secrets and variables → Actions**), add:
+   - `CLOUDFLARE_API_TOKEN` — the API token from step 3
+   - `CLOUDFLARE_ACCOUNT_ID` — your Account ID from step 2
+   - `CATALOG_RELAY_URL` — `https://dtx-relay.<your-subdomain>.workers.dev`
+5. Run **Actions → Deploy CORS relay → Run workflow** once (or merge to `main`),
+   then re-run **Deploy to GitHub Pages** / **PR Preview** so
+   `catalog-config.json` picks up `CATALOG_RELAY_URL`.
+
 ## Deploy — dashboard (no tools needed)
 
 1. Sign in at <https://dash.cloudflare.com/> (a free account is fine).
