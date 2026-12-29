@@ -8,10 +8,10 @@ on:
 permissions:
   contents: write
 
-# Shares the production group with deploy.yml so the two never push to
-# gh-pages at the same time.
+# Separate concurrency group from deploy.yml so a scheduled catalog sync never
+# cancels a pending production deploy; the retry below handles gh-pages push races.
 concurrency:
-  group: pages-production
+  group: catalog-sync
   cancel-in-progress: false
 
 jobs:

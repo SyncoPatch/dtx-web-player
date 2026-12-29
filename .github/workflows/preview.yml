@@ -20,6 +20,42 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        if: github.event.action != 'closed' && hashFiles('tools/catalog-sync/sync.py') != ''
+        with:
+          python-version: '3.12'
+
+      - name: Build community catalog for preview
+        if: github.event.action != 'closed' && hashFiles('tools/catalog-sync/sync.py') != ''
+        continue-on-error: true
+        run: |
+          mkdir -p catalog
+          # Reuse the live gh-pages catalog if it exists and this PR didn't
+          # touch tools/catalog-sync/sync.py; otherwise run sync.py so catalog
+          # changes can be previewed end-to-end.
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
+          if git diff --quiet FETCH_HEAD HEAD -- tools/catalog-sync/sync.py 2>/dev/null \
+             && curl -fsSL --max-time 20 -o catalog/community.json \
+                "https://syncopatch.github.io/dtx-web-player/catalog/community.json"; then
+            echo "Reused live gh-pages catalog/community.json"
+          else
+            python3 tools/catalog-sync/sync.py --out catalog/community.json || rm -f catalog/community.json
+          fi
+          if [ -s catalog/community.json ]; then
+            python3 - <<'EOF'
+          import json
+          data = json.load(open('catalog/community.json', encoding='utf-8'))
+          songs = data.get('songs') or []
+          print(f"Preview catalog ready: {len(songs)} songs")
+          for s in data.get('sourceStatus', []):
+              print(f"  {'ok  ' if s['ok'] else 'FAIL'} {s['id']:<20} {s['count']:>6}  {s.get('error') or ''}")
+          EOF
+          fi
+
+      - name: Strip .gitignore before preview publish
+        if: github.event.action != 'closed'
+        run: rm -f .gitignore
+
       - name: Deploy / update / remove PR preview
         id: preview
         continue-on-error: true
