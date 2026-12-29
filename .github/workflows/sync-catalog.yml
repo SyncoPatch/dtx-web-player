@@ -1,0 +1,74 @@
+name: Sync community catalog
+
+on:
+  schedule:
+    - cron: '0 6 * * 1' # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Shares the production group with deploy.yml so the two never push to
+# gh-pages at the same time.
+concurrency:
+  group: pages-production
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # A source that fails this week keeps last week's songs.
+      - name: Download the previous catalog
+        run: curl -fsSL https://syncopatch.github.io/dtx-web-player/catalog/community.json -o prev-community.json || true
+
+      - name: Build the catalog
+        run: python3 tools/catalog-sync/sync.py --out build-catalog/community.json --prev prev-community.json
+
+      - name: Validate the catalog
+        run: |
+          python3 - <<'EOF'
+          import json
+          data = json.load(open('build-catalog/community.json', encoding='utf-8'))
+          songs = data.get('songs')
+          assert isinstance(songs, list) and len(songs) > 0, 'catalog has no songs'
+          # A top-level "sources" array would make the app read the file as a meta-index.
+          assert not isinstance(data.get('sources'), list), 'catalog must not have a top-level sources array'
+          assert all(isinstance(s, dict) and s.get('title') for s in songs), 'every song needs a title'
+          print(f"{len(songs)} songs OK")
+          for s in data.get('sourceStatus', []):
+              print(f"  {'ok  ' if s['ok'] else 'FAIL'} {s['id']:<20} {s['count']:>6}  {s.get('error') or ''}")
+          EOF
+
+      - name: Publish to gh-pages
+        id: publish
+        continue-on-error: true
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: build-catalog
+          destination_dir: catalog
+          publish_branch: gh-pages
+          keep_files: true
+
+      # A preview update can push to gh-pages at the same moment; the push is
+      # then rejected. Wait and publish again (it re-fetches gh-pages).
+      - name: Retry after a gh-pages push race
+        if: steps.publish.outcome == 'failure'
+        run: sleep 20
+
+      - name: Publish to gh-pages (retry)
+        if: steps.publish.outcome == 'failure'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: build-catalog
+          destination_dir: catalog
+          publish_branch: gh-pages
+          keep_files: true

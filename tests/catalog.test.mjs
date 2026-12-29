@@ -1,0 +1,595 @@
+// Song catalog: link resolution, source parsing, filtering, download queue.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, parseSourceInput, gvizUrl, parseGvizResponse,
+  parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
+  isEntryInstalled, filterCatalog, createDownloadQueue,
+} from '../js/catalog.js';
+
+// A gviz response as Google Sheets sends it. Cells: plain values, null, or { v, f }.
+const gviz = (labels, rows) => '/*O_o*/\ngoogle.visualization.Query.setResponse(' + JSON.stringify({
+  version: '0.6', reqId: '0', status: 'ok', sig: '1',
+  table: {
+    cols: labels.map((label, i) => ({ id: String.fromCharCode(65 + i), label, type: 'string' })),
+    rows: rows.map((r) => ({ c: r.map((v) => (v == null ? null : typeof v === 'object' ? v : { v })) })),
+  },
+}) + ');';
+
+const src = (id, extra = {}) => ({ id, name: id, ...extra });
+
+// ---- built-ins ----
+
+test('built-in sources and the community directory', () => {
+  assert.deepEqual(BUILTIN_SOURCES.map((s) => s.id), ['community', 'furukon', 'azd', 'subpardtx', 'yuunagi']);
+  assert.ok(BUILTIN_SOURCES.every((s) => s.builtin && s.enabled));
+  assert.equal(BUILTIN_SOURCES.find((s) => s.id === 'furukon').assetBaseUrl, 'https://dtx.furukon.com/uploads/');
+  const by = (st) => COMMUNITY_DIRECTORY.filter((d) => d.status === st);
+  assert.equal(by('featured').length, 20);
+  assert.equal(by('active').length, 40);
+  assert.equal(by('inactive').length, 21);
+  for (const d of COMMUNITY_DIRECTORY) {
+    assert.ok(d.name && /^https?:\/\//.test(d.url) && d.kind, d.name);
+  }
+  const nue = COMMUNITY_DIRECTORY.find((d) => d.name === 'Nue Tora');
+  assert.deepEqual([nue.status, nue.url, nue.kind], ['inactive', 'http://mashi227.blog.fc2.com/', 'blog']);
+  assert.equal(COMMUNITY_DIRECTORY.find((d) => d.name === 'ふたべ ゆる').url, 'http://futabe.yokochou.com/dtx_menu.html');
+  assert.equal(new Set(COMMUNITY_DIRECTORY.map((d) => d.name)).size, COMMUNITY_DIRECTORY.length);
+});
+
+// ---- resolveDownloadUrl ----
+
+test('resolveDownloadUrl: Google Drive files, folders and RAR/7z', () => {
+  const direct = 'https://drive.usercontent.google.com/download?id=1AbC_d-9&export=download&confirm=t';
+  for (const u of [
+    'https://drive.google.com/file/d/1AbC_d-9/view?usp=sharing',
+    'https://drive.google.com/open?id=1AbC_d-9',
+    'https://drive.google.com/uc?export=download&id=1AbC_d-9',
+  ]) {
+    assert.deepEqual(resolveDownloadUrl(u), { url: direct, direct: true, host: 'gdrive', fileId: '1AbC_d-9' }, u);
+  }
+  const rar = resolveDownloadUrl('https://drive.google.com/file/d/XYZ/view', 'Pack.RAR');
+  assert.equal(rar.direct, false);
+  assert.equal(rar.format, 'rar');
+  assert.equal(rar.fileId, 'XYZ');
+  assert.equal(rar.url, 'https://drive.google.com/file/d/XYZ/view');
+  assert.match(rar.reason, /RAR\/7z/);
+  assert.equal(resolveDownloadUrl('https://drive.google.com/file/d/XYZ/view', 'a.7z').format, '7z');
+  for (const u of [
+    'https://drive.google.com/drive/folders/1g0CQ36K8wMS2y65kogde4eHLAtqYrsb8?usp=sharing',
+    'https://drive.google.com/drive/u/2/folders/1CDcahUcOLjGB69Cnz7yf3oiuVQImHtd_',
+    'https://drive.google.com/folderview?id=1gSsPRJm2R4AT6GiuaMntlld96gimndTA',
+  ]) {
+    const r = resolveDownloadUrl(u);
+    assert.equal(r.host, 'gdrive-folder', u);
+    assert.equal(r.direct, false);
+    assert.equal(r.url, u);
+  }
+});
+
+test('resolveDownloadUrl: archive.org, GitHub, non-CORS hosts, plain links', () => {
+  assert.deepEqual(resolveDownloadUrl('https://archive.org/download/raredtxgda/Some%20Pack.zip'),
+    { url: 'https://archive.org/download/raredtxgda/Some%20Pack.zip', direct: true, host: 'archive-org' });
+  const ia7z = resolveDownloadUrl('https://archive.org/download/raredtxgda/pack.7z');
+  assert.equal(ia7z.direct, false);
+  assert.equal(ia7z.format, '7z');
+  assert.equal(resolveDownloadUrl('https://archive.org/details/raredtxgda').direct, false);
+
+  assert.deepEqual(resolveDownloadUrl('https://github.com/user/repo/blob/main/songs/a%20b.zip'),
+    { url: 'https://raw.githubusercontent.com/user/repo/main/songs/a%20b.zip', direct: true, host: 'github' });
+
+  for (const [u, host] of [
+    ['https://1drv.ms/u/s!AkFLx6UquiX202f8mtiUgra7TMmn?e=SrgCVN', 'onedrive'],
+    ['https://onedrive.live.com/?id=x', 'onedrive'],
+    ['https://mega.nz/file/xytTkRzZ#key', 'mega'],
+    ['https://mega.co.nz/#!abc', 'mega'],
+    ['https://www.mediafire.com/folder/6t77lz17wacvl/GDAmania', 'mediafire'],
+    ['https://www.dropbox.com/s/3v98d1gmmort7ww/English.zip?dl=0', 'dropbox'],
+    ['https://ux.getuploader.com/dtx/download/1', 'getuploader'],
+    ['https://www.rakuten-drive.com/link/abc', 'rakuten-drive'],
+  ]) {
+    const r = resolveDownloadUrl(u);
+    assert.equal(r.host, host, u);
+    assert.equal(r.direct, false, u);
+    assert.equal(r.url, u);
+    assert.ok(r.reason, u);
+  }
+
+  assert.deepEqual(resolveDownloadUrl('https://example.com/dtx/song.zip'), { url: 'https://example.com/dtx/song.zip', direct: true, host: 'direct' });
+  assert.equal(resolveDownloadUrl('https://example.com/dtx/song.rar').direct, false);
+  assert.equal(resolveDownloadUrl('https://example.com/get?id=3', 'x.7z').direct, false);
+  assert.equal(resolveDownloadUrl('not a url').direct, false);
+  assert.equal(resolveDownloadUrl('ftp://example.com/a.zip').direct, false);
+});
+
+// ---- parseSourceInput ----
+
+test('parseSourceInput: Google Sheets (with gid), archive.org items, JSON catalogs', () => {
+  const s = parseSourceInput('https://docs.google.com/spreadsheets/d/191Qg4-03aUwPPFuoYKkK0hRa01n6-_Y3rJpbPy-TrZ4/edit#gid=123', { name: 'AZD' });
+  assert.equal(s.type, 'google-sheet');
+  assert.equal(s.spreadsheetId, '191Qg4-03aUwPPFuoYKkK0hRa01n6-_Y3rJpbPy-TrZ4');
+  assert.equal(s.gid, '123');
+  assert.equal(s.name, 'AZD');
+  assert.equal(gvizUrl(s), 'https://docs.google.com/spreadsheets/d/191Qg4-03aUwPPFuoYKkK0hRa01n6-_Y3rJpbPy-TrZ4/gviz/tq?tqx=out:json&gid=123');
+  assert.equal(parseSourceInput('https://docs.google.com/spreadsheets/d/ABC/edit?gid=7').gid, '7');
+  assert.equal(parseSourceInput('https://docs.google.com/spreadsheets/d/ABC').gid, undefined);
+
+  const ia = parseSourceInput('https://archive.org/details/raredtxgda2');
+  assert.deepEqual([ia.type, ia.item, ia.id], ['archive-org', 'raredtxgda2', 'ia-raredtxgda2']);
+
+  const j = parseSourceInput('https://example.com/dtx/index.json', { id: 'mine' });
+  assert.deepEqual([j.type, j.url, j.id], ['json', 'https://example.com/dtx/index.json', 'mine']);
+  assert.equal(parseSourceInput('https://example.com/a.json').id, parseSourceInput('https://example.com/a.json').id);
+  assert.throws(() => parseSourceInput('hello'), /https/);
+});
+
+// ---- parseGvizResponse ----
+
+test('parseGvizResponse: Furukon L1..L5 schema, asset URLs, newest first', () => {
+  const furukon = BUILTIN_SOURCES.find((s) => s.id === 'furukon');
+  const text = gviz(
+    ['Date', 'Title', 'Artist', 'Directory', 'BPM', 'L1', 'L2', 'L3', 'L4', 'L5', 'Banner', 'Preview', 'Download', 'YouTube'],
+    [
+      ['Date(2023,4,1)', 'Old Song', 'Band A', 'Old Song', 120, 2.5, 4.8, 6.9, null, null, 'banner.png', 'pre.ogg',
+        'https://drive.google.com/file/d/OLDID123/view', 'https://youtu.be/abcdefghijk'],
+      ['Date(2024,0,15)', 'New ソング', 'Band B', 'New Song/Dir', 150, 30, 50, 72, 85, null, 'b 1.png', 'p.mp3',
+        'https://drive.google.com/open?id=NEWID456', ''],
+      [null, null, null, null, null, null, null, null, null, null, null, null, null, null], // blank row
+    ]);
+  const entries = parseGvizResponse(text, furukon);
+  assert.deepEqual(entries.map((e) => e.title), ['New ソング', 'Old Song']); // reverseOrder
+  const [n, o] = entries;
+  assert.equal(n.charter, 'Furukon');
+  assert.equal(n.artist, 'Band B');
+  assert.equal(n.bpm, 150);
+  assert.deepEqual(n.levels, { bsc: 30, adv: 50, ext: 72, mas: 85 });
+  assert.equal(n.level, 8.5);
+  assert.equal(n.bannerUrl, 'https://dtx.furukon.com/uploads/New%20Song%2FDir/b%201.png');
+  assert.equal(n.previewUrl, 'https://dtx.furukon.com/uploads/New%20Song%2FDir/p.mp3');
+  assert.equal(n.downloadUrl, 'https://drive.usercontent.google.com/download?id=NEWID456&export=download&confirm=t');
+  assert.equal(n.direct, true);
+  assert.equal(n.addedAt, Date.UTC(2024, 0, 15));
+  assert.equal(n.homepage, 'https://dtx.furukon.com/');
+  assert.equal(n.youtube, null);
+  assert.equal(o.youtube, 'abcdefghijk');
+  assert.equal(o.level, 6.9);
+  assert.equal(n.order, 0);
+  assert.equal(n.sourceId, 'furukon');
+  assert.notEqual(n.uid, o.uid);
+  assert.ok(n.uid.startsWith('furukon:'));
+  // uids are stable across refreshes.
+  assert.equal(parseGvizResponse(text, furukon)[0].uid, n.uid);
+});
+
+test('parseGvizResponse: live Furukon schema (L1Label/L1Dlevel slots, Directory, Youtube, Link)', () => {
+  const furukon = BUILTIN_SOURCES.find((s) => s.id === 'furukon');
+  const slot = (n) => [`L${n}Label`, `L${n}Title`, `L${n}Artist`, `L${n}Comment`, `L${n}Preview`, `L${n}Banner`, `L${n}Dlevel`];
+  const labels = ['Title', 'Directory', ...[1, 2, 3, 4, 5].flatMap(slot), 'Youtube', 'Link'];
+  const cells = (title, dir, slots, yt, link) => [title, dir,
+    ...[0, 1, 2, 3, 4].flatMap((i) => (slots[i] ? [slots[i][0], title, slots[i][1] || '', '', slots[i][2] || '', slots[i][3] || '', slots[i][4]] : Array(7).fill(null))),
+    yt, link];
+  const text = gviz(labels, [
+    cells('Older', '599 - Band - Older', [['Basic', 'Band', 'pre.ogg', 'ban.png', 30]], '', 'https://drive.google.com/file/d/OLDER1/view'),
+    cells('Daybreak', '600 - Yohei Kimura - Daybreak', [
+      ['Basic', 'Yohei Kimura', 'daybreak.mp3', 'daybreak.png', 25],
+      ['Advanced', '', '', '', 48],
+      ['Extreme', '', '', '', 71],
+      ['Master', '', '', '', 89],
+      ['Real', '', '', '', 15],
+    ], 'https://www.youtube.com/watch?v=DAYBREAK001', 'https://drive.google.com/file/d/DAYBREAKID/view?usp=sharing'),
+    // Slots are named by their label, not their position.
+    cells('Only Extreme', '601 - X - Only Extreme', [['Extreme', 'X', '', '', 77]], '', 'https://example.com/oe.zip'),
+  ]);
+  const [oe, d, old] = parseGvizResponse(text, furukon); // reverseOrder: newest (last row) first
+  assert.deepEqual([oe.title, d.title, old.title], ['Only Extreme', 'Daybreak', 'Older']);
+  assert.deepEqual(d.levels, { bsc: 25, adv: 48, ext: 71, mas: 89, real: 15 });
+  assert.equal(d.level, 8.9);
+  assert.equal(d.artist, 'Yohei Kimura');
+  assert.equal(d.folder, '600 - Yohei Kimura - Daybreak');
+  assert.equal(d.previewUrl, 'https://dtx.furukon.com/uploads/600%20-%20Yohei%20Kimura%20-%20Daybreak/daybreak.mp3');
+  assert.equal(d.bannerUrl, 'https://dtx.furukon.com/uploads/600%20-%20Yohei%20Kimura%20-%20Daybreak/daybreak.png');
+  assert.equal(d.youtube, 'DAYBREAK001');
+  assert.equal(d.downloadUrl, 'https://drive.usercontent.google.com/download?id=DAYBREAKID&export=download&confirm=t');
+  assert.equal(d.direct, true);
+  assert.deepEqual(oe.levels, { ext: 77 });
+  assert.equal(oe.level, 7.7);
+  assert.equal(oe.folder, '601 - X - Only Extreme');
+  assert.deepEqual(old.levels, { bsc: 30 });
+
+  // L1Level..L5Level headers work the same way.
+  const t2 = gviz(['Title', 'Directory', 'L1Label', 'L1Level', 'L2Label', 'L2Level'], [['S', 'Dir S', 'Extreme', 65, 'Master', '80']]);
+  const [s] = parseGvizResponse(t2, furukon);
+  assert.deepEqual(s.levels, { ext: 65, mas: 80 });
+  assert.equal(s.folder, 'Dir S');
+});
+
+test('parseGvizResponse: repeated ADV/EXT/MSTR after Drum/Guitar/Bass BSC keep the Drum columns (noisymaker22)', () => {
+  const labels = ['Title', 'Artist', 'BPM', 'Download Link', 'Drum BSC', 'ADV', 'EXT', 'MSTR',
+    'Guitar BSC', 'ADV', 'EXT', 'MSTR', 'Bass BSC', 'ADV', 'EXT', 'MSTR', 'Remarks ', 'Video '];
+  const text = gviz(labels, [
+    ['Song N', 'Band N', 172, 'https://www.mediafire.com/file/abc/SongN.zip/file', 2.1, 4.2, 6.3, 8.4, 1.5, 3.5, 5.5, 7.5, 1.1, 3.1, 5.1, 9.9,
+      'fixed offset', 'https://youtu.be/NOISYMAKER1'],
+    ['Drumless', 'Band D', 120, '', '', '', '', '', 1, 2, 3, 4, 1, 2, 3, 9.5, '', ''],
+  ]);
+  const [n, dl] = parseGvizResponse(text, src('noisy', { defaultCharter: 'noisymaker22' }));
+  assert.deepEqual(n.levels, { bsc: 2.1, adv: 4.2, ext: 6.3, mas: 8.4 });
+  assert.equal(n.level, 8.4);
+  assert.equal(n.bpm, 172);
+  assert.equal(n.comment, 'fixed offset');
+  assert.equal(n.youtube, 'NOISYMAKER1');
+  assert.equal(n.host, 'mediafire');
+  assert.equal(n.direct, false);
+  assert.equal(n.charter, 'noisymaker22');
+  assert.equal(n.folder, null);
+  // Guitar/Bass levels never stand in for missing Drum ones.
+  assert.deepEqual(dl.levels, {});
+  assert.equal(dl.level, null);
+});
+
+test('parseGvizResponse: AZD- style row-2 header, Drum over Guitar, "Click Here" links', () => {
+  const azd = BUILTIN_SOURCES.find((s) => s.id === 'azd');
+  const blank = Array(13).fill('');
+  const text = gviz(blank, [
+    ['', '', '', 'Drum', '', '', '', 'Guitar', '', '', '', '', ''],
+    ['Title', 'Artist', 'BPM', 'BSC', 'ADV', 'EXT', 'MAS/Other', 'BSC', 'ADV', 'EXT', 'MAS', 'Remarks', 'Download'],
+    ['Song One', 'Artist One', '180', '2.30', '4.50', '6.70', '8.90', '1.1', '2.2', '3.3', '4.4',
+      'Sync fixed — https://drive.google.com/file/d/AZDFILE1/view?usp=sharing', 'Click Here'],
+    ['Song Two', 'Artist Two', 140, 3, 5, 7, '-', 1, 2, 3, 4, '', { v: 'https://example.com/two.zip', f: 'two' }],
+    ['Song Three', 'Artist Three', '', '', '', '', '', '', '', '', '', 'no link yet', 'Click Here'],
+  ]);
+  const entries = parseGvizResponse(text, azd);
+  assert.deepEqual(entries.map((e) => e.title), ['Song One', 'Song Two', 'Song Three']);
+  const [a, b, c] = entries;
+  assert.deepEqual(a.levels, { bsc: 2.3, adv: 4.5, ext: 6.7, mas: 8.9 }); // Drum columns, not Guitar
+  assert.equal(a.bpm, 180);
+  assert.equal(a.charter, 'AZD-');
+  assert.match(a.comment, /Sync fixed/);
+  assert.equal(a.url, 'https://drive.google.com/file/d/AZDFILE1/view?usp=sharing'); // found beside "Click Here"
+  assert.equal(a.direct, true);
+  assert.equal(a.filename, null);
+  assert.deepEqual(b.levels, { bsc: 3, adv: 5, ext: 7 });
+  assert.equal(b.downloadUrl, 'https://example.com/two.zip');
+  assert.equal(c.url, null);
+  assert.equal(c.direct, false);
+  assert.equal(c.level, null);
+});
+
+test('parseGvizResponse: header in column labels, generic level and charter columns', () => {
+  const text = gviz(['曲名', 'アーティスト', '譜面制作', 'Level', 'ダウンロード', 'Video'], [
+    ['曲A', '歌手A', 'Someone', 'Lv.7.5', 'https://example.com/a.zip', 'https://www.youtube.com/watch?v=ZZZZZZZZZZ1&t=3'],
+    ['曲名', 'アーティスト', '', '', '', ''], // header repeated mid-sheet
+  ]);
+  const [e, ...rest] = parseGvizResponse(text, src('jp', { defaultCharter: 'Fallback' }));
+  assert.equal(rest.length, 0);
+  assert.equal(e.title, '曲A');
+  assert.equal(e.artist, '歌手A');
+  assert.equal(e.charter, 'Someone');
+  assert.deepEqual(e.levels, { lv: 7.5 });
+  assert.equal(e.youtube, 'ZZZZZZZZZZ1');
+});
+
+test('parseGvizResponse: errors', () => {
+  assert.throws(() => parseGvizResponse('<!DOCTYPE html><html>sign in</html>', src('x')), (e) => e.code === 'HTML_RESPONSE');
+  assert.throws(() => parseGvizResponse('google.visualization.Query.setResponse({"status":"error","errors":[{"message":"Access denied"}]});', src('x')), /Access denied/);
+  assert.throws(() => parseGvizResponse(gviz(['a', 'b'], [['1', '2']]), src('x')), /header row/);
+});
+
+// ---- parseJsonCatalog ----
+
+test('parseJsonCatalog: a bare array of songs', () => {
+  const r = parseJsonCatalog([
+    { title: 'Song', artist: 'Band', url: 'https://github.com/u/r/blob/main/a.zip', levels: { bsc: 30, ext: 75, 'guitar bsc': 99 }, bpm: '128', addedAt: '2025-03-01T00:00:00Z' },
+    { name: 'No link', level: 5.5 },
+    { artist: 'untitled is dropped' },
+  ], src('mine', { defaultCharter: 'Me' }));
+  assert.equal(r.kind, 'songs');
+  assert.equal(r.entries.length, 2);
+  const [a, b] = r.entries;
+  assert.equal(a.charter, 'Me');
+  assert.equal(a.downloadUrl, 'https://raw.githubusercontent.com/u/r/main/a.zip');
+  assert.deepEqual(a.levels, { bsc: 30, ext: 75 });
+  assert.equal(a.level, 7.5);
+  assert.equal(a.bpm, 128);
+  assert.equal(a.addedAt, Date.UTC(2025, 2, 1));
+  assert.deepEqual(b.levels, { lv: 5.5 });
+  assert.equal(b.direct, false);
+});
+
+test('parseJsonCatalog: multi-charter community.json', () => {
+  const r = parseJsonCatalog({
+    name: 'Community',
+    songs: [{ id: 'x1', title: 'Top Song', charter: 'Alice', url: 'https://example.com/top.zip', youtube: 'https://youtu.be/AAAAAAAAAA1' }],
+    charters: [
+      { name: 'Bob', homepage: 'https://bob.example/', songs: [
+        { title: 'Bob Song', url: 'https://drive.google.com/file/d/BOBID/view', levels: [{ label: 'BASIC', level: 2 }, { label: 'MASTER', level: 9.1 }] },
+        { title: 'Bob Song 2', url: 'https://mega.nz/file/abc', levels: [1, 2, 3] },
+      ] },
+    ],
+  }, BUILTIN_SOURCES[0]);
+  assert.equal(r.kind, 'songs');
+  assert.deepEqual(r.entries.map((e) => [e.title, e.charter]), [['Top Song', 'Alice'], ['Bob Song', 'Bob'], ['Bob Song 2', 'Bob']]);
+  assert.equal(r.entries[0].uid, 'community:x1');
+  assert.equal(r.entries[0].youtube, 'AAAAAAAAAA1');
+  assert.equal(r.entries[1].homepage, 'https://bob.example/');
+  assert.deepEqual(r.entries[1].levels, { bsc: 2, mas: 9.1 });
+  assert.equal(r.entries[1].direct, true);
+  assert.deepEqual(r.entries[2].levels, { bsc: 1, adv: 2, ext: 3 });
+  assert.equal(r.entries[2].direct, false);
+});
+
+test('parseJsonCatalog: meta-index of sources', () => {
+  const r = parseJsonCatalog({ sources: [
+    { url: 'https://docs.google.com/spreadsheets/d/SHEETID/edit#gid=5', name: 'A sheet', defaultCharter: 'A' },
+    { id: 'j', type: 'json', url: 'https://example.com/b.json' },
+    { url: 'https://archive.org/details/raredtxgda' },
+    { name: 'nothing usable' },
+  ] }, src('meta'));
+  assert.equal(r.kind, 'meta-index');
+  assert.deepEqual(r.sources.map((s) => s.type), ['google-sheet', 'json', 'archive-org']);
+  assert.equal(r.sources[0].spreadsheetId, 'SHEETID');
+  assert.equal(r.sources[0].gid, '5');
+  assert.equal(r.sources[0].defaultCharter, 'A');
+  assert.equal(r.sources[1].id, 'j');
+  assert.equal(r.sources[2].item, 'raredtxgda');
+  assert.ok(r.sources.every((s) => s.id && s.enabled));
+});
+
+// ---- archive.org ----
+
+test('parseArchiveOrgMetadata: archive files, creator from folder', () => {
+  const entries = parseArchiveOrgMetadata({
+    metadata: { identifier: 'raredtxgda', creator: ['djlain'] },
+    files: [
+      { name: 'Creator1/Artist - Song.zip', size: '12345', mtime: '1700000000' },
+      { name: 'Solo Pack.rar', size: '5' },
+      { name: 'raredtxgda_meta.xml' },
+      { name: 'Creator2/x/Name.7z' },
+    ],
+  }, src('ia-raredtxgda', { item: 'raredtxgda' }));
+  assert.equal(entries.length, 3);
+  const [a, b, c] = entries;
+  assert.deepEqual([a.title, a.artist, a.charter], ['Song', 'Artist', 'Creator1']);
+  assert.equal(a.url, 'https://archive.org/download/raredtxgda/Creator1/Artist%20-%20Song.zip');
+  assert.equal(a.direct, true);
+  assert.equal(a.size, 12345);
+  assert.equal(a.addedAt, 1700000000000);
+  assert.equal(a.filename, 'Artist - Song.zip');
+  assert.deepEqual([b.title, b.charter, b.direct, b.format], ['Solo Pack', 'djlain', false, 'rar']);
+  assert.deepEqual([c.title, c.charter, c.format], ['Name', 'x', '7z']);
+  assert.throws(() => parseArchiveOrgMetadata({}, {}), /archive\.org/);
+});
+
+// ---- fetchCatalogSource ----
+
+function mockFetch(routes) {
+  const calls = [];
+  const fetchFn = async (url) => {
+    calls.push(url);
+    const r = routes[url];
+    if (!r) return new Response('not found', { status: 404 });
+    const body = typeof r === 'string' ? r : JSON.stringify(r);
+    return new Response(body, { status: 200, headers: { 'Content-Type': typeof r === 'string' ? 'text/plain' : 'application/json' } });
+  };
+  return { fetchFn, calls };
+}
+
+test('fetchCatalogSource: sheets, optional JSON, meta-index and archive.org', async () => {
+  const sheet = { id: 's', name: 'S', type: 'google-sheet', spreadsheetId: 'SID' };
+  const m = mockFetch({
+    'https://docs.google.com/spreadsheets/d/SID/gviz/tq?tqx=out:json': gviz(['Title', 'Artist'], [['T', 'A']]),
+    'https://example.com/meta.json': { sources: [sheet, { id: 'b', type: 'json', url: 'https://example.com/b.json' }, { id: 'gone', type: 'json', url: 'https://example.com/gone.json' }] },
+    'https://example.com/b.json': [{ title: 'B1' }, { title: 'B2' }],
+    'https://archive.org/metadata/item1': { metadata: { identifier: 'item1' }, files: [{ name: 'a.zip' }] },
+  });
+  const r1 = await fetchCatalogSource(sheet, { fetchFn: m.fetchFn });
+  assert.deepEqual(r1.entries.map((e) => e.title), ['T']);
+  assert.ok(Number.isFinite(r1.fetchedAt));
+
+  const missing = await fetchCatalogSource(BUILTIN_SOURCES[0], { fetchFn: m.fetchFn });
+  assert.deepEqual(missing.entries, []);
+  assert.equal(missing.missing, true);
+  await assert.rejects(fetchCatalogSource({ id: 'x', type: 'json', url: 'https://example.com/nope.json' }, { fetchFn: m.fetchFn }), /HTTP 404/);
+
+  const meta = await fetchCatalogSource({ id: 'meta', type: 'json', url: 'https://example.com/meta.json' }, { fetchFn: m.fetchFn });
+  assert.deepEqual(meta.entries.map((e) => [e.sourceId, e.title]), [['s', 'T'], ['b', 'B1'], ['b', 'B2']]);
+  assert.equal(meta.sourceCount, 2);
+  assert.equal(meta.metaSources.length, 3);
+  assert.deepEqual(meta.errors.map((e) => e.sourceId), ['gone']);
+
+  const ia = await fetchCatalogSource({ id: 'ia', type: 'archive-org', item: 'item1' }, { fetchFn: m.fetchFn });
+  assert.equal(ia.entries[0].title, 'a');
+
+  const html = async () => new Response('<html></html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+  await assert.rejects(fetchCatalogSource(sheet, { fetchFn: html }), (e) => e.code === 'HTML_RESPONSE');
+  await assert.rejects(fetchCatalogSource({ id: 'q', type: 'ftp' }, { fetchFn: html }), /Unknown/);
+});
+
+// ---- filtering ----
+
+function sampleEntries() {
+  return parseJsonCatalog({ songs: [
+    { id: 'a', title: 'ドラムソング', artist: 'ＢＡＮＤ', charter: 'Alice', levels: { bsc: 20, ext: 65 }, url: 'https://example.com/a.zip', addedAt: 3000e9 },
+    { id: 'b', title: 'Beta', artist: 'Zed', charter: 'bob', levels: { mas: 9.2 }, url: 'https://mega.nz/file/x', addedAt: 1000e9 },
+    { id: 'c', title: 'Installed Song', artist: 'Band', charter: 'Bob', levels: { adv: 4.0 }, url: 'https://drive.google.com/file/d/CID/view', addedAt: 2000e9 },
+    { id: 'd', title: 'Alpha', artist: 'Yann', charter: 'Carol', url: 'https://example.com/d.zip' },
+  ] }, src('src1')).entries;
+}
+
+test('filterCatalog: query folds width and kana; charter, source and direct filters', () => {
+  const entries = sampleEntries();
+  const titles = (opts, matcher) => filterCatalog(entries, opts, matcher).map((e) => e.title);
+  assert.deepEqual(titles({ query: 'どらむ band' }), ['ドラムソング']);
+  assert.deepEqual(titles({ query: 'ﾄﾞﾗﾑ' }), ['ドラムソング']);
+  assert.deepEqual(titles({ query: 'alice' }), ['ドラムソング']); // charter is searchable
+  assert.deepEqual(titles({ charter: 'BOB', sort: 'title' }), ['Beta', 'Installed Song']);
+  assert.deepEqual(titles({ sourceId: 'other' }), []);
+  assert.deepEqual(titles({ directOnly: true, sort: 'title' }), ['Alpha', 'Installed Song', 'ドラムソング']);
+  assert.deepEqual(distinctCharters(entries), [{ name: 'Alice', count: 1 }, { name: 'bob', count: 2 }, { name: 'Carol', count: 1 }]);
+});
+
+test('filterCatalog: level range on the 0–10 scale', () => {
+  const entries = sampleEntries();
+  const titles = (opts) => filterCatalog(entries, { sort: 'title', ...opts }).map((e) => e.title);
+  assert.deepEqual(titles({ levelMin: 6, levelMax: 7 }), ['ドラムソング']); // 65 -> 6.5
+  assert.deepEqual(titles({ levelMin: 9 }), ['Beta']);
+  assert.deepEqual(titles({ levelMax: 2 }), ['ドラムソング']); // its BSC 20 -> 2.0
+  assert.deepEqual(titles({ levelMin: '', levelMax: '' }).length, 4); // empty inputs are no bound
+});
+
+test('filterCatalog: installed status and sorts', () => {
+  const entries = sampleEntries();
+  const matcher = buildInstalledMatcher([
+    { title: 'Ｉｎｓｔａｌｌｅｄ Song', artist: 'band', dtxs: [{ title: 'Installed Song (EXTREME)' }] },
+  ]);
+  const titles = (opts) => filterCatalog(entries, opts, matcher).map((e) => e.title);
+  assert.deepEqual(titles({ status: 'installed' }), ['Installed Song']);
+  assert.deepEqual(titles({ status: 'new', sort: 'title' }), ['Alpha', 'Beta', 'ドラムソング']);
+  assert.deepEqual(titles({}), ['ドラムソング', 'Installed Song', 'Beta', 'Alpha']); // newest first
+  assert.deepEqual(titles({ sort: 'title' }), ['Alpha', 'Beta', 'Installed Song', 'ドラムソング']);
+  // ＢＡＮＤ and Band collate equal (then by title), then Yann, Zed.
+  assert.deepEqual(titles({ sort: 'artist' }), ['Installed Song', 'ドラムソング', 'Alpha', 'Beta']);
+  assert.deepEqual(titles({ sort: 'charter' }), ['ドラムソング', 'Beta', 'Installed Song', 'Alpha']);
+  assert.deepEqual(titles({ sort: 'level' }), ['Beta', 'ドラムソング', 'Installed Song', 'Alpha']);
+  assert.ok(entries.every((e) => !isEntryInstalled(e, null)));
+});
+
+test('buildInstalledMatcher: catalog uid, download link, title + artist', () => {
+  const [a, b, c, d] = sampleEntries();
+  const m = buildInstalledMatcher([
+    { title: 'Something else', catalog: { uid: a.uid } },
+    { title: 'x', catalog: { url: 'https://drive.google.com/open?id=CID' } }, // same Drive file as c, other URL form
+    { title: 'alpha', artist: '' },                                          // no artist: title alone
+  ]);
+  assert.ok(isEntryInstalled(a, m));
+  assert.ok(isEntryInstalled(c, m));
+  assert.ok(isEntryInstalled(d, m));
+  assert.ok(!isEntryInstalled(b, m));
+  // A different artist with the same title is not the same song.
+  const m2 = buildInstalledMatcher([{ title: 'Beta', artist: 'Someone' }]);
+  assert.ok(!isEntryInstalled(b, m2));
+  assert.ok(isEntryInstalled({ title: 'beta', artist: '' }, m2));
+});
+
+// ---- download queue ----
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const E = (uid) => ({ uid, title: uid });
+
+test('createDownloadQueue: one at a time, in order, with progress', async () => {
+  let active = 0, maxActive = 0;
+  const order = [];
+  const changes = [];
+  const q = createDownloadQueue({
+    runItem: async (entry, { onProgress }) => {
+      active++; maxActive = Math.max(maxActive, active);
+      order.push(entry.uid);
+      onProgress({ phase: 'download', loaded: 5, total: 10, fullBytes: 100, skippedBytes: 90, junk: 1 });
+      await tick();
+      active--;
+    },
+    onChange: (s) => changes.push(s),
+  });
+  assert.deepEqual(q.enqueue([E('a'), E('b')]), ['a', 'b']);
+  q.enqueue(E('c'));
+  await q.whenIdle();
+  assert.deepEqual(order, ['a', 'b', 'c']);
+  assert.equal(maxActive, 1);
+  const st = q.getState();
+  assert.deepEqual(st.items.map((i) => i.status), ['done', 'done', 'done']);
+  assert.equal(st.items[0].skippedBytes, 90);
+  assert.equal(st.items[0].phase, 'download');
+  assert.equal('junk' in st.items[0], false);
+  assert.equal('controller' in st.items[0], false);
+  assert.equal(st.active, false);
+  assert.ok(changes.some((s) => s.running === 'b'));
+  q.clearFinished();
+  assert.equal(q.getState().items.length, 0);
+});
+
+test('createDownloadQueue: duplicates and installed songs are skipped', async () => {
+  const ran = [];
+  const q = createDownloadQueue({
+    runItem: async (e) => { ran.push(e.uid); await tick(); },
+    isInstalled: (e) => e.uid === 'have',
+  });
+  q.enqueue([E('a'), E('a'), E('have')]);
+  assert.deepEqual(q.enqueue(E('a')), []); // running
+  await q.whenIdle();
+  assert.deepEqual(q.enqueue(E('a')), []); // done
+  await q.whenIdle();
+  assert.deepEqual(ran, ['a']);
+  assert.deepEqual(q.getState().items.map((i) => [i.uid, i.status]), [['a', 'done'], ['have', 'skipped']]);
+  assert.equal(q.getState().counts.skipped, 1);
+});
+
+test('createDownloadQueue: cancel a queued item, the running one, or all', async () => {
+  const ran = [];
+  const q = createDownloadQueue({
+    runItem: (e, { signal }) => new Promise((resolve, reject) => {
+      ran.push(e.uid);
+      signal.addEventListener('abort', () => reject(new DOMException('cancelled', 'AbortError')));
+    }),
+  });
+  q.enqueue([E('a'), E('b'), E('c'), E('d')]);
+  await tick();
+  assert.equal(q.getState().running, 'a');
+  assert.ok(q.cancelItem('b'));        // queued
+  assert.ok(q.cancelItem('a'));        // running -> aborted
+  await tick();
+  assert.equal(q.getState().running, 'c');
+  q.cancelAll();
+  await q.whenIdle();
+  assert.deepEqual(ran, ['a', 'c']);
+  assert.deepEqual(q.getState().items.map((i) => i.status), ['cancelled', 'cancelled', 'cancelled', 'cancelled']);
+  assert.equal(q.cancelItem('zzz'), false);
+  // Cancelled items can be queued again.
+  assert.deepEqual(q.enqueue(E('b')), ['b']);
+  q.cancelAll();
+  await q.whenIdle();
+});
+
+test('createDownloadQueue: errors, retryFailed', async () => {
+  let fails = 1;
+  const q = createDownloadQueue({
+    runItem: async (e) => {
+      await tick();
+      if (e.uid === 'bad' && fails-- > 0) throw new Error('HTTP 500');
+    },
+  });
+  q.enqueue([E('bad'), E('ok')]);
+  await q.whenIdle();
+  let st = q.getState();
+  assert.deepEqual(st.items.map((i) => [i.uid, i.status, i.error]), [['bad', 'error', 'HTTP 500'], ['ok', 'done', null]]);
+  assert.equal(q.retryFailed(), 1);
+  await q.whenIdle();
+  st = q.getState();
+  assert.deepEqual(st.items.map((i) => i.status), ['done', 'done']);
+});
+
+test('createDownloadQueue: running out of storage stops the rest (retryable)', async () => {
+  const ran = [];
+  let full = true;
+  const q = createDownloadQueue({
+    runItem: async (e) => {
+      ran.push(e.uid);
+      await tick();
+      if (e.uid === 'b' && full) throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+    },
+  });
+  q.enqueue([E('a'), E('b'), E('c'), E('d')]);
+  await q.whenIdle();
+  assert.deepEqual(ran, ['a', 'b']);
+  const st = q.getState();
+  assert.deepEqual(st.items.map((i) => i.status), ['done', 'error', 'error', 'error']);
+  assert.match(st.items[2].error, /storage space/);
+  // Same for an app error that says so.
+  const q2 = createDownloadQueue({ runItem: async (e) => { if (e.uid === 'x') throw new Error('Not enough storage space for this song'); } });
+  q2.enqueue([E('x'), E('y')]);
+  await q2.whenIdle();
+  assert.deepEqual(q2.getState().items.map((i) => i.status), ['error', 'error']);
+  // After freeing space, retry picks them all up.
+  full = false;
+  assert.equal(q.retryFailed(), 3);
+  await q.whenIdle();
+  assert.deepEqual(ran, ['a', 'b', 'b', 'c', 'd']);
+});

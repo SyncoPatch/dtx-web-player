@@ -21,6 +21,7 @@
     <div class="actions">
       <button id="btn-import-zip" class="btn primary" title="DTX song ZIPs or Guitar Pro files (.gp, .gp3–.gp5, .gpx)">Import ZIP / GP</button>
       <button id="btn-import-url" class="btn">Import URL</button>
+      <button id="btn-catalog" class="btn" title="Browse community song lists and download songs straight into the library">Browse &amp; Download</button>
       <button id="btn-import-folder" class="btn">Import Folder</button>
       <button id="btn-settings" class="btn">Settings</button>
     </div>
@@ -33,6 +34,7 @@
   <section id="lib-bar">
     <div class="lib-row">
       <nav id="lib-crumbs" aria-label="Library location"></nav>
+      <button id="lib-dl-pill" class="dl-pill" hidden title="Downloads in progress — open the song catalog"></button>
       <button id="btn-new-box" class="btn small" title="Create a box (folder) in the box you're in">New box</button>
       <button id="btn-export-lib" class="btn small" title="Download this box, or the whole library at the top level, as DTXMania folders">Export</button>
     </div>
@@ -110,6 +112,110 @@
   <input type="file" id="file-skin" accept=".zip,application/zip" hidden>
 </main>
 
+<main id="screen-catalog" class="screen" hidden>
+  <header class="topbar">
+    <button id="cat-back" class="btn">&larr; Library</button>
+    <div id="cat-head">
+      <h1>Song Catalog</h1>
+      <span id="cat-status"></span>
+    </div>
+    <div class="actions">
+      <button id="cat-sources-btn" class="btn">Sources &amp; Directory…</button>
+      <button id="cat-refresh" class="btn" title="Reload the song lists">Refresh</button>
+    </div>
+  </header>
+  <section id="cat-bar">
+    <div class="lib-row">
+      <input id="cat-search" type="search" placeholder="Search title, artist, charter, anime…" autocomplete="off" spellcheck="false">
+      <select id="cat-source" title="Source"><option value="">All sources</option></select>
+      <select id="cat-charter" title="Charter"><option value="">All charters</option></select>
+    </div>
+    <div class="lib-row lib-filters">
+      <label>Level <input id="cat-lvl-min" type="number" min="0" max="10" step="0.1" inputmode="decimal" placeholder="min"></label>
+      <span class="lib-dash">–</span>
+      <input id="cat-lvl-max" type="number" min="0" max="10" step="0.1" inputmode="decimal" placeholder="max" aria-label="Maximum level">
+      <select id="cat-status-flt" title="Library status">
+        <option value="">All</option>
+        <option value="new">Not installed</option>
+        <option value="installed">Installed</option>
+      </select>
+      <select id="cat-direct-flt" title="Which songs to list">
+        <option value="direct">Auto-downloadable</option>
+        <option value="all">All incl. external</option>
+      </select>
+      <label>Sort <select id="cat-sort">
+        <option value="newest">Newest</option>
+        <option value="title">Title</option>
+        <option value="artist">Artist</option>
+        <option value="charter">Charter</option>
+        <option value="level">Level</option>
+      </select></label>
+      <button id="cat-clear" class="btn small">Clear</button>
+    </div>
+    <div class="lib-row cat-batch">
+      <button id="cat-sel-vis" class="btn small">Select visible</button>
+      <button id="cat-sel-clear" class="btn small" disabled>Clear selection</button>
+      <button id="cat-dl-sel" class="btn small primary" disabled>Download selected</button>
+      <button id="cat-dl-filtered" class="btn small" disabled>Download filtered</button>
+      <label>Import into <select id="cat-dest">
+        <option value="current">Current box</option>
+        <option value="charter">Box per charter</option>
+        <option value="source">Box per source</option>
+      </select></label>
+    </div>
+  </section>
+  <ul id="cat-list"></ul>
+  <section id="cat-queue" hidden aria-label="Downloads">
+    <div class="catq-head">
+      <button id="catq-toggle" class="btn small" aria-expanded="false" title="Show every download">▸</button>
+      <div class="catq-now">
+        <div id="catq-title"></div>
+        <div id="catq-phase"></div>
+        <div class="catq-bar"><div id="catq-fill"></div></div>
+      </div>
+      <span id="catq-counts"></span>
+      <span class="catq-actions">
+        <button id="catq-cancel-all" class="btn small">Cancel all</button>
+        <button id="catq-retry" class="btn small">Retry failed</button>
+        <button id="catq-clear" class="btn small">Clear finished</button>
+      </span>
+    </div>
+    <ul id="catq-list" hidden></ul>
+  </section>
+  <dialog id="catalog-sources-dialog" class="panel-box">
+    <div class="panel-head">
+      <h2>Sources &amp; Community Directory</h2>
+      <button id="cats-close" class="btn small" title="Close" aria-label="Close">&times;</button>
+    </div>
+    <div class="cats-tabs" role="tablist">
+      <button class="btn small toggle active" role="tab" data-tab="sources" aria-selected="true">Sources</button>
+      <button class="btn small toggle" role="tab" data-tab="directory" aria-selected="false">Community Directory</button>
+    </div>
+    <div id="cats-sources" role="tabpanel">
+      <ul id="cats-list"></ul>
+      <form id="cats-add">
+        <h3>Add custom source</h3>
+        <p class="panel-note">A Google Sheet link, an archive.org/details/… item, a JSON catalog, or a meta-index JSON listing several sources.</p>
+        <label class="field-row">Link <input id="cats-url" type="url" required placeholder="https://docs.google.com/spreadsheets/d/…" autocomplete="off" spellcheck="false"></label>
+        <label class="field-row">Name <input id="cats-name" maxlength="120" placeholder="optional"></label>
+        <label class="field-row">Default charter <input id="cats-charter" maxlength="120" placeholder="optional"></label>
+        <p id="cats-add-msg" class="panel-note" hidden></p>
+        <div class="panel-foot"><button id="cats-add-btn" class="btn primary">Add &amp; Load</button></div>
+      </form>
+    </div>
+    <div id="cats-directory" role="tabpanel" hidden>
+      <input id="catd-search" type="search" placeholder="Filter charters, packs, hosts…" autocomplete="off" spellcheck="false">
+      <h3>Featured Packs, Archives &amp; Skins</h3>
+      <ul id="catd-featured" class="catd-list"></ul>
+      <h3>Active Charters</h3>
+      <ul id="catd-active" class="catd-list"></ul>
+      <details id="catd-inactive-wrap">
+        <summary>Archived / Inactive Charters</summary>
+        <ul id="catd-inactive" class="catd-list"></ul>
+      </details>
+    </div>
+  </dialog>
+</main>
 <main id="screen-player" class="screen" hidden>
   <header class="topbar">
     <button id="btn-back" class="btn">&larr; Songs</button>

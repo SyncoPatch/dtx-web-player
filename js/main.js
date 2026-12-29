@@ -1,17 +1,22 @@
 // App wiring: import (ZIP / folder), persisted song list, playback screen.
 
-import { extractZip } from './zip.js';
+import { extractZip, extractRemoteZip } from './zip.js';
 import { createZip } from './zipwrite.js';
 import { parseDTX, decodeText } from './dtx.js';
 import {
   listSongs, addSong, patchSong, getSong, deleteSong, getSongFiles, listFileMeta,
   listSkins, addSkin, deleteSkin, getBoxes, updateBoxes,
+  getCatalogCache, putCatalogCache, deleteCatalogCache,
 } from './db.js';
 import {
   normPath, dirname, basename, makeResolver, scanTree,
   searchTerms, matchTerms, songHaystack, boxPathOf, descendantIds, passesFilters, SORTS,
-  writeBoxDef, encodeShiftJIS,
+  writeBoxDef, encodeShiftJIS, AUDIO_EXTS, normalizeForSearch, normLevel,
 } from './library.js';
+import {
+  BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, parseSourceInput, fetchCatalogSource,
+  distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
+} from './catalog.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
 import { Skin, collectSkinFiles } from './skin.js';
 import { isGuitarProFile, convertGuitarPro } from './gp.js'; // alphaTab itself loads lazily
@@ -197,6 +202,17 @@ function isVideoPath(path) {
 
 const skipVideo = () => (settings.keepVideos ? null : isVideoPath);
 
+// Remote-ZIP progress (zip.js extractRemoteZip onProgress) as one line:
+// "Downloading 11.4 MB / 12.1 MB · skipping 311 MB video".
+function dlProgressText(p) {
+  if (!p) return 'Downloading…';
+  if (p.phase === 'import') return 'Importing…';
+  if (p.phase === 'extract') return p.total ? `Extracting ${p.loaded} / ${p.total}…` : 'Extracting…';
+  const got = fmtSize(p.loaded || 0);
+  const skip = p.skippedBytes > 0 ? ` · skipping ${fmtSize(p.skippedBytes)} video` : '';
+  return p.total ? `Downloading ${got} / ${fmtSize(p.total)}${skip}` : `Downloading ${got}…${skip}`;
+}
+
 // "Skipped 2 video files (180.3 MB) …" for an import summary, or ''.
 function skippedVideosNote(skipped) {
   if (!skipped.length) return '';
@@ -232,12 +248,16 @@ const readText = async (blob) => decodeText(await blob.arrayBuffer());
 // song already in the library (same box, folder and charts) is skipped, so
 // re-importing an updated library adds only what's new.
 // Returns { imported, duplicates, failed: [{ title, error }], boxes, stopped }.
-async function importTree(fallbackTitle, entries) {
-  showOverlay('Reading charts…');
+// opts: targetBoxId (box to import into instead of the open one; null = top
+// level), catalogUid / catalogUrl / charter (stored on the song record so the
+// catalog sees it as installed), silent (no overlay: the background queue).
+async function importTree(fallbackTitle, entries, opts = {}) {
+  const { targetBoxId = undefined, catalogUid = null, catalogUrl = null, charter = null, silent = false } = opts;
+  if (!silent) showOverlay('Reading charts…');
   const { boxes, songs } = await scanTree(entries, readText);
   if (!songs.length) throw new Error('No .dtx files found in the import.');
 
-  const base = libraryBox();
+  const base = targetBoxId !== undefined ? targetBoxId : libraryBox();
   const keyToId = new Map();
   let newBoxes = 0;
   if (boxes.length) {
@@ -270,7 +290,7 @@ async function importTree(fallbackTitle, entries) {
     const title = sc.title || fallbackTitle;
     const key = songKey(box, sc.folder, sc.dtxs.map((d) => d.path));
     if (have.has(key)) { res.duplicates++; continue; }
-    el.overlayText.textContent = songs.length > 1 ? `Importing ${i + 1} / ${songs.length} — ${title}` : `Importing ${title}…`;
+    if (!silent) el.overlayText.textContent = songs.length > 1 ? `Importing ${i + 1} / ${songs.length} — ${title}` : `Importing ${title}…`;
     const song = {
       id: newId(),
       title,
@@ -282,6 +302,8 @@ async function importTree(fallbackTitle, entries) {
       box,
       folder: sc.folder,
     };
+    if (catalogUid || catalogUrl) song.catalog = { uid: catalogUid, url: catalogUrl };
+    if (charter) song.charter = charter;
     try {
       await storeSong(song, sc.files);
       have.add(key);
@@ -466,36 +488,25 @@ async function importZipFiles(fileList) {
 }
 
 async function importFromUrl() {
-  const url = (prompt('URL of a ZIP containing .dtx charts and audio:') || '').trim();
+  const url = (prompt('URL of a ZIP containing .dtx charts and audio (a direct link, Google Drive file, archive.org or GitHub):') || '').trim();
   if (!url) return;
+  const resolved = resolveDownloadUrl(url);
+  if (!resolved.direct) {
+    if (resolved.host === 'invalid') alert(`Can’t import from this link:\n${resolved.reason}.`);
+    else if (confirm(`This link can’t be downloaded inside the browser:\n${resolved.reason}.\n\nOpen it in a new tab instead?`)) {
+      window.open(resolved.url, '_blank', 'noopener,noreferrer');
+    }
+    return;
+  }
   try {
     showOverlay('Downloading…');
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
-
-    let zip;
-    const total = Number(resp.headers.get('Content-Length')) || 0;
-    if (resp.body && total) {
-      const reader = resp.body.getReader();
-      const parts = [];
-      let got = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        parts.push(value);
-        got += value.length;
-        el.overlayText.textContent = `Downloading… ${fmtSize(got)} / ${fmtSize(total)}`;
-      }
-      zip = new Blob(parts);
-    } else {
-      zip = await resp.blob();
-    }
-
-    const name = decodeURIComponent(
-      new URL(url, location.href).pathname.split('/').pop() || 'download.zip',
-    );
-    showOverlay(`Extracting ${name}…`);
-    const entries = await extractZip(zip, { skip: skipVideo() });
+    const entries = await extractRemoteZip(resolved.url, {
+      skip: skipVideo(),
+      onProgress: (p) => { el.overlayText.textContent = dlProgressText(p); },
+    });
+    let name = 'download';
+    try { name = decodeURIComponent(new URL(url, location.href).pathname.split('/').pop() || name); } catch { /* keep */ }
+    if (resolved.fileId) name = 'Google Drive download';
     const r = await importTree(
       name.replace(/\.zip$/i, ''),
       entries.map((e) => ({ path: e.name, blob: e.blob })),
@@ -595,6 +606,7 @@ async function renderSongList() {
     return [s.id, songHaystack(s, paths.get(b))];
   }));
   paintLibrary();
+  catalogLibraryChanged();
   backfillArtists(songs.filter((s) => s.artist === undefined));
 }
 
@@ -1386,6 +1398,7 @@ document.addEventListener('pointerdown', (e) => {
 // opts.fileMap reuses already-loaded files (and so their decoded audio);
 // opts.at starts at that song time; opts.autoplay = false stays paused.
 async function openChart(song, chartInfo, { fileMap = null, at = 0, autoplay = true } = {}) {
+  stopPreview(); // AUDIO_CONTRACT §7: no catalog preview over chart playback
   try {
     showOverlay('Loading files…');
     if (!fileMap) {
@@ -3310,13 +3323,14 @@ document.addEventListener('keydown', (e) => {
     if (openMenu) closeCardMenu();
     else if (!lanePanel.hidden) lanePanel.hidden = true;
     else if (!el.screenPlayer.hidden) backToSelect();
+    else if (catalogVisible() && !document.querySelector('dialog[open]') && e.target.id !== 'cat-search') closeCatalog();
     return;
   }
   if (el.screenPlayer.hidden) {
     const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) || document.querySelector('dialog[open]') || !lanePanel.hidden;
     if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      $('lib-search').focus();
+      $(catalogVisible() ? 'cat-search' : 'lib-search').focus();
     }
     return;
   }
@@ -3330,6 +3344,980 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     pinAtPlayhead();
   }
+});
+
+// ---- song catalog: browse & download ----
+// Song lists from community sources (catalog.js), cached per source in
+// IndexedDB, downloaded one at a time by a background queue. Previews use a
+// standalone <audio> element, never the player's AudioContext
+// (docs/AUDIO_CONTRACT.md §7).
+
+const CAT_SOURCES_KEY = 'dtx-catalog-sources';
+const CAT_PAGE = 60;
+const CAT_MAX_AGE = 24 * 3600 * 1000;
+
+// { custom: [source defs], enabled: { id: bool } (user choices), dest, direct, sort }
+const catPrefs = { custom: [], enabled: {}, dest: 'current', direct: 'direct', sort: 'newest' };
+try {
+  const saved = JSON.parse(localStorage.getItem(CAT_SOURCES_KEY) || 'null');
+  const custom = Array.isArray(saved) ? saved : saved?.custom;
+  if (Array.isArray(custom)) catPrefs.custom = custom.filter((s) => s && typeof s === 'object' && s.id && s.type);
+  if (saved?.enabled && typeof saved.enabled === 'object') catPrefs.enabled = saved.enabled;
+  for (const k of ['dest', 'direct', 'sort']) if (typeof saved?.[k] === 'string') catPrefs[k] = saved[k];
+} catch { /* keep defaults */ }
+
+function saveCatPrefs() {
+  try { localStorage.setItem(CAT_SOURCES_KEY, JSON.stringify(catPrefs)); } catch { /* storage blocked */ }
+}
+
+const catData = new Map();     // sourceId -> { entries, fetchedAt, missing, error }
+const catLoading = new Map();  // sourceId -> refresh promise
+const catExplicit = new Set(); // fallback sources the user refreshed by hand
+let catCachesRead = false;
+let catEntries = [];           // merged, de-duplicated entries of the active sources
+let catByUid = new Map();
+let catMatcher = buildInstalledMatcher([]);
+let catFiltered = [];
+let catFilteredDl = 0;         // direct, not installed, not queued among catFiltered
+let catShown = CAT_PAGE;
+const catSel = new Set();      // selected uids
+const catCards = new Map();    // uid -> { entry, li, cb, acts, prog, sig } of rendered cards
+
+const catalogVisible = () => !$('screen-catalog').hidden;
+
+function catSources() {
+  return [...BUILTIN_SOURCES, ...catPrefs.custom].map((s) => ({ ...s, enabled: catPrefs.enabled[s.id] ?? s.enabled !== false }));
+}
+
+// A primary index (community.json) that loaded songs makes the sources it
+// stands in for unnecessary, unless the user asked for them.
+function catCovered(s) {
+  if (!s.fallbackFor) return false;
+  const primary = catSources().find((p) => p.id === s.fallbackFor);
+  const d = catData.get(s.fallbackFor);
+  if (!primary?.enabled || !d || d.missing || !d.entries?.length) return false;
+  return catPrefs.enabled[s.id] !== true && !catExplicit.has(s.id);
+}
+const catActive = () => catSources().filter((s) => s.enabled && !catCovered(s));
+
+async function readCatalogCaches() {
+  if (catCachesRead) return;
+  catCachesRead = true;
+  await Promise.all(catSources().map(async (s) => {
+    if (catData.has(s.id)) return;
+    try {
+      const c = await getCatalogCache(s.id);
+      if (c && Array.isArray(c.entries)) catData.set(s.id, { entries: c.entries, fetchedAt: c.fetchedAt || 0, missing: !!c.missing, error: null });
+    } catch (err) {
+      console.warn('catalog cache read failed', s.id, err);
+    }
+  }));
+}
+
+function refreshSource(s) {
+  if (catLoading.has(s.id)) return catLoading.get(s.id);
+  const p = (async () => {
+    const prev = catData.get(s.id);
+    try {
+      const r = await fetchCatalogSource(s);
+      const data = { entries: r.entries, fetchedAt: r.fetchedAt, missing: !!r.missing };
+      catData.set(s.id, { ...data, error: null });
+      putCatalogCache(s.id, data).catch((err) => console.warn('catalog cache write failed', s.id, err));
+    } catch (err) {
+      console.warn('catalog source failed', s.id, err);
+      catData.set(s.id, { entries: prev?.entries || [], fetchedAt: prev?.fetchedAt || 0, missing: !!prev?.missing, error: err?.message || String(err) });
+    } finally {
+      catLoading.delete(s.id);
+    }
+    rebuildCatalog();
+  })();
+  catLoading.set(s.id, p);
+  paintCatStatus();
+  if ($('catalog-sources-dialog').open) paintSourcesList();
+  return p;
+}
+
+// Refresh sources with no cache or a cache older than a day (all with force).
+// Primary indexes go first: whether they have songs decides the fallbacks.
+async function autoRefreshCatalog(force = false) {
+  const stale = (s) => {
+    const d = catData.get(s.id);
+    return force || !d || d.missing || !d.fetchedAt || Date.now() - d.fetchedAt > CAT_MAX_AGE;
+  };
+  const enabled = catSources().filter((s) => s.enabled);
+  const primaryIds = new Set(enabled.map((s) => s.fallbackFor).filter(Boolean));
+  await Promise.all(enabled.filter((s) => primaryIds.has(s.id) && stale(s)).map(refreshSource));
+  await Promise.all(catActive().filter((s) => !primaryIds.has(s.id) && stale(s)).map(refreshSource));
+}
+
+const entryRichness = (e) => (e.direct ? 4 : 0) + Object.keys(e.levels || {}).length
+  + ['artist', 'charter', 'bpm', 'bannerUrl', 'previewUrl', 'youtube', 'comment', 'addedAt', 'genre', 'folder']
+    .reduce((n, k) => n + (e[k] != null && e[k] !== '' ? 1 : 0), 0);
+
+// One entry per song across sources: same uid or same Google Drive file.
+// The richer entry wins; its blanks are filled from the other.
+function mergeCatalogEntries(lists) {
+  const out = [];
+  const at = new Map();
+  for (const e of lists.flat()) {
+    if (!e?.uid) continue;
+    const fileId = e.host === 'gdrive' && e.url ? resolveDownloadUrl(e.url).fileId : null;
+    const keys = ['u:' + e.uid];
+    if (fileId) keys.push('gd:' + fileId);
+    const i = keys.map((k) => at.get(k)).find((v) => v != null);
+    if (i == null) {
+      const idx = out.push(e) - 1;
+      for (const k of keys) at.set(k, idx);
+      continue;
+    }
+    const cur = out[i];
+    const [keep, other] = entryRichness(e) > entryRichness(cur) ? [e, cur] : [cur, e];
+    const merged = { ...keep };
+    for (const [k, v] of Object.entries(other)) {
+      if ((merged[k] == null || merged[k] === '') && v != null && v !== '') merged[k] = v;
+    }
+    if (!Object.keys(merged.levels || {}).length && Object.keys(other.levels || {}).length) {
+      merged.levels = other.levels;
+      merged.level = other.level;
+    }
+    out[i] = merged;
+    for (const k of keys) at.set(k, i);
+  }
+  return out;
+}
+
+function rebuildCatalog() {
+  catEntries = mergeCatalogEntries(catActive().map((s) => catData.get(s.id)?.entries || []));
+  catByUid = new Map(catEntries.map((e) => [e.uid, e]));
+  for (const uid of catSel) if (!catByUid.has(uid)) catSel.delete(uid);
+  fillCatSelects();
+  if (catalogVisible()) paintCatalog();
+  paintCatStatus();
+  if ($('catalog-sources-dialog').open) paintSourcesList();
+}
+
+function setOptions(sel, first, opts) {
+  const keep = sel.value;
+  const o0 = new Option(first, '');
+  sel.replaceChildren(o0, ...opts.map(([value, label]) => new Option(label, value)));
+  sel.value = opts.some(([v]) => v === keep) ? keep : '';
+}
+
+function fillCatSelects() {
+  const sources = new Map();
+  for (const e of catEntries) {
+    const s = sources.get(e.sourceId);
+    if (s) s.n++;
+    else sources.set(e.sourceId, { name: e.sourceName || e.sourceId, n: 1 });
+  }
+  setOptions($('cat-source'), 'All sources', [...sources].map(([id, s]) => [id, `${s.name} (${s.n})`]));
+  setOptions($('cat-charter'), 'All charters', distinctCharters(catEntries).map((c) => [c.name, `${c.name} (${c.count})`]));
+}
+
+function fmtAgo(t) {
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}
+
+function paintCatStatus() {
+  const active = catActive();
+  const loading = active.filter((s) => catLoading.has(s.id));
+  const failed = active.filter((s) => catData.get(s.id)?.error);
+  const times = active.map((s) => catData.get(s.id)?.fetchedAt).filter(Boolean);
+  const bits = [`${catEntries.length.toLocaleString()} song${catEntries.length === 1 ? '' : 's'}`];
+  if (loading.length) bits.push(`loading ${loading.map((s) => s.name).join(', ')}…`);
+  else if (times.length) bits.push(`synced ${fmtAgo(Math.min(...times))}`);
+  if (failed.length) bits.push(`⚠ ${failed.length} source${failed.length === 1 ? '' : 's'} failed`);
+  const st = $('cat-status');
+  st.textContent = bits.join(' · ');
+  st.title = failed.map((s) => `${s.name}: ${catData.get(s.id).error}`).join('\n');
+  $('cat-refresh').disabled = loading.length > 0;
+}
+
+function catOpts() {
+  return {
+    query: $('cat-search').value,
+    sourceId: $('cat-source').value || null,
+    charter: $('cat-charter').value || null,
+    levelMin: $('cat-lvl-min').value,
+    levelMax: $('cat-lvl-max').value,
+    status: $('cat-status-flt').value,
+    directOnly: $('cat-direct-flt').value !== 'all',
+    sort: $('cat-sort').value,
+  };
+}
+
+const catBusy = (uid) => ['queued', 'running', 'done'].includes(catQueueByUid.get(uid)?.status);
+const catCanDownload = (e) => e.direct && !!e.downloadUrl && !isEntryInstalled(e, catMatcher) && !catBusy(e.uid);
+
+function catEmptyText() {
+  if (catLoading.size && !catEntries.length) return 'Loading song lists…';
+  if (!catEntries.length) return 'No songs loaded. Check Sources & Directory… or Refresh.';
+  if ($('cat-direct-flt').value !== 'all') return 'No auto-downloadable songs match. Try “All incl. external”.';
+  return 'No songs match.';
+}
+
+function paintCatalog() {
+  catFiltered = filterCatalog(catEntries, catOpts(), catMatcher);
+  catCards.clear();
+  const list = $('cat-list');
+  list.replaceChildren();
+  if (!catFiltered.length) list.append(libNote('lib-empty', catEmptyText()));
+  appendCatPage(0);
+  recountCatFiltered();
+}
+
+// Render cards [from, catShown) and the "Show more" row.
+function appendCatPage(from) {
+  const list = $('cat-list');
+  list.querySelector(':scope > .lib-more')?.remove();
+  const frag = document.createDocumentFragment();
+  for (const e of catFiltered.slice(from, catShown)) frag.append(safeCatCard(e));
+  if (catFiltered.length > catShown) {
+    const more = document.createElement('li');
+    more.className = 'lib-more';
+    const btn = document.createElement('button');
+    btn.className = 'btn';
+    btn.textContent = `Show more (${catFiltered.length - catShown} left)`;
+    btn.onclick = () => {
+      const start = catShown;
+      catShown += CAT_PAGE;
+      appendCatPage(start);
+    };
+    more.append(btn);
+    frag.append(more);
+  }
+  list.append(frag);
+}
+
+function recountCatFiltered() {
+  catFilteredDl = catFiltered.reduce((n, e) => n + (catCanDownload(e) ? 1 : 0), 0);
+  paintCatBatch();
+}
+
+function paintCatBatch() {
+  const n = catSel.size;
+  $('cat-sel-clear').disabled = !n;
+  $('cat-dl-sel').disabled = !n;
+  $('cat-dl-sel').textContent = n ? `Download selected (${n})` : 'Download selected';
+  $('cat-dl-filtered').disabled = !catFilteredDl;
+  $('cat-dl-filtered').textContent = catFilteredDl ? `Download filtered (${catFilteredDl})` : 'Download filtered';
+}
+
+// http(s) or same-origin relative links only (sheets and JSON are untrusted).
+function safeUrl(u) {
+  if (!u) return null;
+  try {
+    const url = new URL(String(u), location.href);
+    return /^https?:$/.test(url.protocol) ? url.href : null;
+  } catch { return null; }
+}
+
+function linkBtn(text, href, title) {
+  const url = safeUrl(href);
+  if (!url) return null;
+  const a = document.createElement('a');
+  a.className = 'btn small';
+  a.textContent = text;
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  if (title) a.title = title;
+  return a;
+}
+
+function smallBtn(text, onclick, { title = '', cls = '' } = {}) {
+  const b = document.createElement('button');
+  b.className = `btn small ${cls}`.trim();
+  b.textContent = text;
+  if (title) b.title = title;
+  b.onclick = onclick;
+  return b;
+}
+
+const LEVEL_CHIPS = [['bsc', 'BSC'], ['adv', 'ADV'], ['ext', 'EXT'], ['mas', 'MAS'], ['real', 'REAL'], ['lv', 'LV']];
+
+function safeCatCard(e) {
+  try {
+    return catCard(e);
+  } catch (err) {
+    console.error('catalog card failed', e?.uid, err);
+    return libNote('song-card damaged', `${e?.title || 'Unknown song'} (couldn’t be shown)`);
+  }
+}
+
+function catCard(e) {
+  const li = document.createElement('li');
+  li.className = 'cat-card';
+  const side = document.createElement('div');
+  side.className = 'cat-side';
+  const cb = document.createElement('input');
+  cb.type = 'checkbox';
+  cb.title = 'Select for batch download';
+  cb.setAttribute('aria-label', `Select ${e.title}`);
+  cb.onchange = () => {
+    if (cb.checked) catSel.add(e.uid); else catSel.delete(e.uid);
+    li.classList.toggle('selected', cb.checked);
+    paintCatBatch();
+  };
+  side.append(cb);
+  const banner = safeUrl(e.bannerUrl);
+  if (banner) {
+    const img = document.createElement('img');
+    img.className = 'cat-banner';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    img.onerror = () => {
+      img.remove();
+      li.classList.toggle('no-side', cb.hidden);
+    };
+    img.src = banner;
+    side.append(img);
+  }
+
+  const main = document.createElement('div');
+  main.className = 'cat-main';
+  const title = document.createElement('div');
+  title.className = 'cat-title';
+  title.textContent = e.title;
+  title.title = e.title;
+  main.append(title);
+  const sub = document.createElement('div');
+  sub.className = 'cat-sub';
+  const artist = document.createElement('span');
+  artist.className = 'cat-artist';
+  artist.textContent = e.artist || '';
+  artist.title = e.artist || '';
+  sub.append(artist);
+  if (e.charter) {
+    const pill = document.createElement('button');
+    pill.className = 'cat-charter';
+    pill.textContent = e.charter;
+    pill.title = `Show only songs by ${e.charter}`;
+    pill.onclick = () => setCharterFilter(e.charter);
+    sub.append(pill);
+  }
+  main.append(sub);
+  const metaText = [e.bpm ? `BPM ${fmtBpm(e.bpm)}` : '', e.genre, e.comment, e.size ? fmtSize(e.size) : ''].filter(Boolean).join(' · ');
+  if (metaText) {
+    const meta = document.createElement('div');
+    meta.className = 'cat-meta';
+    meta.textContent = metaText;
+    meta.title = metaText;
+    main.append(meta);
+  }
+  const chips = LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null);
+  if (chips.length) {
+    const lv = document.createElement('div');
+    lv.className = 'cat-levels';
+    for (const [k, label] of chips) {
+      const chip = document.createElement('span');
+      chip.className = `cat-lv ${k}`;
+      chip.textContent = `${label} ${normLevel(Number(e.levels[k])).toFixed(2)}`;
+      lv.append(chip);
+    }
+    main.append(lv);
+  }
+
+  const acts = document.createElement('div');
+  acts.className = 'cat-actions';
+  li.append(side, main, acts);
+  const card = { entry: e, li, cb, acts, prog: null, sig: null };
+  catCards.set(e.uid, card);
+  paintCardActs(card);
+  return li;
+}
+
+function setCharterFilter(name) {
+  const sel = $('cat-charter');
+  const key = normalizeForSearch(name).trim();
+  const opt = [...sel.options].find((o) => o.value && normalizeForSearch(o.value).trim() === key);
+  sel.value = opt ? opt.value : '';
+  catShown = CAT_PAGE;
+  paintCatalog();
+  $('cat-list').scrollTop = 0;
+}
+
+// The action row of a card. Rebuilt only when its state changes, so a
+// button is never swapped out mid-click by progress updates.
+function paintCardActs(c) {
+  const e = c.entry;
+  const it = catQueueByUid.get(e.uid);
+  const st = it?.status || null;
+  const installed = isEntryInstalled(e, catMatcher);
+  const inLib = installed || st === 'done' || st === 'skipped';
+  const sig = [inLib, st, previewUid === e.uid, previewFailed.has(e.uid)].join('|');
+  if (sig === c.sig) {
+    if (c.prog && st === 'running') c.prog.textContent = dlProgressText(it.phase ? it : null);
+    return;
+  }
+  c.sig = sig;
+  const selectable = e.direct && !!e.downloadUrl && !inLib && st !== 'queued' && st !== 'running';
+  c.cb.hidden = !selectable;
+  if (!selectable) catSel.delete(e.uid);
+  c.cb.checked = catSel.has(e.uid);
+  c.li.classList.toggle('selected', c.cb.checked);
+  c.li.classList.toggle('installed', inLib);
+  c.li.classList.toggle('no-side', c.cb.hidden && !c.li.querySelector('.cat-banner'));
+  c.prog = null;
+
+  const nodes = [];
+  if (e.previewUrl) nodes.push(previewButton(e));
+  if (e.youtube) nodes.push(linkBtn('YouTube ↗', `https://www.youtube.com/watch?v=${encodeURIComponent(e.youtube)}`, 'Watch on YouTube'));
+  const push = document.createElement('span');
+  push.className = 'cat-push';
+  if (st === 'queued' || st === 'running') {
+    const prog = document.createElement('span');
+    prog.className = 'cat-prog';
+    prog.textContent = st === 'queued' ? 'Queued' : dlProgressText(it.phase ? it : null);
+    if (st === 'running') c.prog = prog;
+    push.append(prog, smallBtn('Cancel', () => catQueue.cancelItem(e.uid)));
+  } else if (inLib) {
+    const badge = document.createElement('span');
+    badge.className = 'cat-badge';
+    badge.textContent = 'In library ✓';
+    push.append(badge);
+  } else if (st === 'error') {
+    const err = document.createElement('span');
+    err.className = 'cat-err';
+    err.textContent = 'Failed';
+    err.title = it.error || '';
+    push.append(err, smallBtn('Retry', () => enqueueCatalog([e]), { title: it.error || '' }));
+  } else if (!e.direct) {
+    const open = linkBtn('Open link ↗', e.url || e.homepage, e.reason || 'Open in a new tab');
+    if (open) push.append(open);
+    else {
+      const none = document.createElement('span');
+      none.className = 'cat-meta';
+      none.textContent = e.reason || 'No download link';
+      push.append(none);
+    }
+  } else {
+    push.append(smallBtn('Download', () => enqueueCatalog([e]), { cls: 'primary', title: e.downloadUrl }));
+  }
+  c.acts.replaceChildren(...nodes.filter(Boolean), push);
+}
+
+function repaintCard(uid) {
+  const c = uid != null && catCards.get(uid);
+  if (c) paintCardActs(c);
+}
+
+// ---- catalog: preview audio (one standalone element) ----
+
+const previewAudio = new Audio();
+previewAudio.preload = 'none';
+let previewUid = null;
+const previewFailed = new Set();
+const isOggUrl = (u) => /\.og[ga](?:[?#]|$)/i.test(String(u || ''));
+
+function previewButton(e) {
+  const url = safeUrl(e.previewUrl);
+  const unsupported = isOggUrl(url) && !previewAudio.canPlayType('audio/ogg');
+  if (!url || unsupported || previewFailed.has(e.uid)) {
+    // A disabled button shows no tooltip in some browsers: put it on a wrapper.
+    const wrap = document.createElement('span');
+    wrap.title = unsupported
+      ? `OGG preview unsupported in Safari${e.youtube ? ' — try YouTube' : ''}`
+      : 'Preview unavailable';
+    const b = smallBtn('Preview ▶', null);
+    b.disabled = true;
+    wrap.append(b);
+    return wrap;
+  }
+  const on = previewUid === e.uid;
+  return smallBtn(on ? 'Preview ⏹' : 'Preview ▶', () => (on ? stopPreview() : playPreview(e, url)), { title: on ? 'Stop the preview' : 'Play the preview' });
+}
+
+function playPreview(e, url) {
+  const prev = previewUid;
+  previewUid = e.uid;
+  previewAudio.src = url;
+  previewAudio.play().catch((err) => {
+    if (previewUid !== e.uid || err?.name === 'AbortError') return;
+    console.warn('preview failed', err);
+    previewFailed.add(e.uid);
+    stopPreview();
+  });
+  repaintCard(prev);
+  repaintCard(e.uid);
+}
+
+// Pause and release the preview (AUDIO_CONTRACT §7: on closing the catalog,
+// opening the player or the editor).
+function stopPreview() {
+  const uid = previewUid;
+  previewUid = null;
+  if (previewAudio.getAttribute('src')) {
+    previewAudio.pause();
+    previewAudio.removeAttribute('src');
+    previewAudio.load();
+  }
+  repaintCard(uid);
+}
+
+previewAudio.addEventListener('ended', () => stopPreview());
+previewAudio.addEventListener('error', () => {
+  if (previewUid == null) return;
+  previewFailed.add(previewUid);
+  stopPreview();
+});
+
+// ---- catalog: download queue ----
+
+let catQueueState = { items: [], counts: {}, active: false, running: null };
+let catQueueByUid = new Map();
+let catQueueRaf = 0;
+let catQueueSig = '';
+
+const catQueue = createDownloadQueue({
+  runItem: runCatalogDownload,
+  isInstalled: (e) => isEntryInstalled(e, catMatcher),
+  onChange: (st) => {
+    catQueueState = st;
+    catQueueByUid = new Map(st.items.map((i) => [i.uid, i]));
+    if (!catQueueRaf) catQueueRaf = requestAnimationFrame(() => { catQueueRaf = 0; paintQueue(); });
+  },
+});
+
+// Find or create a box by title under parentId (for "Box per charter / source").
+async function ensureAutoBox(title, parentId = null) {
+  const name = String(title || '').trim() || 'Untitled box';
+  const key = name.toLowerCase();
+  let id = null;
+  await updateBoxes((list) => {
+    const hit = list.find((b) => (b.parent ?? null) === parentId
+      && ((b.folder || '').toLowerCase() === key || (b.title || '').toLowerCase() === key));
+    if (hit) { id = hit.id; return false; }
+    id = newId();
+    list.push({ id, parent: parentId, title: name, genre: '', color: '', comment: '', artist: '', folder: '', def: '', addedAt: Date.now() });
+  });
+  return id;
+}
+
+let libRefreshTimer = 0;
+function scheduleLibraryRefresh() {
+  clearTimeout(libRefreshTimer);
+  libRefreshTimer = setTimeout(() => renderSongList(), 400);
+}
+
+async function runCatalogDownload(entry, { signal, onProgress }) {
+  const files = await extractRemoteZip(entry.downloadUrl, { skip: skipVideo(), onProgress, signal });
+  if (signal.aborted) throw new DOMException('The download was cancelled', 'AbortError');
+  onProgress({ phase: 'import', loaded: 0, total: 0 });
+  const dest = entry.dest || { mode: 'current', box: null };
+  let box = dest.box ?? null;
+  if (box && !(await getBoxes()).some((b) => b.id === box)) box = null; // deleted meanwhile
+  if (dest.mode === 'charter') box = await ensureAutoBox(entry.charter || 'Unknown charter', box);
+  else if (dest.mode === 'source') box = await ensureAutoBox(entry.sourceName || 'Catalog', box);
+  const r = await importTree(entry.title || entry.folder || 'Download', files.map((f) => ({ path: f.name, blob: f.blob })), {
+    targetBoxId: box, catalogUid: entry.uid, catalogUrl: entry.url, charter: entry.charter || null, silent: true,
+  });
+  if (r.imported || r.boxes) scheduleLibraryRefresh();
+  if (r.stopped || (!r.imported && !r.duplicates)) {
+    throw new Error(r.failed[r.failed.length - 1]?.error || 'Nothing could be imported');
+  }
+}
+
+function enqueueCatalog(entries) {
+  const dest = { mode: $('cat-dest').value, box: libraryBox() };
+  const list = entries.filter((e) => e?.direct && e.downloadUrl).map((e) => ({ ...e, dest }));
+  const added = catQueue.enqueue(list);
+  for (const uid of added) catSel.delete(uid);
+  paintCatBatch();
+  return added;
+}
+
+const QUEUE_STATUS = { queued: 'Queued', done: 'Done ✓', skipped: 'In library ✓', cancelled: 'Cancelled' };
+
+function itemPercent(it) {
+  if (!it) return 0;
+  if (it.phase === 'import') return 100;
+  return it.total ? Math.min(100, Math.round((it.loaded / it.total) * 100)) : 0;
+}
+
+function paintQueue() {
+  const { items, counts } = catQueueState;
+  const queued = counts.queued || 0;
+  const running = items.find((i) => i.status === 'running');
+  const done = (counts.done || 0) + (counts.skipped || 0);
+  const failed = counts.error || 0;
+  const pending = queued + (running ? 1 : 0);
+  const finished = items.length - pending;
+
+  $('cat-queue').hidden = !items.length;
+  $('catq-title').textContent = running ? running.entry.title : pending ? 'Starting…' : 'Downloads finished';
+  $('catq-phase').textContent = running ? (running.phase ? dlProgressText(running) : 'Connecting…')
+    : failed ? `${failed} failed — Retry failed to try again` : '';
+  $('catq-fill').style.width = `${running ? itemPercent(running) : pending ? 0 : 100}%`;
+  $('catq-counts').textContent = `${queued} queued · ${done} done · ${failed} failed`;
+  $('catq-cancel-all').disabled = !pending;
+  $('catq-retry').disabled = !failed;
+  $('catq-clear').disabled = !finished;
+  if (!$('catq-list').hidden) paintQueueList();
+
+  const pill = $('lib-dl-pill');
+  const total = items.filter((i) => i.status !== 'cancelled').length;
+  pill.hidden = !pending && !failed;
+  pill.classList.toggle('has-errors', !pending && failed > 0);
+  pill.textContent = pending
+    ? `⬇ ${Math.min(total, done + failed + 1)} / ${total} · ${itemPercent(running)}%${failed ? ` · ${failed} failed` : ''}`
+    : `⚠ ${failed} download${failed === 1 ? '' : 's'} failed`;
+
+  // Cards: actions follow the queue; counts only when the set of states changes.
+  for (const c of catCards.values()) paintCardActs(c);
+  const sig = items.map((i) => i.uid + ':' + i.status).join(',');
+  if (sig !== catQueueSig) {
+    catQueueSig = sig;
+    if (catalogVisible()) recountCatFiltered();
+  }
+}
+
+let catqListSig = '';
+function paintQueueList() {
+  const ul = $('catq-list');
+  const items = catQueueState.items;
+  const sig = items.map((i) => i.uid + ':' + i.status).join(',');
+  if (sig === catqListSig) {
+    // Same rows: only refresh the running item's progress text.
+    for (const li of ul.children) {
+      const it = catQueueByUid.get(li.dataset.uid);
+      if (it?.status === 'running') li.querySelector('.catq-st').textContent = it.phase ? dlProgressText(it) : 'Connecting…';
+    }
+    return;
+  }
+  catqListSig = sig;
+  ul.replaceChildren(...items.map((it) => {
+    const li = document.createElement('li');
+    li.className = `st-${it.status}`;
+    li.dataset.uid = it.uid;
+    const name = document.createElement('span');
+    name.className = 'catq-name';
+    name.textContent = it.entry.title;
+    name.title = [it.entry.title, it.entry.artist, it.entry.charter].filter(Boolean).join(' · ');
+    const st = document.createElement('span');
+    st.className = 'catq-st';
+    st.textContent = it.status === 'running' ? (it.phase ? dlProgressText(it) : 'Connecting…')
+      : it.status === 'error' ? 'Failed' : QUEUE_STATUS[it.status] || it.status;
+    if (it.error) st.title = it.error;
+    li.append(name, st);
+    if (it.status === 'queued' || it.status === 'running') li.append(smallBtn('Cancel', () => catQueue.cancelItem(it.uid)));
+    if (it.status === 'error' || it.status === 'cancelled') {
+      li.append(smallBtn('Retry', () => catQueue.enqueue(it.entry), { title: it.error || '' }));
+    }
+    if (it.status === 'error') {
+      const open = linkBtn('Open link ↗', it.entry.url, 'Open the download page in a new tab');
+      if (open) li.append(open);
+    }
+    return li;
+  }));
+}
+
+// Library changed (import, delete): re-check what is installed.
+function catalogLibraryChanged() {
+  catMatcher = buildInstalledMatcher(libSongs);
+  if (!catalogVisible()) return;
+  if ($('cat-status-flt').value) paintCatalog();
+  else {
+    for (const c of catCards.values()) paintCardActs(c);
+    recountCatFiltered();
+  }
+}
+
+// ---- catalog: screen ----
+
+async function openCatalog() {
+  if (openMenu) closeCardMenu();
+  el.screenSelect.hidden = true;
+  $('screen-catalog').hidden = false;
+  catShown = CAT_PAGE;
+  catMatcher = buildInstalledMatcher(libSongs);
+  paintCatalog();
+  paintCatStatus();
+  paintQueue();
+  await readCatalogCaches(); // cached lists show at once …
+  rebuildCatalog();
+  autoRefreshCatalog();      // … then stale ones refresh in the background
+}
+
+function closeCatalog() {
+  stopPreview();
+  if ($('catalog-sources-dialog').open) $('catalog-sources-dialog').close();
+  $('screen-catalog').hidden = true;
+  el.screenSelect.hidden = false;
+}
+
+$('btn-catalog').onclick = () => openCatalog();
+$('lib-dl-pill').onclick = () => openCatalog();
+$('cat-back').onclick = closeCatalog;
+$('cat-refresh').onclick = () => autoRefreshCatalog(true);
+
+const catRepaint = () => { catShown = CAT_PAGE; paintCatalog(); $('cat-list').scrollTop = 0; };
+let catSearchTimer = null;
+$('cat-search').addEventListener('input', () => {
+  clearTimeout(catSearchTimer);
+  catSearchTimer = setTimeout(catRepaint, 150);
+});
+$('cat-search').addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  e.stopPropagation();
+  if ($('cat-search').value) { $('cat-search').value = ''; catRepaint(); } else $('cat-search').blur();
+});
+for (const id of ['cat-source', 'cat-charter', 'cat-lvl-min', 'cat-lvl-max', 'cat-status-flt', 'cat-direct-flt', 'cat-sort']) {
+  $(id).addEventListener('input', catRepaint);
+}
+$('cat-direct-flt').value = catPrefs.direct === 'all' ? 'all' : 'direct';
+$('cat-sort').value = ['newest', 'title', 'artist', 'charter', 'level'].includes(catPrefs.sort) ? catPrefs.sort : 'newest';
+$('cat-dest').value = ['current', 'charter', 'source'].includes(catPrefs.dest) ? catPrefs.dest : 'current';
+for (const [id, key] of [['cat-direct-flt', 'direct'], ['cat-sort', 'sort'], ['cat-dest', 'dest']]) {
+  $(id).addEventListener('change', () => { catPrefs[key] = $(id).value; saveCatPrefs(); });
+}
+$('cat-clear').onclick = () => {
+  for (const id of ['cat-search', 'cat-source', 'cat-charter', 'cat-lvl-min', 'cat-lvl-max', 'cat-status-flt']) $(id).value = '';
+  catRepaint();
+};
+
+$('cat-sel-vis').onclick = () => {
+  for (const c of catCards.values()) {
+    if (c.cb.hidden) continue;
+    catSel.add(c.entry.uid);
+    c.cb.checked = true;
+    c.li.classList.add('selected');
+  }
+  paintCatBatch();
+};
+$('cat-sel-clear').onclick = () => {
+  catSel.clear();
+  for (const c of catCards.values()) { c.cb.checked = false; c.li.classList.remove('selected'); }
+  paintCatBatch();
+};
+$('cat-dl-sel').onclick = () => {
+  enqueueCatalog([...catSel].map((uid) => catByUid.get(uid)).filter(Boolean));
+  catSel.clear();
+  for (const c of catCards.values()) { c.cb.checked = false; c.li.classList.remove('selected'); }
+  paintCatBatch();
+};
+$('cat-dl-filtered').onclick = () => {
+  const list = catFiltered.filter(catCanDownload);
+  if (!list.length) return;
+  const where = { current: 'the current box', charter: 'a box per charter', source: 'a box per source' }[$('cat-dest').value];
+  if (list.length > 5 && !confirm(`Download ${list.length} songs into ${where}?\n\nThey download one at a time in the background; you can keep playing meanwhile.`)) return;
+  enqueueCatalog(list);
+};
+
+$('catq-toggle').onclick = () => {
+  const ul = $('catq-list');
+  ul.hidden = !ul.hidden;
+  $('catq-toggle').textContent = ul.hidden ? '▸' : '▾';
+  $('catq-toggle').setAttribute('aria-expanded', String(!ul.hidden));
+  catqListSig = '';
+  if (!ul.hidden) paintQueueList();
+};
+$('catq-cancel-all').onclick = () => catQueue.cancelAll();
+$('catq-retry').onclick = () => catQueue.retryFailed();
+$('catq-clear').onclick = () => catQueue.clearFinished();
+
+window.addEventListener('beforeunload', (e) => {
+  if (!catQueueState.active) return;
+  e.preventDefault();
+  e.returnValue = ''; // downloads in progress would be lost
+});
+
+// ---- catalog: sources & community directory ----
+
+const KIND_LABELS = {
+  gdrive: 'Drive', 'gdrive-folder': 'Drive', onedrive: 'OneDrive', mega: 'Mega', mediafire: 'MediaFire',
+  dropbox: 'Dropbox', blog: 'Blog', sheet: 'Sheet', archive: 'Archive', skin: 'Skin', youtube: 'YouTube',
+  niconico: 'Niconico', web: 'Web', uploader: 'Uploader',
+};
+
+function openSourcesDialog() {
+  paintSourcesList();
+  paintDirectory();
+  $('cats-add-msg').hidden = true;
+  $('catalog-sources-dialog').showModal();
+}
+
+function showSourcesTab(tab) {
+  for (const b of document.querySelectorAll('.cats-tabs [data-tab]')) {
+    const on = b.dataset.tab === tab;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  }
+  $('cats-sources').hidden = tab !== 'sources';
+  $('cats-directory').hidden = tab !== 'directory';
+}
+
+function sourceStatText(s) {
+  const d = catData.get(s.id);
+  if (catLoading.has(s.id)) return ['Loading…', false];
+  if (d?.error) return [`Failed: ${d.error}`, true];
+  if (s.enabled && catCovered(s)) {
+    const primary = catSources().find((p) => p.id === s.fallbackFor);
+    return [`Covered by ${primary?.name || s.fallbackFor} — Refresh to load it anyway`, false];
+  }
+  if (d?.missing) return ['Not published yet', false];
+  if (d) return [`${d.entries.length.toLocaleString()} song${d.entries.length === 1 ? '' : 's'}${d.fetchedAt ? ` · synced ${fmtAgo(d.fetchedAt)}` : ''}`, false];
+  return ['Not loaded yet', false];
+}
+
+function paintSourcesList() {
+  $('cats-list').replaceChildren(...catSources().map((s) => {
+    const li = document.createElement('li');
+    li.classList.toggle('off', !s.enabled);
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = s.enabled;
+    cb.title = 'Show this source in the catalog';
+    cb.onchange = () => {
+      catPrefs.enabled[s.id] = cb.checked;
+      saveCatPrefs();
+      const src = catSources().find((x) => x.id === s.id);
+      if (cb.checked && src && !catData.get(src.id)?.fetchedAt) refreshSource(src);
+      rebuildCatalog();
+      paintSourcesList();
+    };
+    const info = document.createElement('div');
+    info.className = 'cats-info';
+    const name = document.createElement('span');
+    name.className = 'cats-name';
+    name.textContent = s.name || s.id;
+    name.title = s.url || s.homepage || s.spreadsheetId || s.item || '';
+    const [text, isErr] = sourceStatText(s);
+    const stat = document.createElement('span');
+    stat.className = `cats-stat${isErr ? ' error' : ''}`;
+    stat.textContent = text;
+    info.append(name, stat);
+    const refresh = smallBtn('Refresh', () => {
+      catExplicit.add(s.id);
+      refreshSource(catSources().find((x) => x.id === s.id) || s);
+    });
+    refresh.disabled = catLoading.has(s.id) || !s.enabled;
+    li.append(cb, info, refresh);
+    if (!s.builtin) {
+      li.append(smallBtn('Remove', async () => {
+        if (!confirm(`Remove the source “${s.name || s.id}”? Songs already downloaded stay in the library.`)) return;
+        catPrefs.custom = catPrefs.custom.filter((x) => x.id !== s.id);
+        delete catPrefs.enabled[s.id];
+        saveCatPrefs();
+        catData.delete(s.id);
+        deleteCatalogCache(s.id).catch(() => {});
+        rebuildCatalog();
+        paintSourcesList();
+      }, { cls: 'danger' }));
+    }
+    return li;
+  }));
+}
+
+function addSourceMsg(text, isError = false) {
+  const m = $('cats-add-msg');
+  m.hidden = !text;
+  m.textContent = text;
+  m.classList.toggle('error', isError);
+}
+
+$('cats-add').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const url = $('cats-url').value.trim();
+  const overrides = {};
+  if ($('cats-name').value.trim()) overrides.name = $('cats-name').value.trim();
+  if ($('cats-charter').value.trim()) overrides.defaultCharter = $('cats-charter').value.trim();
+  const btn = $('cats-add-btn');
+  btn.disabled = true;
+  addSourceMsg('Loading…');
+  try {
+    const src = parseSourceInput(url, overrides);
+    const known = new Set(catSources().map((s) => s.id));
+    if (known.has(src.id)) throw new Error('This source is already in the list.');
+    const r = await fetchCatalogSource(src);
+    const store = (id, entries) => {
+      const data = { entries, fetchedAt: r.fetchedAt, missing: false };
+      catData.set(id, { ...data, error: null });
+      putCatalogCache(id, data).catch((err) => console.warn('catalog cache write failed', id, err));
+    };
+    let note;
+    if (r.metaSources) {
+      // A meta-index: register each source it lists.
+      const fresh = r.metaSources.filter((m) => !known.has(m.id));
+      if (!fresh.length) throw new Error('Every source in this index is already in the list.');
+      const byId = new Map();
+      for (const e of r.entries) (byId.get(e.sourceId) || byId.set(e.sourceId, []).get(e.sourceId)).push(e);
+      const failed = new Map((r.errors || []).map((x) => [x.sourceId, x.message]));
+      for (const m of fresh) {
+        const { builtin, ...def } = m;
+        catPrefs.custom.push({ ...def, fromIndex: src.url });
+        if (failed.has(m.id)) catData.set(m.id, { entries: [], fetchedAt: 0, missing: false, error: failed.get(m.id) });
+        else if (m.enabled !== false) store(m.id, byId.get(m.id) || []);
+      }
+      note = `Added ${fresh.length} source${fresh.length === 1 ? '' : 's'} from the index (${r.entries.length.toLocaleString()} songs)`
+        + (failed.size ? ` · ${failed.size} failed to load` : '') + '.';
+    } else {
+      if (!r.entries.length) throw new Error(r.missing ? 'Nothing was found at this link.' : 'No songs were found in this source.');
+      const { builtin, ...def } = src;
+      catPrefs.custom.push(def);
+      store(src.id, r.entries);
+      note = `Added “${src.name}” — ${r.entries.length.toLocaleString()} songs.`;
+    }
+    saveCatPrefs();
+    for (const id of ['cats-url', 'cats-name', 'cats-charter']) $(id).value = '';
+    rebuildCatalog();
+    paintSourcesList();
+    addSourceMsg(note);
+  } catch (err) {
+    console.warn('add source failed', err);
+    const hint = err instanceof TypeError ? ' (network or CORS error — is the link public?)' : '';
+    addSourceMsg(`${err.message}${hint}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function paintDirectory() {
+  const terms = searchTerms($('catd-search').value);
+  const groups = [['featured', 'catd-featured'], ['active', 'catd-active'], ['inactive', 'catd-inactive']];
+  for (const [status, id] of groups) {
+    const list = COMMUNITY_DIRECTORY.filter((d) => d.status === status && (!terms.length
+      || matchTerms(normalizeForSearch([d.name, d.note, d.kind, KIND_LABELS[d.kind]].filter(Boolean).join('\n')), terms)));
+    $(id).replaceChildren(...(list.length ? list.map(directoryItem) : [libNote('catd-note', terms.length ? 'No matches.' : 'None.')]));
+    if (status === 'inactive' && terms.length && list.length) $('catd-inactive-wrap').open = true;
+  }
+}
+
+function directoryItem(d) {
+  const li = document.createElement('li');
+  const info = document.createElement('div');
+  info.className = 'catd-info';
+  const name = document.createElement('span');
+  name.className = 'catd-name';
+  name.textContent = d.name;
+  info.append(name);
+  if (d.note) {
+    const note = document.createElement('span');
+    note.className = 'catd-note';
+    note.textContent = d.note;
+    info.append(note);
+  }
+  const kind = document.createElement('span');
+  kind.className = 'catd-kind';
+  kind.textContent = KIND_LABELS[d.kind] || d.kind;
+  li.append(info, kind);
+  const open = linkBtn('Open ↗', d.url, d.url);
+  if (open) li.append(open);
+  return li;
+}
+
+$('cat-sources-btn').onclick = openSourcesDialog;
+$('cats-close').onclick = () => $('catalog-sources-dialog').close();
+for (const b of document.querySelectorAll('.cats-tabs [data-tab]')) b.onclick = () => showSourcesTab(b.dataset.tab);
+let catdTimer = null;
+$('catd-search').addEventListener('input', () => {
+  clearTimeout(catdTimer);
+  catdTimer = setTimeout(paintDirectory, 100);
 });
 
 // ---- init ----
