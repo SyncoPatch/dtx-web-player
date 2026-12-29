@@ -40,7 +40,7 @@
     </div>
     <div class="lib-row">
       <div class="lib-search">
-        <input id="lib-search" type="search" placeholder="Search title, artist, box, genre…  ( / )" autocomplete="off" spellcheck="false">
+        <input id="lib-search" type="search" placeholder="Search title, artist, alias, album, romaji, pinyin…" autocomplete="off" spellcheck="false">
         <select id="lib-scope" title="Where to search">
           <option value="all">Everywhere</option>
           <option value="box">This box</option>
@@ -126,7 +126,7 @@
   </header>
   <section id="cat-bar">
     <div class="lib-row">
-      <input id="cat-search" type="search" placeholder="Search title, artist, charter, anime…" autocomplete="off" spellcheck="false">
+      <input id="cat-search" type="search" placeholder="Search title, artist, alias, album, romaji, pinyin…" autocomplete="off" spellcheck="false">
       <select id="cat-source" title="Source"><option value="">All sources</option></select>
       <select id="cat-charter" title="Charter"><option value="">All charters</option></select>
     </div>
@@ -145,6 +145,7 @@
       </select>
       <label>Sort <select id="cat-sort">
         <option value="newest">Newest</option>
+        <option value="relevance">Relevance</option>
         <option value="title">Title</option>
         <option value="artist">Artist</option>
         <option value="charter">Charter</option>
@@ -165,6 +166,15 @@
     </div>
   </section>
   <ul id="cat-list"></ul>
+  <div id="cat-yt-dock" hidden>
+    <div class="cat-yt-panel" role="region" aria-label="YouTube preview">
+      <div class="cat-yt-head">
+        <div class="cat-yt-meta"><div id="cat-yt-title"></div><div id="cat-yt-artist"></div></div>
+        <button id="cat-yt-close" class="btn small" title="Stop the preview">✕ Stop</button>
+      </div>
+      <div id="cat-yt-frame"></div>
+    </div>
+  </div>
   <section id="cat-queue" hidden aria-label="Downloads">
     <div class="catq-head">
       <button id="catq-toggle" class="btn small" aria-expanded="false" title="Show every download">▸</button>

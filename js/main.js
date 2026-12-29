@@ -12,14 +12,16 @@ import {
 } from './db.js';
 import {
   normPath, dirname, basename, makeResolver, scanTree,
-  searchTerms, matchTerms, songHaystack, boxPathOf, descendantIds, passesFilters, SORTS,
+  searchTerms, matchTerms, boxPathOf, descendantIds, passesFilters, SORTS,
   writeBoxDef, encodeShiftJIS, AUDIO_EXTS, normalizeForSearch, normLevel,
 } from './library.js';
 import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
-  applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder,
+  applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex,
+  lookupItunesPreview,
 } from './catalog.js';
+import { createSearchEngine } from './search.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
 import { Skin, collectSkinFiles } from './skin.js';
 import { isGuitarProFile, convertGuitarPro } from './gp.js'; // alphaTab itself loads lazily
@@ -31,6 +33,74 @@ import { SoundBank } from './audio.js';
 import { ROLES, listModels, removeModel, installFromFiles, installFromUrl, opfsAvailable } from './models.js';
 
 const $ = (id) => document.getElementById(id);
+
+// ---- multilingual search (aliases, CJK readings, catalog search index) ----
+// One engine for catalog and library. Dictionaries load lazily, once each, in
+// the background; a query that is open when one arrives is repainted.
+const searchEngine = createSearchEngine();
+let catSearchIndex = null;     // catalog/search-index.json, once loaded
+const searchDataLoads = new Map();
+
+function repaintOpenSearch() {
+  // Only runs after a fetch settles, so the catalog bindings below are initialised.
+  if (catalogVisible() && $('cat-search').value.trim()) paintCatalog();
+  if ($('lib-search').value.trim()) paintLibrary();
+}
+
+function loadSearchData(key, url, apply) {
+  if (!searchDataLoads.has(key)) {
+    searchDataLoads.set(key, (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        apply(await res.json());
+        repaintOpenSearch();
+      } catch (err) {
+        console.warn('search data load failed', url, err);
+        searchDataLoads.delete(key); // allow a later retry
+      }
+    })());
+  }
+  return searchDataLoads.get(key);
+}
+
+const loadAliasesData = () => loadSearchData('aliases', './js/data/aliases.json', (d) => searchEngine.setAliases(d));
+const loadCjkReadings = () => loadSearchData('cjk', './js/data/cjk-readings.json', (d) => searchEngine.setCjkReadings(d));
+const loadSearchDictionaries = () => { loadAliasesData(); loadCjkReadings(); };
+
+function useCatalogSearchIndex(data) {
+  catSearchIndex = data;
+  searchEngine.setSearchIndex(data);
+  applySearchIndex(catEntries, data);
+  fillCatSelects();
+  if (catalogVisible()) paintCatalog();
+}
+
+let catSearchIndexLoading = null;
+function loadCatalogSearchIndex(forceRefresh = false) {
+  if (catSearchIndexLoading) return catSearchIndexLoading;
+  if (catSearchIndex && !forceRefresh) return Promise.resolve();
+  catSearchIndexLoading = (async () => {
+    try {
+      if (!forceRefresh && !catSearchIndex) {
+        const c = await getCatalogCache('search-index').catch(() => null);
+        if (c?.data?.songs) useCatalogSearchIndex(c.data);
+      }
+      const res = await fetch('./catalog/search-index.json', { cache: forceRefresh ? 'no-cache' : 'default' });
+      if (res.status === 404) return; // not generated yet
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data || typeof data !== 'object' || !data.songs) return;
+      putCatalogCache('search-index', { fetchedAt: Date.now(), data }).catch((err) => console.warn('search index cache write failed', err));
+      useCatalogSearchIndex(data);
+    } catch (err) {
+      console.warn('catalog search index load failed', err);
+    } finally {
+      catSearchIndexLoading = null;
+    }
+  })();
+  return catSearchIndexLoading;
+}
 
 // crypto.randomUUID exists only in secure contexts (HTTPS, localhost); a LAN
 // dev server (http://192.168.…) on iPad lacks it. getRandomValues works anywhere.
@@ -252,10 +322,10 @@ const readText = async (blob) => decodeText(await blob.arrayBuffer());
 // re-importing an updated library adds only what's new.
 // Returns { imported, duplicates, failed: [{ title, error }], boxes, stopped }.
 // opts: targetBoxId (box to import into instead of the open one; null = top
-// level), catalogUid / catalogUrl / charter (stored on the song record so the
+// level), catalogUid / catalogUrl / charter / album (stored on the song record so the
 // catalog sees it as installed), silent (no overlay: the background queue).
 async function importTree(fallbackTitle, entries, opts = {}) {
-  const { targetBoxId = undefined, catalogUid = null, catalogUrl = null, charter = null, silent = false } = opts;
+  const { targetBoxId = undefined, catalogUid = null, catalogUrl = null, charter = null, album = '', silent = false } = opts;
   if (!silent) showOverlay('Reading charts…');
   const { boxes, songs } = await scanTree(entries, readText);
   if (!songs.length) throw new Error('No .dtx files found in the import.');
@@ -307,6 +377,7 @@ async function importTree(fallbackTitle, entries, opts = {}) {
     };
     if (catalogUid || catalogUrl) song.catalog = { uid: catalogUid, url: catalogUrl };
     if (charter) song.charter = charter;
+    if (album) song.album = album;
     try {
       await storeSong(song, sc.files);
       have.add(key);
@@ -602,7 +673,8 @@ const LIB_BOX_KEY = 'dtx-library-box';
 const LIB_PAGE = 200;
 let libSongs = [];       // every song record, as last read
 let libBoxes = [];       // the box tree
-let libHay = new Map();  // song id -> normalised search text
+let libSearchItems = new Map(); // song id -> song + boxPath, as the search engine reads it (cached by identity)
+let libMatchHints = new Map();  // song id -> why a search hit matched (hidden field)
 let curBox = null;       // id of the open box, null = top level
 try { curBox = localStorage.getItem(LIB_BOX_KEY) || null; } catch { /* storage blocked */ }
 let libShown = LIB_PAGE; // result cards shown while searching
@@ -642,10 +714,10 @@ async function renderSongList() {
   libSongs = songs;
   libBoxes = boxes;
   const paths = new Map();
-  libHay = new Map(songs.map((s) => {
+  libSearchItems = new Map(songs.map((s) => {
     const b = songBox(s);
-    if (!paths.has(b)) paths.set(b, boxPathOf(boxes, b));
-    return [s.id, songHaystack(s, paths.get(b))];
+    if (!paths.has(b)) paths.set(b, boxPathOf(boxes, b).map((x) => ({ title: x.title, genre: x.genre })));
+    return [s.id, { ...s, boxPath: paths.get(b) }];
   }));
   paintLibrary();
   catalogLibraryChanged();
@@ -669,9 +741,12 @@ const filtersActive = (f) => f.levelMin != null || f.levelMax != null || f.bpmMi
 function paintLibrary() {
   const box = libraryBox();
   if (curBox && !box) curBox = null;
-  const terms = searchTerms($('lib-search').value);
+  const query = $('lib-search').value.trim();
+  const pq = query ? searchEngine.parseQuery(query) : null;
+  const hasQuery = !!pq?.terms.length;
   const filters = libFilters();
-  const searching = terms.length > 0 || filtersActive(filters);
+  const searching = hasQuery || filtersActive(filters);
+  libMatchHints = new Map();
   $('btn-clear-filters').hidden = !filtersActive(filters);
   paintCrumbs(box, searching);
   const sort = SORTS[settings.libSort] || SORTS.title;
@@ -680,9 +755,18 @@ function paintLibrary() {
   const items = [];
   if (searching) {
     const scope = $('lib-scope').value === 'box' && box ? descendantIds(libBoxes, box) : null;
-    const hits = libSongs.filter((s) => (!scope || scope.has(songBox(s)))
-      && (!terms.length || matchTerms(libHay.get(s.id) || '', terms))
-      && passesFilters(s, filters)).sort(sort);
+    let hits = libSongs.filter((s) => (!scope || scope.has(songBox(s))) && passesFilters(s, filters));
+    if (hasQuery) {
+      loadSearchDictionaries();
+      const scores = new Map();
+      hits = hits.filter((s) => {
+        const { score, matchHint } = searchEngine.scoreEntry(libSearchItems.get(s.id) || s, pq, 'library');
+        if (!(score > 0)) return false;
+        scores.set(s, score);
+        if (matchHint) libMatchHints.set(s.id, matchHint);
+        return true;
+      }).sort((a, b) => scores.get(b) - scores.get(a) || sort(a, b));
+    } else hits.sort(sort);
     for (const s of hits.slice(0, libShown)) items.push(safeCard(() => songCard(s, { pathChip: true }), s));
     if (!hits.length) items.push(libNote('lib-empty', 'No songs match.'));
     if (hits.length > libShown) {
@@ -707,6 +791,14 @@ function paintLibrary() {
     }
   }
   el.songList.replaceChildren(...items);
+}
+
+function matchHintBadge(hint) {
+  const b = document.createElement('span');
+  b.className = 'cat-match-hint';
+  b.textContent = `↳ ${hint}`;
+  b.title = `Matched ${hint}`;
+  return b;
 }
 
 function libNote(cls, text) {
@@ -885,6 +977,8 @@ function songCard(song, { pathChip = false } = {}) {
     chip.onclick = () => { clearSearch(); enterBox(songBox(song)); };
     li.append(chip);
   }
+  const hint = pathChip ? libMatchHints.get(song.id) : null;
+  if (hint) li.append(matchHintBadge(hint));
 
   const info = document.createElement('div');
   info.className = 'song-info';
@@ -3509,6 +3603,7 @@ function refreshSource(s) {
 // Refresh sources with no cache or a cache older than a day (all with force).
 // Primary indexes go first: whether they have songs decides the fallbacks.
 async function autoRefreshCatalog(force = false) {
+  loadCatalogSearchIndex(force);
   const stale = (s) => {
     const d = catData.get(s.id);
     return force || !d || d.missing || !d.fetchedAt || Date.now() - d.fetchedAt > CAT_MAX_AGE;
@@ -3562,6 +3657,7 @@ function rebuildCatalog() {
     if (d.relay !== hasRelay) { applyRelayAvailability(d.entries, hasRelay); d.relay = hasRelay; }
   }
   catEntries = mergeCatalogEntries(catActive().map((s) => catData.get(s.id)?.entries || []));
+  if (catSearchIndex) applySearchIndex(catEntries, catSearchIndex);
   catByUid = new Map(catEntries.map((e) => [e.uid, e]));
   for (const uid of catSel) if (!catByUid.has(uid)) catSel.delete(uid);
   fillCatSelects();
@@ -3634,8 +3730,11 @@ function catEmptyText() {
   return 'No songs match.';
 }
 
+let catMatchHints = new Map(); // uid -> why a search hit matched (hidden field)
+
 function paintCatalog() {
-  catFiltered = filterCatalog(catEntries, catOpts(), catMatcher);
+  catMatchHints = new Map();
+  catFiltered = filterCatalog(catEntries, { ...catOpts(), hints: catMatchHints }, catMatcher, searchEngine);
   catCards.clear();
   const list = $('cat-list');
   list.replaceChildren();
@@ -3775,8 +3874,11 @@ function catCard(e) {
     pill.onclick = () => setCharterFilter(e.charter);
     sub.append(pill);
   }
+  const hint = catMatchHints.get(e.uid);
+  if (hint) sub.append(matchHintBadge(hint));
   main.append(sub);
-  const metaText = [e.bpm ? `BPM ${fmtBpm(e.bpm)}` : '', e.genre, e.comment, e.size ? fmtSize(e.size) : ''].filter(Boolean).join(' · ');
+  const album = e.album && e.album !== e.title && e.album !== e.genre ? e.album : '';
+  const metaText = [e.bpm ? `BPM ${fmtBpm(e.bpm)}` : '', album, e.genre, e.comment, e.size ? fmtSize(e.size) : ''].filter(Boolean).join(' · ');
   if (metaText) {
     const meta = document.createElement('div');
     meta.className = 'cat-meta';
@@ -3824,7 +3926,7 @@ function paintCardActs(c) {
   const st = it?.status || null;
   const installed = isEntryInstalled(e, catMatcher);
   const inLib = installed || st === 'done' || st === 'skipped';
-  const sig = [inLib, st, previewUid === e.uid, previewFailed.has(e.uid)].join('|');
+  const sig = [inLib, st, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
   if (sig === c.sig) {
     if (c.prog && st === 'running') c.prog.textContent = dlProgressText(it.phase ? it : null);
     return;
@@ -3840,7 +3942,7 @@ function paintCardActs(c) {
   c.prog = null;
 
   const nodes = [];
-  if (e.previewUrl) nodes.push(previewButton(e));
+  nodes.push(previewButton(e));
   if (e.youtube) nodes.push(linkBtn('YouTube ↗', `https://www.youtube.com/watch?v=${encodeURIComponent(e.youtube)}`, 'Watch on YouTube'));
   const push = document.createElement('span');
   push.className = 'cat-push';
@@ -3884,65 +3986,172 @@ function repaintCard(uid) {
   if (c) paintCardActs(c);
 }
 
-// ---- catalog: preview audio (one standalone element) ----
+// ---- catalog: previews (standalone of SoundBank / player.js, AUDIO_CONTRACT §7) ----
+// Tier 1: entry.previewUrl in one <audio>; tier 2: a 30 s YouTube clip
+// in #cat-yt-dock; tier 3: an iTunes 30 s .m4a looked up on demand. A tier that
+// can't play (OGG on Safari, a load error) falls through to the next.
 
 const previewAudio = new Audio();
 previewAudio.preload = 'none';
 let previewUid = null;
-const previewFailed = new Set();
+let previewEntry = null;
+let previewMode = null;     // 'audio' | 'yt' | 'finding' while previewUid is set
+let previewTier = null;     // 'direct' | 'itunes' while previewMode === 'audio'
+let previewAbort = null;    // AbortController of an iTunes lookup
+let previewYtTimer = 0;
+const previewFailed = new Set();       // no tier could play
+const previewDirectFailed = new Set(); // tier 1 failed: skip straight to 2 / 3
+const itunesPreviewCache = new Map();  // uid -> .m4a url | null
 const isOggUrl = (u) => /\.og[ga](?:[?#]|$)/i.test(String(u || ''));
+const YT_PREVIEW_MS = 32000;
 
 function previewButton(e) {
-  const url = safeUrl(e.previewUrl);
-  const unsupported = isOggUrl(url) && !previewAudio.canPlayType('audio/ogg');
-  if (!url || unsupported || previewFailed.has(e.uid)) {
+  if (previewFailed.has(e.uid)) {
     // A disabled button shows no tooltip in some browsers: put it on a wrapper.
     const wrap = document.createElement('span');
-    wrap.title = unsupported
-      ? `OGG preview unsupported in Safari${e.youtube ? ' — try YouTube' : ''}`
-      : 'Preview unavailable';
-    const b = smallBtn('Preview ▶', null);
+    wrap.title = 'No playable preview: no audio clip, YouTube video or iTunes match';
+    const b = smallBtn('No preview found', null);
     b.disabled = true;
     wrap.append(b);
     return wrap;
   }
+  if (previewUid === e.uid && previewMode === 'finding') {
+    const b = smallBtn('Finding…', null, { title: 'Looking for an iTunes preview' });
+    b.disabled = true;
+    return b;
+  }
   const on = previewUid === e.uid;
-  return smallBtn(on ? 'Preview ⏹' : 'Preview ▶', () => (on ? stopPreview() : playPreview(e, url)), { title: on ? 'Stop the preview' : 'Play the preview' });
+  return smallBtn(on ? 'Preview ⏹' : 'Preview ▶', () => (on ? stopPreview() : startPreview(e)), { title: on ? 'Stop the preview' : 'Play a preview' });
 }
 
-function playPreview(e, url) {
-  const prev = previewUid;
+function directPreviewUrl(e) {
+  const url = safeUrl(e.previewUrl);
+  if (!url || previewDirectFailed.has(e.uid)) return null;
+  if (isOggUrl(url) && !previewAudio.canPlayType('audio/ogg')) return null; // Safari / iPadOS
+  return url;
+}
+
+function startPreview(e) {
+  stopPreview();
   previewUid = e.uid;
+  previewEntry = e;
+  const url = directPreviewUrl(e);
+  if (url) playPreviewAudio(e, url, 'direct');
+  else fallbackPreview(e);
+}
+
+// Tier 2, else tier 3.
+function fallbackPreview(e) {
+  if (e.youtube) { playYouTubePreview(e); return; }
+  if (itunesPreviewCache.has(e.uid)) {
+    const url = itunesPreviewCache.get(e.uid);
+    if (url) playPreviewAudio(e, url, 'itunes');
+    else failPreview(e.uid);
+    return;
+  }
+  const ac = new AbortController();
+  previewAbort = ac;
+  previewMode = 'finding';
+  repaintCard(e.uid);
+  lookupItunesPreview(e, { signal: ac.signal }).then((url) => {
+    if (ac.signal.aborted) return;
+    itunesPreviewCache.set(e.uid, url || null);
+    previewAbort = null;
+    if (previewUid !== e.uid) return;
+    if (url) playPreviewAudio(e, url, 'itunes');
+    else failPreview(e.uid);
+  }, (err) => {
+    if (ac.signal.aborted || err?.name === 'AbortError') return;
+    console.warn('iTunes preview lookup failed', err);
+    previewAbort = null;
+    if (previewUid === e.uid) failPreview(e.uid);
+  });
+}
+
+function playPreviewAudio(e, url, tier) {
+  previewMode = 'audio';
+  previewTier = tier;
   previewAudio.src = url;
   previewAudio.play().catch((err) => {
-    if (previewUid !== e.uid || err?.name === 'AbortError') return;
+    if (previewUid !== e.uid || previewMode !== 'audio' || err?.name === 'AbortError') return;
     console.warn('preview failed', err);
-    previewFailed.add(e.uid);
-    stopPreview();
+    previewAudioFailed();
   });
-  repaintCard(prev);
   repaintCard(e.uid);
 }
 
-// Pause and release the preview (AUDIO_CONTRACT §7: on closing the catalog,
-// opening the player or the editor).
-function stopPreview() {
-  const uid = previewUid;
-  previewUid = null;
+function releasePreviewAudio() {
   if (previewAudio.getAttribute('src')) {
     previewAudio.pause();
     previewAudio.removeAttribute('src');
     previewAudio.load();
   }
+}
+
+// The <audio> couldn't play: a direct clip falls through, an iTunes one fails.
+function previewAudioFailed() {
+  const e = previewEntry;
+  if (!e) return;
+  previewMode = null;
+  releasePreviewAudio();
+  if (previewTier === 'direct') {
+    previewDirectFailed.add(e.uid);
+    fallbackPreview(e);
+  } else {
+    itunesPreviewCache.set(e.uid, null);
+    failPreview(e.uid);
+  }
+}
+
+function failPreview(uid) {
+  previewFailed.add(uid);
+  stopPreview();
+  repaintCard(uid);
+}
+
+function playYouTubePreview(e) {
+  previewMode = 'yt';
+  const frame = document.createElement('iframe');
+  frame.title = `YouTube preview: ${e.title}`;
+  frame.allow = 'autoplay; encrypted-media';
+  frame.referrerPolicy = 'strict-origin-when-cross-origin';
+  frame.src = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(e.youtube)}?autoplay=1&start=20&end=50&rel=0&modestbranding=1`;
+  $('cat-yt-title').textContent = e.title || '';
+  $('cat-yt-artist').textContent = e.artist || '';
+  $('cat-yt-frame').replaceChildren(frame);
+  $('cat-yt-dock').hidden = false;
+  previewYtTimer = setTimeout(() => { if (previewUid === e.uid && previewMode === 'yt') stopPreview(); }, YT_PREVIEW_MS);
+  repaintCard(e.uid);
+}
+
+function teardownYouTubePreview() {
+  clearTimeout(previewYtTimer);
+  previewYtTimer = 0;
+  const holder = $('cat-yt-frame');
+  for (const f of holder.querySelectorAll('iframe')) { f.src = 'about:blank'; f.remove(); }
+  $('cat-yt-dock').hidden = true;
+}
+
+// Stop every tier at once (AUDIO_CONTRACT §7: on another preview, the stop
+// button, closing the catalog, opening the player or the editor).
+function stopPreview() {
+  const uid = previewUid;
+  previewUid = null;
+  previewEntry = null;
+  previewMode = null;
+  previewTier = null;
+  if (previewAbort) { previewAbort.abort(); previewAbort = null; }
+  releasePreviewAudio();
+  teardownYouTubePreview();
   repaintCard(uid);
 }
 
 previewAudio.addEventListener('ended', () => stopPreview());
 previewAudio.addEventListener('error', () => {
-  if (previewUid == null) return;
-  previewFailed.add(previewUid);
-  stopPreview();
+  if (previewUid == null || previewMode !== 'audio' || !previewAudio.getAttribute('src')) return;
+  previewAudioFailed();
 });
+$('cat-yt-close').addEventListener('click', () => stopPreview());
 
 // ---- catalog: download queue ----
 
@@ -3999,7 +4208,7 @@ async function runCatalogDownload(entry, { signal, onProgress }) {
   if (dest.mode === 'charter') box = await ensureAutoBox(entry.charter || 'Unknown charter', box);
   else if (dest.mode === 'source') box = await ensureAutoBox(entry.sourceName || 'Catalog', box);
   const r = await importTree(entry.title || entry.folder || 'Download', files.map((f) => ({ path: f.name, blob: f.blob })), {
-    targetBoxId: box, catalogUid: entry.uid, catalogUrl: entry.url, charter: entry.charter || null, silent: true,
+    targetBoxId: box, catalogUid: entry.uid, catalogUrl: entry.url, charter: entry.charter || null, album: entry.album || '', silent: true,
   });
   if (r.imported || r.boxes) scheduleLibraryRefresh();
   if (r.stopped || (!r.imported && !r.duplicates)) {
@@ -4123,6 +4332,8 @@ async function openCatalog() {
   paintCatalog();
   paintCatStatus();
   paintQueue();
+  loadSearchDictionaries();
+  loadCatalogSearchIndex();
   await readCatalogCaches(); // cached lists show at once …
   rebuildCatalog();
   autoRefreshCatalog();      // … then stale ones refresh in the background
@@ -4155,7 +4366,7 @@ for (const id of ['cat-source', 'cat-charter', 'cat-lvl-min', 'cat-lvl-max', 'ca
   $(id).addEventListener('input', catRepaint);
 }
 $('cat-direct-flt').value = catPrefs.direct === 'all' ? 'all' : 'direct';
-$('cat-sort').value = ['newest', 'title', 'artist', 'charter', 'level'].includes(catPrefs.sort) ? catPrefs.sort : 'newest';
+$('cat-sort').value = ['newest', 'relevance', 'title', 'artist', 'charter', 'level'].includes(catPrefs.sort) ? catPrefs.sort : 'newest';
 $('cat-dest').value = ['current', 'charter', 'source'].includes(catPrefs.dest) ? catPrefs.dest : 'current';
 for (const [id, key] of [['cat-direct-flt', 'direct'], ['cat-sort', 'sort'], ['cat-dest', 'dest']]) {
   $(id).addEventListener('change', () => { catPrefs[key] = $(id).value; saveCatPrefs(); });
