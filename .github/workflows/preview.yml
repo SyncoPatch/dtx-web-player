@@ -31,15 +31,21 @@ jobs:
         run: |
           mkdir -p catalog
           # Reuse the live gh-pages catalog if it exists and this PR didn't
-          # touch tools/catalog-sync/sync.py; otherwise run sync.py so catalog
-          # changes can be previewed end-to-end.
+          # touch tools/catalog-sync/sync.py; otherwise run sync.py (incrementally
+          # with --prev) so catalog changes can be previewed end-to-end.
           git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
           if git diff --quiet FETCH_HEAD HEAD -- tools/catalog-sync/sync.py 2>/dev/null \
              && curl -fsSL --max-time 20 -o catalog/community.json \
                 "https://syncopatch.github.io/dtx-web-player/catalog/community.json"; then
             echo "Reused live gh-pages catalog/community.json"
           else
-            python3 tools/catalog-sync/sync.py --out catalog/community.json || rm -f catalog/community.json
+            curl -fsSL --max-time 20 -o prev-community.json \
+              "https://syncopatch.github.io/dtx-web-player/pr-preview/pr-${{ github.event.pull_request.number }}/catalog/community.json" \
+              || curl -fsSL --max-time 20 -o prev-community.json \
+                "https://syncopatch.github.io/dtx-web-player/catalog/community.json" \
+              || true
+            python3 tools/catalog-sync/sync.py --out catalog/community.json --prev prev-community.json || rm -f catalog/community.json
+            rm -f prev-community.json
           fi
           if [ -s catalog/community.json ]; then
             python3 - <<'EOF'
@@ -51,6 +57,30 @@ jobs:
               print(f"  {'ok  ' if s['ok'] else 'FAIL'} {s['id']:<20} {s['count']:>6}  {s.get('error') or ''}")
           EOF
           fi
+
+      - name: Check if CORS relay needs deploy
+        id: relay
+        if: github.event.action != 'closed' && hashFiles('tools/cors-relay/worker.js') != ''
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ] \
+             && ! git diff --quiet FETCH_HEAD HEAD -- tools/cors-relay 2>/dev/null; then
+            node --check tools/cors-relay/worker.js
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy CORS relay for preview
+        if: steps.relay.outputs.deploy == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: tools/cors-relay
 
       - name: Write runtime catalog config
         if: github.event.action != 'closed'
