@@ -5,7 +5,7 @@ import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, parseSourceInput, gvizUrl, parseGvizResponse,
   parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
   isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
-  resolveGoogleDriveDownloadUrl,
+  resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
 } from '../js/catalog.js';
 
 // A gviz response as Google Sheets sends it. Cells: plain values, null, or { v, f }.
@@ -50,11 +50,10 @@ test('resolveDownloadUrl: Google Drive files, folders and RAR/7z', () => {
     assert.deepEqual(resolveDownloadUrl(u), { url: direct, direct: true, host: 'gdrive', fileId: '1AbC_d-9' }, u);
   }
   const rar = resolveDownloadUrl('https://drive.google.com/file/d/XYZ/view', 'Pack.RAR');
-  assert.equal(rar.direct, false);
+  assert.equal(rar.direct, true);
   assert.equal(rar.format, 'rar');
   assert.equal(rar.fileId, 'XYZ');
-  assert.equal(rar.url, 'https://drive.google.com/file/d/XYZ/view');
-  assert.match(rar.reason, /RAR\/7z/);
+  assert.equal(rar.reason, undefined);
   assert.equal(resolveDownloadUrl('https://drive.google.com/file/d/XYZ/view', 'a.7z').format, '7z');
   for (const u of [
     'https://drive.google.com/drive/folders/1g0CQ36K8wMS2y65kogde4eHLAtqYrsb8?usp=sharing',
@@ -69,35 +68,55 @@ test('resolveDownloadUrl: Google Drive files, folders and RAR/7z', () => {
 });
 
 test('resolveDownloadUrl: archive.org, GitHub, non-CORS hosts, plain links', () => {
-  assert.deepEqual(resolveDownloadUrl('https://archive.org/download/raredtxgda/Some%20Pack.zip'),
-    { url: 'https://archive.org/download/raredtxgda/Some%20Pack.zip', direct: true, host: 'archive-org' });
-  const ia7z = resolveDownloadUrl('https://archive.org/download/raredtxgda/pack.7z');
-  assert.equal(ia7z.direct, false);
-  assert.equal(ia7z.format, '7z');
+  const iaZip = 'https://archive.org/download/raredtxgda/Some%20Pack.zip';
+  assert.deepEqual(resolveDownloadUrl(iaZip), {
+    url: iaZip, direct: false, host: 'archive-org', needsRelay: true,
+    reason: 'archive.org needs a CORS relay — set Relay URL in Sources… or open in browser',
+  });
+  assert.deepEqual(resolveDownloadUrl(iaZip, '', { hasRelay: true }), { url: iaZip, direct: true, host: 'archive-org', needsRelay: true });
+  const ia7z = resolveDownloadUrl('https://archive.org/download/raredtxgda/pack.7z', '', { hasRelay: true });
+  assert.deepEqual([ia7z.direct, ia7z.format, ia7z.needsRelay], [true, '7z', true]);
+  assert.equal(resolveDownloadUrl('https://archive.org/download/raredtxgda/meta.xml', '', { hasRelay: true }).direct, false);
   assert.equal(resolveDownloadUrl('https://archive.org/details/raredtxgda').direct, false);
 
   assert.deepEqual(resolveDownloadUrl('https://github.com/user/repo/blob/main/songs/a%20b.zip'),
     { url: 'https://raw.githubusercontent.com/user/repo/main/songs/a%20b.zip', direct: true, host: 'github' });
+  assert.deepEqual(resolveDownloadUrl('https://github.com/user/repo/raw/main/p.rar'),
+    { url: 'https://raw.githubusercontent.com/user/repo/main/p.rar', direct: true, host: 'github', format: 'rar' });
 
+  // Relay-capable hosts: blocked without a relay, downloadable with one.
+  for (const [u, host, fmt] of [
+    ['https://f005.backblazeb2.com/file/DrumGameDTX/LADYBABY%20-%20Doradora%20Busters.zip', 'backblaze', undefined],
+    ['https://www.mediafire.com/file/abc123/Pack.rar/file', 'mediafire', undefined],
+    ['https://www.dropbox.com/s/3v98d1gmmort7ww/English.zip?dl=0', 'dropbox', undefined],
+    ['https://www.dropbox.com/s/x/Pack.7z?dl=0', 'dropbox', '7z'],
+    ['https://ux.getuploader.com/dtx/download/1', 'getuploader', undefined],
+    ['http://dtx0.blog.fc2.com/files/pack.rar', 'fc2', 'rar'],
+    ['http://shaoppp.com/dl/guitar.zip', 'web', undefined],
+  ]) {
+    const off = resolveDownloadUrl(u);
+    assert.deepEqual([off.host, off.direct, off.needsRelay, off.url, off.format], [host, false, true, u, fmt], u);
+    assert.match(off.reason, /needs a CORS relay/, u);
+    const on = resolveDownloadUrl(u, '', { hasRelay: true });
+    assert.deepEqual([on.host, on.direct, on.needsRelay, on.reason], [host, true, true, undefined], u);
+  }
+  // Folders never become downloadable.
   for (const [u, host] of [
-    ['https://f005.backblazeb2.com/file/DrumGameDTX/LADYBABY%20-%20Doradora%20Busters.zip', 'backblaze'],
-    ['https://mega.nz/file/xytTkRzZ#key', 'mega'],
-    ['https://mega.co.nz/#!abc', 'mega'],
-    ['https://www.mediafire.com/folder/6t77lz17wacvl/GDAmania', 'mediafire'],
-    ['https://www.dropbox.com/s/3v98d1gmmort7ww/English.zip?dl=0', 'dropbox'],
-    ['https://ux.getuploader.com/dtx/download/1', 'getuploader'],
+    ['https://www.mediafire.com/folder/6t77lz17wacvl/GDAmania', 'mediafire-folder'],
+    ['https://www.dropbox.com/sh/ro3urqz4ceil5d9/AABioeKG2Kg03fj8zAqWyhyua?dl=0', 'dropbox-folder'],
+    ['https://www.dropbox.com/scl/fo/abc/def?rlkey=x', 'dropbox-folder'],
     ['https://www.rakuten-drive.com/link/abc', 'rakuten-drive'],
   ]) {
-    const r = resolveDownloadUrl(u);
-    assert.equal(r.host, host, u);
-    assert.equal(r.direct, false, u);
-    assert.equal(r.url, u);
+    const r = resolveDownloadUrl(u, '', { hasRelay: true });
+    assert.deepEqual([r.host, r.direct, r.url], [host, false, u], u);
     assert.ok(r.reason, u);
   }
+  // Blog pages (not archive links) are left as plain links.
+  assert.equal(resolveDownloadUrl('http://qudamnet.blog41.fc2.com/').host, 'direct');
 
   assert.deepEqual(resolveDownloadUrl('https://example.com/dtx/song.zip'), { url: 'https://example.com/dtx/song.zip', direct: true, host: 'direct' });
-  assert.equal(resolveDownloadUrl('https://example.com/dtx/song.rar').direct, false);
-  assert.equal(resolveDownloadUrl('https://example.com/get?id=3', 'x.7z').direct, false);
+  assert.deepEqual(resolveDownloadUrl('https://example.com/dtx/song.rar'), { url: 'https://example.com/dtx/song.rar', direct: true, host: 'direct', format: 'rar' });
+  assert.equal(resolveDownloadUrl('https://example.com/get?id=3', 'x.7z').format, '7z');
   assert.equal(resolveDownloadUrl('not a url').direct, false);
   assert.equal(resolveDownloadUrl('ftp://example.com/a.zip').direct, false);
 });
@@ -120,12 +139,62 @@ test('resolveDownloadUrl: OneDrive files, folder children, folders and RAR/7z', 
     assert.ok(r.reason, u);
   }
   for (const [u, hint, fmt] of [[OD_CHILD, 'Pack.rar', 'rar'], [OD_FILE, 'pack.7z', '7z']]) {
-    const r = resolveDownloadUrl(u, hint);
-    assert.equal(r.direct, false);
-    assert.equal(r.host, 'onedrive');
-    assert.equal(r.format, fmt);
-    assert.match(r.reason, /RAR\/7z/);
+    assert.deepEqual(resolveDownloadUrl(u, hint), { url: u, direct: true, host: 'onedrive', format: fmt, needsAsyncResolve: true });
   }
+});
+
+test('resolveDownloadUrl: MEGA files, folder files and folders', () => {
+  for (const u of [
+    'https://mega.nz/file/py0VEAjK#AEyYqqtBwYaKQWseOyM9oYF_jEADgaQaF60LGjXimDs',
+    'https://mega.co.nz/#!abc!def',
+    'https://mega.nz/folder/kR1BlIQR#Zs6pVnMFjx8sC_VFqX30AA/file/AbCdEfGh',
+  ]) {
+    assert.deepEqual(resolveDownloadUrl(u), { url: u, direct: true, host: 'mega', format: null, needsAsyncResolve: true }, u);
+  }
+  assert.equal(resolveDownloadUrl('https://mega.nz/file/abc#def', 'Pack.7z').format, '7z');
+  for (const u of ['https://mega.nz/folder/kR1BlIQR#Zs6pVnMFjx8sC_VFqX30AA', 'https://mega.nz/#F!QAJXkLxY!-gnFJPS_I-8SacbGqUrdxA']) {
+    const r = resolveDownloadUrl(u);
+    assert.deepEqual([r.host, r.direct], ['mega-folder', false], u);
+    assert.match(r.reason, /MEGA folder/);
+  }
+  assert.equal(resolveDownloadUrl('https://mega.nz/#!abc').direct, false); // no key
+});
+
+test('applyRelayAvailability: cached entries flip with the relay', () => {
+  const { entries } = parseJsonCatalog([
+    { title: 'B2', url: 'https://f005.backblazeb2.com/file/DrumGameDTX/a.zip' },
+    { title: 'GH', url: 'https://github.com/u/r/blob/main/a.zip' },
+    { title: 'None' },
+  ], src('mine'));
+  assert.deepEqual(entries.map((e) => [e.direct, e.needsRelay]), [[false, true], [true, false], [false, false]]);
+  assert.equal(applyRelayAvailability(entries, true), 1);
+  assert.deepEqual([entries[0].direct, entries[0].reason, entries[0].needsRelay], [true, null, true]);
+  assert.equal(entries[2].reason, 'No download link listed');
+  assert.equal(applyRelayAvailability(entries, true), 0);
+  assert.equal(applyRelayAvailability(entries, false), 1);
+  assert.match(entries[0].reason, /needs a CORS relay/);
+  // Stale caches written before needsRelay existed are re-resolved too.
+  const stale = [{ url: 'https://mega.nz/file/abc#def', direct: false, host: 'mega', reason: 'old' }];
+  applyRelayAvailability(stale, false);
+  assert.deepEqual([stale[0].direct, stale[0].reason, stale[0].needsRelay], [true, null, false]);
+  const relayed = parseJsonCatalog([{ title: 'B2', url: 'https://f005.backblazeb2.com/file/x/a.zip' }], src('m'), { hasRelay: true });
+  assert.equal(relayed.entries[0].direct, true);
+});
+
+test('resolveRelayDownloadUrl: proxy and resolve endpoints', async () => {
+  const B2 = 'https://f005.backblazeb2.com/file/x/a b.zip';
+  assert.deepEqual(await resolveRelayDownloadUrl(B2, 'backblaze', 'https://relay.example.dev/'),
+    { url: `https://relay.example.dev/proxy?url=${encodeURIComponent(B2)}` });
+  await assert.rejects(resolveRelayDownloadUrl(B2, 'backblaze', ''), /CORS relay/);
+
+  const calls = [];
+  const ok = async (url) => { calls.push(url); return new Response(JSON.stringify({ url: 'https://download123.mediafire.com/k/Pack.rar', direct: true }), { status: 200 }); };
+  const MF = 'https://www.mediafire.com/file/abc/Pack.rar/file';
+  const r = await resolveRelayDownloadUrl(MF, 'mediafire', 'https://relay.example.dev', { fetchFn: ok });
+  assert.equal(calls[0], `https://relay.example.dev/resolve?url=${encodeURIComponent(MF)}`);
+  assert.equal(r.url, `https://relay.example.dev/proxy?url=${encodeURIComponent('https://download123.mediafire.com/k/Pack.rar')}`);
+  const bad = async () => new Response(JSON.stringify({ error: 'MediaFire: download link not found' }), { status: 404 });
+  await assert.rejects(resolveRelayDownloadUrl(MF, 'mediafire', 'https://relay.example.dev', { fetchFn: bad }), /Relay: MediaFire: download link not found/);
 });
 
 // ---- resolveOneDriveDownloadUrl ----
@@ -203,17 +272,18 @@ test('resolveOneDriveDownloadUrl: 401 retries once with a fresh token', async ()
   assert.equal(always.calls.filter((c) => /\/shares\//.test(c.url)).length, 2); // only one retry
 });
 
-test('resolveOneDriveDownloadUrl: folders and RAR/7z items are rejected', async () => {
+test('resolveOneDriveDownloadUrl: folders are rejected, RAR/7z items resolve', async () => {
   for (const [body, re] of [
     [{ name: 'Pack', folder: { childCount: 3 } }, /folder, not a single ZIP/],
     [{ name: 'x.zip' }, /did not return a download URL/],
-    [{ name: 'Pack.rar', '@content.downloadUrl': 'https://dl.example/p.rar' }, /RAR\/7z/],
-    [{ name: 'Pack.7z', '@content.downloadUrl': 'https://dl.example/p.7z' }, /RAR\/7z/],
   ]) {
     resetOneDriveAuthCache();
     const { fn } = odFetch([badgerRoute, [/\/shares\//, [200, body]]]);
     await assert.rejects(resolveOneDriveDownloadUrl(OD_FILE, { fetchFn: fn }), re);
   }
+  resetOneDriveAuthCache();
+  const { fn } = odFetch([badgerRoute, [/\/shares\//, [200, { name: 'Pack.rar', size: 9, '@content.downloadUrl': 'https://dl.example/p.rar' }]]]);
+  assert.deepEqual(await resolveOneDriveDownloadUrl(OD_FILE, { fetchFn: fn }), { url: 'https://dl.example/p.rar', name: 'Pack.rar', size: 9 });
 });
 
 // ---- parseSourceInput ----
@@ -251,10 +321,11 @@ test('resolveGoogleDriveDownloadUrl: metadata -> alt=media URL, name, size', asy
   assert.equal(bare.size, 7);
 });
 
-test('resolveGoogleDriveDownloadUrl: folders and RAR/7z files are rejected', async () => {
+test('resolveGoogleDriveDownloadUrl: folders are rejected, RAR/7z files resolve', async () => {
   await assert.rejects(resolveGoogleDriveDownloadUrl('id', 'KEY', { fetchFn: gdMock(200, { name: 'Pack', mimeType: 'application/vnd.google-apps.folder' }).fn }), /folder/);
   for (const name of ['a.rar', 'b.7z']) {
-    await assert.rejects(resolveGoogleDriveDownloadUrl('id', 'KEY', { fetchFn: gdMock(200, { name, size: '1' }).fn }), /RAR\/7z/);
+    const r = await resolveGoogleDriveDownloadUrl('id', 'KEY', { fetchFn: gdMock(200, { name, size: '1' }).fn });
+    assert.deepEqual([r.name, r.size], [name, 1]);
   }
 });
 
@@ -527,12 +598,14 @@ test('parseArchiveOrgMetadata: archive files, creator from folder', () => {
   const [a, b, c] = entries;
   assert.deepEqual([a.title, a.artist, a.charter], ['Song', 'Artist', 'Creator1']);
   assert.equal(a.url, 'https://archive.org/download/raredtxgda/Creator1/Artist%20-%20Song.zip');
-  assert.equal(a.direct, true);
+  assert.deepEqual([a.direct, a.needsRelay], [false, true]); // archive.org: relay only
   assert.equal(a.size, 12345);
   assert.equal(a.addedAt, 1700000000000);
   assert.equal(a.filename, 'Artist - Song.zip');
   assert.deepEqual([b.title, b.charter, b.direct, b.format], ['Solo Pack', 'djlain', false, 'rar']);
   assert.deepEqual([c.title, c.charter, c.format], ['Name', 'x', '7z']);
+  const relayed = parseArchiveOrgMetadata({ metadata: { identifier: 'i' }, files: [{ name: 'p.rar' }] }, src('ia-i'), { hasRelay: true });
+  assert.deepEqual([relayed[0].direct, relayed[0].format, relayed[0].reason], [true, 'rar', null]);
   assert.throws(() => parseArchiveOrgMetadata({}, {}), /archive\.org/);
 });
 

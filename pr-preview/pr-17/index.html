@@ -19,7 +19,7 @@
   <header class="topbar">
     <h1>DTX Web Player</h1>
     <div class="actions">
-      <button id="btn-import-zip" class="btn primary" title="DTX song ZIPs or Guitar Pro files (.gp, .gp3–.gp5, .gpx)">Import ZIP / GP</button>
+      <button id="btn-import-zip" class="btn primary" title="DTX song archives (.zip, .rar, .7z) or Guitar Pro files (.gp, .gp3–.gp5, .gpx)">Import ZIP / GP</button>
       <button id="btn-import-url" class="btn">Import URL</button>
       <button id="btn-catalog" class="btn" title="Browse community song lists and download songs straight into the library">Browse &amp; Download</button>
       <button id="btn-import-folder" class="btn">Import Folder</button>
@@ -119,7 +119,7 @@
       </div>
     </form>
   </dialog>
-  <input type="file" id="file-zip" accept=".zip,application/zip,.gp,.gp3,.gp4,.gp5,.gpx" multiple hidden>
+  <input type="file" id="file-zip" accept=".zip,application/zip,.rar,.7z,.gp,.gp3,.gp4,.gp5,.gpx" multiple hidden>
   <input type="file" id="file-folder" webkitdirectory hidden>
   <dialog id="gp-import" class="panel-box">
     <form method="dialog">
@@ -235,6 +235,15 @@
           <button id="cats-gdrive-clear" type="button" class="btn small">Clear</button>
         </div>
         <p id="cats-gdrive-stat" class="panel-note"></p>
+      </form>
+      <form id="cats-relay">
+        <h3>CORS relay</h3>
+        <div class="cats-gdrive-row">
+          <input id="cats-relay-url" type="url" placeholder="Optional: https://your-relay.workers.dev (tools/cors-relay)" autocomplete="off" spellcheck="false" aria-label="CORS relay URL">
+          <button id="cats-relay-save" class="btn small primary">Save</button>
+          <button id="cats-relay-clear" type="button" class="btn small">Clear</button>
+        </div>
+        <p id="cats-relay-stat" class="panel-note"></p>
       </form>
     </div>
     <div id="cats-directory" role="tabpanel" hidden>

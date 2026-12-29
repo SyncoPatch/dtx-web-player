@@ -14,6 +14,10 @@ It uses only the Python 3.10+ standard library, so there is nothing to install.
 | `gdrive-folder` | APPROVED GITADORA (FUZZ-UP / GALAXY WAVE / DELTA), Raelin30, いしいぬ, 緑茶シンドローム, Orca 1–5 … | `drive.google.com/embeddedfolderview?id=…`, walked up to 4 levels deep, 0.25 s between requests; only `.zip` / `.rar` / `.7z` |
 | `archive-org` | djlain Archive (`raredtxgda`, `raredtxgda2`) | `archive.org/metadata/<item>` |
 | `hapadona` | Hapadona | `api.dtx.hapadona.com`, probed softly (the API schema is undocumented) |
+| `mega-folder` | chronon, Cooper, Fung, Maoke Jackson | one `g.api.mega.co.nz/cs?n=<folder>` request for the whole tree; node keys and names are decrypted with a pure-Python AES-128. Songs link to `mega.nz/folder/<id>#<key>/file/<handle>`. Only `.zip` / `.rar` / `.7z` (loose song folders are skipped) |
+| `mediafire-folder` | GDAmania Backup, o-E, ArkhamG, valencia.01, DM Complete | `mediafire.com/api/1.5/folder/get_content.php`, up to 3 levels deep, 0.15 s between requests, at most 80 requests per source |
+| `fc2-blog` | くだむ, カタクケン, 二夏, SleepGoat | `<blog>/archives.html`, then each post (newest first, 0.2 s apart, Shift-JIS / EUC-JP aware). Posts already in `--prev` are reused without a request; at most 40 new posts per run unless `--full-blogs` |
+| `html-links` | Mametang | one static page (and, with `follow: True`, its same-folder `.html` sub-pages); each archive / file-host link is a song, titled from its link text and table row |
 
 All sources are listed in `SOURCES` at the top of `sync.py`. To see them:
 
@@ -37,6 +41,7 @@ git-ignored, so a local build is never committed.
 | `--prev <path>` | the previous `community.json`. A source that fails keeps its previous songs, and is marked `stale` |
 | `--only furukon,azd` | fetch only these sources. With `--prev`, the other sources keep their previous songs |
 | `--timeout <sec>` | timeout per request (default 30) |
+| `--full-blogs` | FC2 blogs: fetch every post that is not in `--prev` (default: 40 per blog per run). Cached posts are never re-parsed; run without `--prev` to re-parse a whole blog |
 | `--import-links <file>` | a text file of pasted links (a Discord message, for example). Each new Drive folder, Sheet, archive.org item or blogspot blog in it becomes an extra source for this run |
 
 Every source runs separately. One that fails is reported and the rest still

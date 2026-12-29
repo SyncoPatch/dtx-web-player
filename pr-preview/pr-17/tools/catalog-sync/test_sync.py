@@ -544,6 +544,306 @@ class TestOneDrive(unittest.TestCase):
         self.assertEqual(gets, ['Badger t1', 'Badger t2'])
 
 
+class TestAes(unittest.TestCase):
+    KEY = bytes(range(16))
+    PT = bytes.fromhex('00112233445566778899aabbccddeeff')
+    CT = bytes.fromhex('69c4e0d86a7b0430d8cdb78070b4c55a')  # FIPS-197 Appendix C.1
+
+    def test_fips197_block(self):
+        self.assertEqual(sync.aes128_encrypt_block(self.KEY, self.PT), self.CT)
+        self.assertEqual(sync.aes128_decrypt_block(self.KEY, self.CT), self.PT)
+        self.assertEqual(sync._SBOX[0x53], 0xed)
+        self.assertEqual(sync._INV_SBOX[0xed], 0x53)
+
+    def test_ecb_and_cbc_zero_iv(self):
+        self.assertEqual(sync.aes128_ecb_decrypt(self.KEY, self.CT * 2), self.PT * 2)
+        # CBC, IV 0: block 1 = D(C1); block 2 = D(C2) xor C1
+        c2 = sync.aes128_encrypt_block(self.KEY, bytes(a ^ b for a, b in zip(self.PT, self.CT)))
+        self.assertEqual(sync.aes128_cbc_decrypt_zero_iv(self.KEY, self.CT + c2), self.PT * 2)
+        self.assertEqual(cbc_encrypt(self.KEY, self.PT * 3), self.CT + c2 + sync.aes128_encrypt_block(
+            self.KEY, bytes(a ^ b for a, b in zip(self.PT, c2))))
+
+
+def b64u(b):
+    return __import__('base64').urlsafe_b64encode(b).decode().rstrip('=')
+
+
+def ecb_encrypt(key, data):
+    return b''.join(sync.aes128_encrypt_block(key, data[i:i + 16]) for i in range(0, len(data), 16))
+
+
+def cbc_encrypt(key, data):
+    data += b'\0' * (-len(data) % 16)
+    out, prev = b'', bytes(16)
+    for i in range(0, len(data), 16):
+        prev = sync.aes128_encrypt_block(key, bytes(a ^ b for a, b in zip(data[i:i + 16], prev)))
+        out += prev
+    return out
+
+
+FOLDER_KEY = bytes(range(100, 116))
+FOLDER_KEY_B64 = b64u(FOLDER_KEY)
+
+
+def mega_node(h, parent, name, file_size=None, ts=None, extra_keys=''):
+    attr = b'MEGA' + json.dumps({'n': name}, ensure_ascii=False).encode()
+    if file_size is None:
+        k16 = bytes((ord(h[0]) + i) % 256 for i in range(16))
+        node = {'h': h, 'p': parent, 't': 1, 'k': f'{h}:{b64u(ecb_encrypt(FOLDER_KEY, k16))}', 'a': b64u(cbc_encrypt(k16, attr))}
+    else:
+        k32 = bytes((ord(h[-1]) * 7 + i) % 256 for i in range(32))
+        aes = bytes(k32[i] ^ k32[i + 16] for i in range(16))
+        node = {'h': h, 'p': parent, 't': 0, 's': file_size, 'k': f'{extra_keys}ROOT0000:{b64u(ecb_encrypt(FOLDER_KEY, k32))}',
+                'a': b64u(cbc_encrypt(aes, attr))}
+    if ts:
+        node['ts'] = ts
+    return node
+
+
+MEGA_NODES = [
+    mega_node('ROOT0000', 'OWNER000', 'chronon DTX'),
+    mega_node('SUB00000', 'ROOT0000', 'DTXFiles.GITADORA'),
+    mega_node('DEEP0000', 'SUB00000', 'Deep'),
+    mega_node('FILE0001', 'ROOT0000', 'Queen - Bohemian Rhapsody.zip', 1000, 1600000000),
+    mega_node('FILE0002', 'DEEP0000', '001. 緑茶 - 曲名.rar', 55, extra_keys='SOMEONE0:AAAAAAAAAAAAAAAAAAAAAA/'),
+    mega_node('FILE0003', 'SUB00000', 'readme.txt', 9),
+    {'h': 'BROKEN00', 'p': 'ROOT0000', 't': 0, 's': 1, 'k': 'ROOT0000:' + b64u(bytes(32)), 'a': b64u(bytes(32))},
+    {'h': 'xxxxxxxx', 't': 2},  # the account's root / trash nodes never appear in folder links, but be safe
+]
+
+
+class TestMega(unittest.TestCase):
+    def test_parse_folder_url(self):
+        self.assertEqual(sync.parse_mega_folder_url('https://mega.nz/folder/ntkynI4T#lQqyYxVFap5bs1itkNgvZg'),
+                         ('ntkynI4T', 'lQqyYxVFap5bs1itkNgvZg'))
+        self.assertEqual(sync.parse_mega_folder_url('https://mega.nz/#F!kR1BlIQR!Zs6pVnMFjx8sC_VFqX30AA'),
+                         ('kR1BlIQR', 'Zs6pVnMFjx8sC_VFqX30AA'))
+        self.assertEqual(sync.parse_mega_folder_url('https://mega.co.nz/#F!5x4BiDgQ!EfjomwvurQZMVau2K3OxYg'),
+                         ('5x4BiDgQ', 'EfjomwvurQZMVau2K3OxYg'))
+        with self.assertRaises(ValueError):
+            sync.parse_mega_folder_url('https://mega.nz/file/abc#def')
+        for s in sync.SOURCES:
+            if s['type'] == 'mega-folder':
+                sync.parse_mega_folder_url(s['url'])
+
+    def test_parse_nodes(self):
+        source = {'id': 'mega-t', 'name': 'T', 'type': 'mega-folder', 'charter': 'C',
+                  'url': f'https://mega.nz/folder/FOLDERID#{FOLDER_KEY_B64}'}
+        songs = finish(sync.parse_mega_folder_nodes(MEGA_NODES, 'FOLDERID', FOLDER_KEY_B64, source), source)
+        self.assertEqual(len(songs), 2)  # readme.txt and the undecryptable node skipped
+        q, r = sorted(songs, key=lambda s: s['uid'])
+        self.assertEqual((q['title'], q['artist'], q['size'], q['addedAt']), ('Bohemian Rhapsody', 'Queen', 1000, 1600000000000))
+        self.assertEqual(q['url'], f'https://mega.nz/folder/FOLDERID#{FOLDER_KEY_B64}/file/FILE0001')
+        self.assertEqual(q['uid'], 'mega-t:FILE0001')
+        self.assertNotIn('genre', q)  # in the root: no path, root name excluded
+        self.assertNotIn('comment', q)
+        self.assertEqual((r['title'], r['artist'], r['filename']), ('曲名', '緑茶', '001. 緑茶 - 曲名.rar'))
+        self.assertEqual((r['genre'], r['comment']), ('GITADORA', 'DTXFiles.GITADORA / Deep'))
+        self.assertEqual(r['homepage'], source['url'])
+
+    def test_fetch_errors(self):
+        source = src('mega-chronon')
+        with self.assertRaisesRegex(RuntimeError, 'MEGA API error -9'):
+            sync.fetch_mega_folder(source, 5, post=lambda: [-9])
+        with self.assertRaisesRegex(RuntimeError, 'MEGA API error -2'):
+            sync.fetch_mega_folder(source, 5, post=lambda: -2)
+        key = FOLDER_KEY_B64
+        songs = sync.fetch_mega_folder({**source, 'url': f'https://mega.nz/folder/FOLDERID#{key}'}, 5,
+                                       post=lambda: [{'f': MEGA_NODES, 'sn': 'x'}])
+        self.assertEqual(len(songs), 2)
+
+
+def mf_page(kind, items, more='no'):
+    return {'response': {'result': 'Success', 'folder_content': {kind: items, 'more_chunks': more}}}
+
+
+class TestMediaFire(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.pages = {
+            ('ROOT', 'files', '1'): mf_page('files', [
+                {'quickkey': 'q1', 'filename': 'GLAY - Freeze My Love.zip', 'size': '8709237', 'created': '2022-08-28 08:15:50',
+                 'created_utc': '2022-08-28T13:15:50Z'},
+                {'quickkey': 'q2', 'filename': 'notes.txt', 'size': '10'}], more='yes'),
+            ('ROOT', 'files', '2'): mf_page('files', [{'quickkey': 'q3', 'filename': 'Page Two.rar', 'size': 'x'}]),
+            ('ROOT', 'folders', '1'): mf_page('folders', [{'folderkey': 'SUB', 'name': 'Rock & Pop'}]),
+            ('SUB', 'files', '1'): mf_page('files', [{'quickkey': 'q4', 'filename': 'A - B.7z', 'size': '5', 'created': '2020-01-02 03:04:05'}]),
+            ('SUB', 'folders', '1'): mf_page('folders', [{'folderkey': 'DEEP', 'name': 'deeper'}]),
+            ('DEEP', 'files', '1'): mf_page('files', [{'quickkey': 'q5', 'filename': 'Deep.zip'}]),
+            ('DEEP', 'folders', '1'): mf_page('folders', []),
+        }
+
+    def get(self, url):
+        q = dict(__import__('urllib.parse').parse.parse_qsl(url.split('?', 1)[1]))
+        self.calls.append((q['folder_key'], q['content_type'], q['chunk']))
+        self.assertEqual(q['response_format'], 'json')
+        return self.pages[(q['folder_key'], q['content_type'], q['chunk'])]
+
+    def test_walk_paginates(self):
+        source = src('mf-oe')
+        source = {**source, 'folderKey': 'ROOT'}
+        songs = finish(sync.walk_mediafire(source, self.get, max_depth=1, delay=0), source)
+        self.assertNotIn(('DEEP', 'files', '1'), self.calls)  # max_depth
+        self.assertIn(('ROOT', 'files', '2'), self.calls)  # more_chunks
+        self.assertEqual([s['title'] for s in songs], ['Freeze My Love', 'Page Two', 'B'])
+        a, p, b = songs
+        self.assertEqual(a['url'], 'https://www.mediafire.com/file/q1/GLAY%20-%20Freeze%20My%20Love.zip/file')
+        self.assertEqual((a['artist'], a['size'], a['addedAt'], a['uid']), ('GLAY', 8709237, 1661692550000, 'mf-oe:q1'))
+        self.assertEqual(a['homepage'], 'https://www.mediafire.com/folder/ROOT/')
+        self.assertEqual(a['charter'], 'o-E')
+        self.assertNotIn('size', p)
+        self.assertEqual((b['genre'], b['comment'], b['addedAt']), ('Rock & Pop', 'Rock & Pop', 1577923200000))
+
+    def test_request_cap(self):
+        songs = sync.walk_mediafire({'id': 'x', 'folderKey': 'ROOT'}, self.get, max_requests=2, delay=0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual([s['id'] for s in songs], ['q1', 'q3'])
+
+    def test_api_error(self):
+        with self.assertRaisesRegex(RuntimeError, 'MediaFire'):
+            sync.walk_mediafire({'id': 'x', 'folderKey': 'NOPE'}, lambda u: {'response': {'result': 'Error', 'message': 'Unknown folder'}}, delay=0)
+
+
+FC2_BASE = 'https://blog.example.fc2.com'
+FC2_ARCHIVES = f'''<ul>
+<li><a class="titlelist_item_title" href="{FC2_BASE}/blog-entry-3.html"> 「DTXMANIA」 Cached｜Old Artist </a></li>
+<li><a href="/blog-entry-2.html">1279曲目「ホワイトノイズ」</a></li>
+<li><a href="{FC2_BASE}/blog-entry-2.html">1279曲目「ホワイトノイズ」 2023/01/15</a></li>
+<li><a href="{FC2_BASE}/blog-entry-1.html">Pack post</a></li>
+<li><a href="{FC2_BASE}/blog-entry-10.html">Newest &amp; no download</a></li>
+</ul>'''
+FC2_POST2 = '''<html><head><title>1279曲目「ホワイトノイズ」 - 譜面</title></head><body>
+<a href="https://other.example.com/sidebar.zip">sidebar before body</a>
+<header><time datetime="2023-01-15T19:37:39+09:00">2023年01月15日</time></header>
+<div class="inner-contents"><a href="https://1drv.ms/u/s!As94udVIq2nnnw0pwlSkLcsTasEf?e=kdb8Wx"><img src="https://blog-imgs.fc2.com/q/425f.png"></a>
+<br>うた：Official髭男dism<br>BSC:3.10 ADV:5.20 EXT:6.80 MAS:8.40<br>BPM 140
+<iframe src="https://www.youtube.com/embed/EYLJqU2v8x4"></iframe></div>
+<div class="entry_footer"><a href="https://mega.nz/file/abc#def">footer link</a></div></body></html>'''
+FC2_POST1 = '''<div class="entry_body"><p>Pack of two songs</p>
+<a href="https://www.mediafire.com/file/aaa/one.zip/file">Song One / Band One</a><br>
+<a href="https://mega.nz/file/bbb#keykeykey">Song Two</a><br>
+<a href="https://www.mediafire.com/file/aaa/one.zip/file">Song One / Band One</a></div>'''
+FC2_POST10 = '<div class="entry_body"><p>Thanks for 1000 downloads!</p><a href="https://twitter.com/x">twitter</a></div>'
+
+
+class TestFc2(unittest.TestCase):
+    def test_archives(self):
+        posts = sync.parse_fc2_archives(FC2_ARCHIVES, FC2_BASE)
+        self.assertEqual([u.rsplit('/', 1)[1] for u, _ in posts],
+                         ['blog-entry-10.html', 'blog-entry-3.html', 'blog-entry-2.html', 'blog-entry-1.html'])
+        self.assertEqual(posts[0][1], 'Newest & no download')
+        self.assertEqual(posts[2], (f'{FC2_BASE}/blog-entry-2.html', '1279曲目「ホワイトノイズ」'))
+
+    def test_titles(self):
+        self.assertEqual(sync.fc2_title_artist('「DTXMANIA」 心做し｜蝶々P feat. まじ娘'), ('心做し', '蝶々P feat. まじ娘'))
+        self.assertEqual(sync.fc2_title_artist(' DTXMANIA] Mela!｜緑黄色社会'), ('Mela!', '緑黄色社会'))
+        self.assertEqual(sync.fc2_title_artist('1279曲目「ホワイトノイズ」'), ('ホワイトノイズ', ''))
+        self.assertEqual(sync.fc2_title_artist('【DTX】Brain Power / NOMA'), ('Brain Power', 'NOMA'))
+        self.assertEqual(sync.fc2_title_artist('114曲目：CRIMSON BULLET'), ('CRIMSON BULLET', ''))
+        self.assertEqual(sync.fc2_title_artist('No.66 Lapis Re:LiGHTs ｜ OP：私たちのSTARTRAIL'),
+                         ('Lapis Re:LiGHTs', 'OP：私たちのSTARTRAIL'))
+
+    def test_tie_in_and_notice(self):
+        body = '<div class="entry_body"><a href="https://1drv.ms/u/s!X">DL</a></div>'
+        (s,) = sync.parse_fc2_post(body, f'{FC2_BASE}/blog-entry-9.html', 'No.66 Lapis Re:LiGHTs ｜ OP：「私たちのSTARTRAIL」',
+                                   src('fc2-sleepgoat'))
+        self.assertEqual((s['title'], s['artist'], s['comment']), ('私たちのSTARTRAIL', '', 'Lapis Re:LiGHTs'))
+        self.assertEqual(sync.parse_fc2_post(body, f'{FC2_BASE}/blog-entry-8.html', '【重要】FC2ブログ更新終了のお知らせ',
+                                             src('fc2-qudamnet')), [])
+
+    def test_post(self):
+        source = src('fc2-qudamnet')
+        url = f'{FC2_BASE}/blog-entry-2.html'
+        (s,) = finish(sync.parse_fc2_post(FC2_POST2, url, '1279曲目「ホワイトノイズ」', source), source)
+        self.assertEqual((s['title'], s['artist'], s['bpm']), ('ホワイトノイズ', 'Official髭男dism', 140))
+        self.assertEqual(s['url'], 'https://1drv.ms/u/s!As94udVIq2nnnw0pwlSkLcsTasEf?e=kdb8Wx')  # not the sidebar / footer
+        self.assertEqual(s['levels'], {'bsc': 3.1, 'adv': 5.2, 'ext': 6.8, 'mas': 8.4})
+        self.assertEqual((s['youtube'], s['homepage'], s['uid']), ('EYLJqU2v8x4', url, 'fc2-qudamnet:e2'))
+        self.assertEqual(s['bannerUrl'], 'https://blog-imgs.fc2.com/q/425f.png')
+        self.assertEqual(s['addedAt'], 1673779059000)
+        self.assertEqual(s['charter'], 'くだむ')
+        # no post title from archives: <title> minus nothing harmful
+        (t,) = sync.parse_fc2_post(FC2_POST2, url, '', source)
+        self.assertEqual(t['title'], 'ホワイトノイズ')
+
+    def test_pack_post(self):
+        source = src('fc2-qudamnet')
+        songs = finish(sync.parse_fc2_post(FC2_POST1, f'{FC2_BASE}/blog-entry-1.html', 'Pack post', source), source)
+        self.assertEqual([(s['title'], s.get('artist')) for s in songs], [('Song One', 'Band One'), ('Song Two', None)])
+        self.assertEqual(songs[0]['filename'], 'one.zip')
+        self.assertTrue(all(s['uid'].startswith('fc2-qudamnet:e1-') for s in songs))
+        # generic labels (mirrors of one song): a single song, the post title
+        mirrors = FC2_POST1.replace('Song One / Band One', 'MediaFire').replace('Song Two', 'MEGA')
+        (m,) = sync.parse_fc2_post(mirrors, f'{FC2_BASE}/blog-entry-1.html', 'Real Song / Real Band', source)
+        self.assertEqual((m['title'], m['artist'], m['id']), ('Real Song', 'Real Band', 'e1'))
+        self.assertIn('mediafire.com', m['url'])
+
+    def test_incremental_reuse(self):
+        source = src('fc2-qudamnet')
+        cached_url = f'{FC2_BASE}/blog-entry-3.html'
+        prev = finish([{'id': 'e3', 'title': 'Cached', 'artist': 'Old Artist', 'url': 'https://1drv.ms/u/s!Old',
+                        'homepage': cached_url, 'levels': {'ext': 7}}], source)
+        pages = {f'{FC2_BASE}/archives.html': FC2_ARCHIVES, f'{FC2_BASE}/blog-entry-2.html': FC2_POST2,
+                 f'{FC2_BASE}/blog-entry-1.html': FC2_POST1, f'{FC2_BASE}/blog-entry-10.html': FC2_POST10}
+        got = []
+
+        def get(u):
+            got.append(u)
+            return pages[u]
+        sources = [{**source, 'baseUrl': FC2_BASE}]
+        self.assertTrue(sync.fetch_fc2_blog.uses_prev)
+        fetcher = lambda s, t, prev_songs=(): sync.fetch_fc2_blog(s, t, prev_songs, get=get, delay=0)  # noqa: E731
+        fetcher.uses_prev = True
+        cat =sync.build_catalog(sources, fetchers={'fc2-blog': fetcher}, prev_songs=prev, log=lambda *_: None)
+        self.assertNotIn(cached_url, got)  # 0 requests for a post already in --prev
+        self.assertEqual(got[0], f'{FC2_BASE}/archives.html')
+        by_uid = {s['uid']: s for s in cat['songs']}
+        self.assertEqual(by_uid['fc2-qudamnet:e3'], prev[0])  # reused unchanged
+        self.assertIn('fc2-qudamnet:e2', by_uid)
+        self.assertEqual(cat['sourceStatus'][0]['count'], 4)
+
+        got.clear()
+        songs = sync.fetch_fc2_blog({**source, 'baseUrl': FC2_BASE, 'maxPosts': 1}, 5, prev, get=get, delay=0)
+        self.assertEqual(got, [f'{FC2_BASE}/archives.html', f'{FC2_BASE}/blog-entry-10.html'])  # newest uncached first
+        self.assertEqual([s['id'] for s in songs], ['e3'])
+
+    def test_decode_html(self):
+        page = '<meta http-equiv="Content-Type" content="text/html; charset=shift_jis"><p>曲名・名義</p>'
+        self.assertIn('曲名・名義', sync.decode_html(page.encode('cp932')))
+        self.assertIn('曲名', sync.decode_html('<p>曲名</p>'.encode('euc_jp')))
+        self.assertIn('曲名', sync.decode_html('<p>曲名</p>'.encode('utf-8')))
+
+
+HTML_INDEX = '''<a href="http://dtxmania.net/">公式サイト</a><a href="dtx3.html">No.201～300</a>
+<a href="songs/loose.zip">Loose Song / Someone</a> <a href="https://www.mediafire.com/file/zz/x.rar/file">DL</a>
+<a href="https://drive.google.com/drive/folders/1QURQF34z0mZkAK2DvDfE7dITTX2SgDKL">Googleドライブ</a>'''
+HTML_SUB = '''<table><tr><td>曲名・名義</td><td>難易度表記</td></tr>
+<tr><td>201</td><td><img src="port/201.png"></td><td>
+<a href="http://example.fc2.com/dtx/201.zip">チェンジ！シンカリオン</a>　※おまけ譜面有<br>
+山寺宏一</td><td><strong>BSC:3.12 ADV:4.77<br>EXT:6.47 MAS:6.65</strong></td></tr>
+<tr><td>051</td><td><a href="http://example.fc2.com/dtxxg/xg051.zip">Future is
+wonderful!</a><br>Nezhnoe Eto</td><td>
+7.50</td></tr></table>'''
+
+
+class TestHtmlLinks(unittest.TestCase):
+    def test_follow(self):
+        source = {'id': 'html-t', 'name': 'T', 'type': 'html-links', 'url': 'http://example.fc2.com/dtx.html',
+                  'charter': 'M', 'follow': True}
+        pages = {'http://example.fc2.com/dtx.html': HTML_INDEX, 'http://example.fc2.com/dtx3.html': HTML_SUB}
+        songs = finish(sync.fetch_html_links(source, 5, get=lambda u: pages[u], delay=0), source)
+        self.assertEqual([(s['title'], s.get('artist')) for s in songs],
+                         [('Loose Song', 'Someone'), ('x', None), ('チェンジ！シンカリオン', '山寺宏一'),
+                          ('Future is wonderful!', 'Nezhnoe Eto')])
+        loose, rar, a, b = songs
+        self.assertEqual(loose['url'], 'http://example.fc2.com/songs/loose.zip')  # relative link resolved
+        self.assertEqual(rar['filename'], 'x.rar')
+        self.assertEqual(a['levels'], {'bsc': 3.12, 'adv': 4.77, 'ext': 6.47, 'mas': 6.65})
+        self.assertEqual((a['bannerUrl'], a['homepage']), ('http://example.fc2.com/port/201.png', 'http://example.fc2.com/dtx3.html'))
+        self.assertEqual(b['levels'], {'lv': 7.5})
+        self.assertEqual(src('html-mametang')['type'], 'html-links')
+
+
 @unittest.skipUnless(shutil.which('node'), 'node not installed')
 class TestBrowserParser(unittest.TestCase):
     """Round-trip the output through js/catalog.js parseJsonCatalog."""
@@ -566,22 +866,32 @@ class TestBrowserParser(unittest.TestCase):
             *[sync.make_song(f, src('hapadona')) for f in sync.parse_hapadona_graphql(HAPA_PAGE1, src('hapadona'))[0]],
             *[sync.make_song(f, src('jumprocks')) for f in sync.parse_jumprocks(JUMPROCKS, src('jumprocks'))],
         ]
+        mega_src = {'id': 'mega-t', 'name': 'T', 'type': 'mega-folder', 'url': f'https://mega.nz/folder/FOLDERID#{FOLDER_KEY_B64}'}
+        mf = src('mf-oe')
+        songs += [
+            *[sync.make_song(f, mega_src) for f in sorted(sync.parse_mega_folder_nodes(
+                MEGA_NODES, 'FOLDERID', FOLDER_KEY_B64, mega_src), key=lambda f: f['id'])],
+            sync.make_song({'id': 'q1', 'title': 'MF', 'url': 'https://www.mediafire.com/file/q1/A%20-%20MF.zip/file',
+                            'filename': 'A - MF.zip'}, mf),
+            *[sync.make_song(f, src('djlain-1')) for f in sync.parse_archive_metadata(
+                {'metadata': {'identifier': 'raredtxgda'}, 'files': [{'name': 'C/A - IA.zip'}]}, src('djlain-1'))],
+        ]
         cat = {'version': 1, 'name': 'x', 'generatedAt': 'now', 'sourceStatus': [{'id': 'furukon', 'ok': True}],
                'songs': songs}
         js = ("import(process.argv[1]).then((m) => { let s = ''; process.stdin.on('data', (d) => s += d);"
-              "process.stdin.on('end', () => { const r = m.parseJsonCatalog(JSON.parse(s), { id: 'community', name: 'Community Index' });"
-              "process.stdout.write(JSON.stringify(r)); }); });")
+              "process.stdin.on('end', () => { const data = JSON.parse(s); const src = { id: 'community', name: 'Community Index' };"
+              "process.stdout.write(JSON.stringify([m.parseJsonCatalog(data, src), m.parseJsonCatalog(data, src, { hasRelay: true })])); }); });")
         res = subprocess.run(['node', '--input-type=module', '-e', js, (REPO / 'js' / 'catalog.js').as_uri()],
                              input=json.dumps(cat), capture_output=True, text=True, timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
-        r = json.loads(res.stdout)
+        r, relayed = json.loads(res.stdout)
         self.assertEqual(r['kind'], 'songs')
-        z, rar, od_zip, od_rar, od_pack, hapa_a, hapa_b, jr_a, jr_b = r['entries']
+        z, rar, od_zip, od_rar, od_pack, hapa_a, hapa_b, jr_a, jr_b, mega_zip, mega_rar, mf_e, ia = r['entries']
         for e in (od_zip, od_pack):
             self.assertEqual((e['direct'], e['host']), (True, 'onedrive'), e['title'])
             self.assertEqual(e['downloadUrl'], e['url'])  # resolved at download time
         self.assertEqual(od_zip['uid'], 'community:rb-fnf:ABCD1234!1')
-        self.assertEqual((od_rar['direct'], od_rar['host'], od_rar['format']), (False, 'onedrive', 'rar'))
+        self.assertEqual((od_rar['direct'], od_rar['host'], od_rar['format']), (True, 'onedrive', 'rar'))
         for e in (hapa_a, hapa_b):
             self.assertEqual((e['direct'], e['host']), (True, 'gdrive'), e['title'])
         self.assertEqual(hapa_a['levels'], {'bsc': 36, 'adv': 60, 'ext': 74, 'mas': 84, 'real': 86})
@@ -589,6 +899,17 @@ class TestBrowserParser(unittest.TestCase):
         self.assertEqual((jr_a['direct'], jr_a['host'], jr_a['folder'], jr_a['level']), (False, 'backblaze', 'Doradora Busters', 8))
         self.assertTrue(jr_a['reason'])
         self.assertEqual(jr_b['host'], 'direct')
+        # MEGA folder-file links decrypt in the browser
+        self.assertEqual((mega_zip['direct'], mega_zip['host'], mega_zip['format']), (True, 'mega', None))
+        self.assertEqual((mega_rar['direct'], mega_rar['host'], mega_rar['format']), (True, 'mega', 'rar'))
+        self.assertEqual(mega_zip['uid'], 'community:mega-t:FILE0001')
+        # MediaFire / Backblaze (Jumprocks) / archive.org: only through the CORS relay
+        for i, e in enumerate((jr_a, mf_e, ia)):
+            self.assertEqual((e['direct'], e['needsRelay']), (False, True), e['title'])
+            on = relayed['entries'][r['entries'].index(e)]
+            self.assertEqual((on['direct'], on['needsRelay'], on['reason']), (True, True, None), e['title'])
+        self.assertEqual((mf_e['host'], ia['host']), ('mediafire', 'archive-org'))
+        self.assertFalse(z['needsRelay'])
         self.assertEqual(z['uid'], 'community:furukon:1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')
         self.assertEqual((z['title'], z['artist'], z['charter'], z['bpm']), ('Zip', 'A', 'Furukon', 180))
         self.assertEqual(z['levels'], {'bsc': 2.3, 'mas': 9.1})
@@ -599,8 +920,8 @@ class TestBrowserParser(unittest.TestCase):
         self.assertEqual((z['bannerUrl'], z['previewUrl']), ('https://x/b.png', 'https://x/p.ogg'))
         self.assertEqual(z['addedAt'], 1735776000000)
         self.assertEqual(z['homepage'], 'https://dtx.furukon.com/')
-        self.assertFalse(rar['direct'])
-        self.assertEqual((rar['format'], rar['charter'], rar['folder']), ('rar', '緑茶シンドローム', 'Rar'))
+        self.assertTrue(rar['direct'])  # RAR / 7z extract in the browser now
+        self.assertEqual((rar['host'], rar['format'], rar['charter'], rar['folder']), ('gdrive', 'rar', '緑茶シンドローム', 'Rar'))
 
 
 if __name__ == '__main__':

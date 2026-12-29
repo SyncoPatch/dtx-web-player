@@ -8,12 +8,13 @@
 //   uid, sourceId, sourceName, title, artist, charter, bpm,
 //   levels: { bsc?, adv?, ext?, mas?, real?, lv? } (as written, 1–100 or 1.00–9.99),
 //   level (highest, 0–10 scale, or null), genre, comment,
-//   url (download link as listed), downloadUrl (resolved), direct, host, format, reason,
+//   url (download link as listed), downloadUrl (resolved), direct, host, format, reason, needsRelay,
 //   youtube (video id), bannerUrl, previewUrl, homepage, addedAt (ms), order, size, filename,
 //   folder (song folder name as listed, else the file name without extension)
 // }
 
 import { normalizeForSearch, searchTerms, matchTerms, normLevel } from './library.js';
+import { parseMegaUrl } from './mega.js';
 
 // ---- sources ----
 
@@ -188,20 +189,36 @@ function parseDate(v) {
 
 // ---- download links ----
 
-const NON_CORS_HOSTS = [
+// Hosts without CORS that tools/cors-relay can fetch for us.
+const RELAY_HOSTS = [
   ['backblazeb2.com', 'backblaze', 'Backblaze B2'],
-  ['mega.nz', 'mega', 'MEGA'],
-  ['mega.co.nz', 'mega', 'MEGA'],
   ['mediafire.com', 'mediafire', 'MediaFire'],
   ['dropbox.com', 'dropbox', 'Dropbox'],
   ['ux.getuploader.com', 'getuploader', 'Uploader'],
+  ['fc2.com', 'fc2', 'FC2'],
+  ['fc2.net', 'fc2', 'FC2'],
+  ['fc2blog.us', 'fc2', 'FC2'],
+  ['shaoppp.com', 'web', 'This site'],
+  ['futabe.yokochou.com', 'web', 'This site'],
+];
+// Hosts the browser can't download from at all.
+const NON_CORS_HOSTS = [
   ['rakuten-drive.com', 'rakuten-drive', 'Rakuten Drive'],
 ];
-const ARCHIVE_REASON = 'RAR/7z archive — extract locally or repack with tools/catalog-mirror';
 
-// A listed download link -> { url, direct, host, fileId?, format?, reason? }.
-// direct: the browser can fetch it as a ZIP (CORS-enabled host, not RAR/7z).
-export function resolveDownloadUrl(rawUrl, filenameHint = '') {
+function relayLink(raw, host, label, format, hasRelay) {
+  const out = { url: raw, direct: !!hasRelay, host, needsRelay: true };
+  if (format) out.format = format;
+  if (!hasRelay) out.reason = `${label} needs a CORS relay — set Relay URL in Sources… or open in browser`;
+  return out;
+}
+
+// A listed download link -> { url, direct, host, fileId?, format?, reason?,
+// needsRelay?, needsAsyncResolve? }.
+// direct: the browser can download it (ZIP, RAR or 7z) — possibly after an
+// async resolve (Drive/OneDrive/MEGA) or through the CORS relay (needsRelay,
+// direct only with opts.hasRelay).
+export function resolveDownloadUrl(rawUrl, filenameHint = '', { hasRelay = false } = {}) {
   const raw = String(rawUrl ?? '').trim();
   let u;
   try { u = new URL(raw); } catch { u = null; }
@@ -215,9 +232,10 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '') {
     }
     const fileId = /\/file\/d\/([\w-]+)/.exec(path)?.[1] || u.searchParams.get('id');
     if (fileId) {
+      const out = { url: `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`, direct: true, host: 'gdrive', fileId };
       const format = archiveFormat(filenameHint);
-      if (format) return { url: raw, direct: false, host: 'gdrive', fileId, format, reason: ARCHIVE_REASON };
-      return { url: `https://drive.usercontent.google.com/download?id=${fileId}&export=download&confirm=t`, direct: true, host: 'gdrive', fileId };
+      if (format) out.format = format;
+      return out;
     }
     return { url: raw, direct: false, host: 'gdrive', reason: 'Google Drive page — open in browser' };
   }
@@ -228,10 +246,11 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '') {
   if (hostIs(host, 'archive.org')) {
     const m = /^\/download\/([^/]+)\/(.+)$/.exec(path);
     if (m) {
+      // archive.org's file servers send no CORS headers: relay only.
       const file = lastSegment(path);
-      if (/\.zip$/i.test(file)) return { url: raw, direct: true, host: 'archive-org' };
-      const format = archiveFormat(file) || (/\.([a-z0-9]+)$/i.exec(file)?.[1].toLowerCase() ?? null);
-      return { url: raw, direct: false, host: 'archive-org', format, reason: archiveFormat(file) ? ARCHIVE_REASON : 'Not a ZIP archive' };
+      if (/\.zip$/i.test(file) || archiveFormat(file)) return relayLink(raw, 'archive-org', 'archive.org', archiveFormat(file), hasRelay);
+      const format = /\.([a-z0-9]+)$/i.exec(file)?.[1].toLowerCase() ?? null;
+      return { url: raw, direct: false, host: 'archive-org', format, reason: 'Not a ZIP, RAR or 7z archive' };
     }
     return { url: raw, direct: false, host: 'archive-org', reason: 'archive.org page — add the item as a catalog source' };
   }
@@ -241,8 +260,7 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '') {
     if (m) {
       const url = `https://raw.githubusercontent.com/${m[1]}/${m[2]}/${m[3]}`;
       const format = archiveFormat(filenameHint || lastSegment(path));
-      if (format) return { url, direct: false, host: 'github', format, reason: ARCHIVE_REASON };
-      return { url, direct: true, host: 'github' };
+      return format ? { url, direct: true, host: 'github', format } : { url, direct: true, host: 'github' };
     }
   }
 
@@ -255,8 +273,30 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '') {
       : /^folder/i.test(u.searchParams.get('ithint') || ''));
     if (isFolder) return { url: raw, direct: false, host: 'onedrive-folder', reason: 'OneDrive folder — open in browser to pick files' };
     const format = archiveFormat(filenameHint);
-    if (format) return { url: raw, direct: false, host: 'onedrive', format, reason: ARCHIVE_REASON };
-    return { url: raw, direct: true, host: 'onedrive', needsAsyncResolve: true };
+    return format
+      ? { url: raw, direct: true, host: 'onedrive', format, needsAsyncResolve: true }
+      : { url: raw, direct: true, host: 'onedrive', needsAsyncResolve: true };
+  }
+
+  // MEGA: files decrypt in the browser (mega.js); folders can't be listed here.
+  if (hostIs(host, 'mega.nz') || hostIs(host, 'mega.co.nz')) {
+    const link = parseMegaUrl(raw);
+    if (link?.kind === 'folder') return { url: raw, direct: false, host: 'mega-folder', reason: 'MEGA folder — open in browser to pick files' };
+    if (link) return { url: raw, direct: true, host: 'mega', format: archiveFormat(filenameHint), needsAsyncResolve: true };
+    return { url: raw, direct: false, host: 'mega', reason: 'MEGA page — open in browser' };
+  }
+
+  for (const [domain, id, label] of RELAY_HOSTS) {
+    if (!hostIs(host, domain)) continue;
+    // Blogs and sites: only their archive links, not their pages.
+    if ((id === 'fc2' || id === 'web') && !/\.(?:zip|rar|7z)$/i.test(filenameHint || lastSegment(path))) break;
+    if (id === 'mediafire' && /^\/folder\//.test(path)) {
+      return { url: raw, direct: false, host: 'mediafire-folder', reason: 'MediaFire folder — open in browser to pick files' };
+    }
+    if (id === 'dropbox' && /^\/(?:sh|scl\/fo)\//.test(path)) {
+      return { url: raw, direct: false, host: 'dropbox-folder', reason: 'Dropbox folder — open in browser to pick files' };
+    }
+    return relayLink(raw, id, label, archiveFormat(filenameHint) || archiveFormat(lastSegment(path)), hasRelay);
   }
 
   for (const [domain, id, label] of NON_CORS_HOSTS) {
@@ -266,8 +306,44 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '') {
   }
 
   const format = archiveFormat(filenameHint) || archiveFormat(lastSegment(path));
-  if (format) return { url: raw, direct: false, host: 'direct', format, reason: ARCHIVE_REASON };
-  return { url: raw, direct: true, host: 'direct' };
+  return format ? { url: raw, direct: true, host: 'direct', format } : { url: raw, direct: true, host: 'direct' };
+}
+
+// Re-resolve entries' links for the current relay availability (in place),
+// so cached catalogs flip to downloadable as soon as a relay URL is set.
+// Returns the number of entries whose download status changed.
+export function applyRelayAvailability(entries, hasRelay) {
+  let changed = 0;
+  for (const e of entries || []) {
+    if (!e?.url) continue;
+    const dl = resolveDownloadUrl(e.url, e.filename || '', { hasRelay });
+    if (dl.direct !== e.direct || (dl.reason || null) !== e.reason || dl.host !== e.host) changed++;
+    e.downloadUrl = dl.url;
+    e.direct = dl.direct;
+    e.host = dl.host;
+    e.format = dl.format || null;
+    e.reason = dl.reason || null;
+    e.needsRelay = Boolean(dl.needsRelay);
+  }
+  return changed;
+}
+
+// A relay-only link -> { url (fetchable with CORS), name? }. MediaFire and
+// Dropbox pages are resolved to their file first; everything is then
+// streamed through the relay's /proxy.
+export async function resolveRelayDownloadUrl(rawUrl, host, relayUrl, { fetchFn = fetch, signal = null } = {}) {
+  const base = String(relayUrl || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('This host needs a CORS relay — set Relay URL in Sources…');
+  const proxy = (u) => `${base}/proxy?url=${encodeURIComponent(u)}`;
+  if (host !== 'mediafire' && host !== 'dropbox') return { url: proxy(rawUrl) };
+  const resp = await fetchFn(`${base}/resolve?url=${encodeURIComponent(rawUrl)}`, { signal });
+  let data = null;
+  try { data = await resp.json(); } catch { /* not JSON */ }
+  if (!resp.ok || !data?.url) throw new Error(`Relay: ${data?.error || `HTTP ${resp.status}`}`);
+  // The resolved file servers send no CORS headers either: proxy them too.
+  const out = { url: proxy(data.url) };
+  if (data.name) out.name = data.name;
+  return out;
 }
 
 // ---- OneDrive (anonymous Badger token flow; CORS + Range enabled) ----
@@ -348,7 +424,6 @@ export async function resolveOneDriveDownloadUrl(rawUrl, { fetchFn = fetch, sign
   const downloadUrl = data?.['@content.downloadUrl'];
   if (data?.folder && !downloadUrl) throw new Error('This OneDrive link is a folder, not a single ZIP file');
   if (!downloadUrl) throw new Error('OneDrive did not return a download URL for this file');
-  if (archiveFormat(data.name)) throw new Error(ARCHIVE_REASON);
   return { url: downloadUrl, name: data.name || '', size: Number(data.size) || 0 };
 }
 
@@ -395,7 +470,6 @@ export async function resolveGoogleDriveDownloadUrl(fileIdOrUrl, apiKey, { fetch
   }
   const meta = await resp.json();
   if (meta?.mimeType === 'application/vnd.google-apps.folder') throw gdError('This Google Drive link is a folder, not a single ZIP file');
-  if (archiveFormat(meta?.name)) throw new Error(ARCHIVE_REASON);
   return {
     url: `${base}?alt=media&supportsAllDrives=true&key=${encodeURIComponent(key)}`,
     name: meta?.name || '',
@@ -450,9 +524,9 @@ const LEVEL_WORDS = {
 };
 const LX = { 1: 'bsc', 2: 'adv', 3: 'ext', 4: 'mas', 5: 'real' };
 
-function makeEntry(f, source, order) {
+function makeEntry(f, source, order, { hasRelay = false } = {}) {
   const url = f.url ? String(f.url).trim() : '';
-  const dl = url ? resolveDownloadUrl(url, f.filename || '') : { url: null, direct: false, host: null, reason: 'No download link listed' };
+  const dl = url ? resolveDownloadUrl(url, f.filename || '', { hasRelay }) : { url: null, direct: false, host: null, reason: 'No download link listed' };
   const levels = {};
   for (const k of LEVEL_KEYS) {
     const n = parseLevel(f.levels?.[k]);
@@ -480,6 +554,7 @@ function makeEntry(f, source, order) {
     fileId: dl.fileId || null,
     format: dl.format || null,
     reason: dl.reason || null,
+    needsRelay: Boolean(dl.needsRelay),
     youtube: youtubeId(f.youtube),
     bannerUrl: f.bannerUrl || null,
     previewUrl: f.previewUrl || null,
@@ -642,7 +717,7 @@ function rowDownload(row, col, source, directory) {
 // The header row is found among the column labels and the first 10 rows
 // (some sheets have a banner row first); a row of instrument group labels
 // above it ("Drum" over BSC/ADV/EXT/MAS) is honoured.
-export function parseGvizResponse(text, source = {}) {
+export function parseGvizResponse(text, source = {}, { hasRelay = false } = {}) {
   const data = unwrapGviz(text);
   if (data.status === 'error') {
     throw new Error('Google Sheets: ' + ((data.errors || []).map((e) => e.detailed_message || e.message).join('; ') || 'error'));
@@ -710,7 +785,7 @@ export function parseGvizResponse(text, source = {}) {
       bannerUrl: assetUrl(source, directory, cellText(get('banner'))),
       previewUrl: assetUrl(source, directory, cellText(get('preview'))),
       addedAt: cellVal(get('date')) || null,
-    }, source, entries.length));
+    }, source, entries.length, { hasRelay }));
   }
   return uniqueUids(entries);
 }
@@ -778,7 +853,7 @@ function sourceDef(s) {
 // else { kind: 'songs', entries } for { songs: [...] }, a bare [...], or a
 // multi-charter index { charters: [{ name, homepage, songs }] } (also mixed
 // with top-level songs that name their own charter).
-export function parseJsonCatalog(data, source = {}) {
+export function parseJsonCatalog(data, source = {}, { hasRelay = false } = {}) {
   if (data && !Array.isArray(data) && Array.isArray(data.sources)) {
     return { kind: 'meta-index', name: data.name || null, sources: data.sources.map(sourceDef).filter(Boolean) };
   }
@@ -792,7 +867,7 @@ export function parseJsonCatalog(data, source = {}) {
   const entries = [];
   for (const [s, defaults] of raw) {
     if (!s || typeof s !== 'object' || !(s.title ?? s.name)) continue;
-    entries.push(makeEntry(jsonSong(s, defaults), source, entries.length));
+    entries.push(makeEntry(jsonSong(s, defaults), source, entries.length, { hasRelay }));
   }
   return { kind: 'songs', name: data?.name || null, entries: uniqueUids(entries) };
 }
@@ -801,7 +876,7 @@ export function parseJsonCatalog(data, source = {}) {
 
 // https://archive.org/metadata/<item> -> one entry per .zip / .7z / .rar
 // file. "Creator/Artist - Title.zip": the folder is the charter.
-export function parseArchiveOrgMetadata(meta, source = {}) {
+export function parseArchiveOrgMetadata(meta, source = {}, { hasRelay = false } = {}) {
   const item = meta?.metadata?.identifier || source.item;
   if (!item) throw new Error('Not an archive.org item');
   let creator = meta?.metadata?.creator;
@@ -824,7 +899,7 @@ export function parseArchiveOrgMetadata(meta, source = {}) {
       homepage: `https://archive.org/details/${encodeURIComponent(item)}`,
       addedAt: f.mtime != null ? Number(f.mtime) : null,
       size: f.size,
-    }, source, entries.length));
+    }, source, entries.length, { hasRelay }));
   }
   return uniqueUids(entries);
 }
@@ -839,7 +914,7 @@ function notHtml(resp, what) {
   }
 }
 
-async function fetchSource(source, fetchFn, signal, depth) {
+async function fetchSource(source, fetchFn, signal, depth, hasRelay) {
   const fetchedAt = Date.now();
   const get = async (url, what) => {
     const resp = await fetchFn(url, { signal });
@@ -855,11 +930,11 @@ async function fetchSource(source, fetchFn, signal, depth) {
 
   if (source.type === 'google-sheet') {
     const resp = await get(gvizUrl(source), name);
-    return { entries: parseGvizResponse(await resp.text(), source), fetchedAt };
+    return { entries: parseGvizResponse(await resp.text(), source, { hasRelay }), fetchedAt };
   }
   if (source.type === 'archive-org') {
     const resp = await get(`https://archive.org/metadata/${encodeURIComponent(source.item)}`, name);
-    return { entries: parseArchiveOrgMetadata(await resp.json(), source), fetchedAt };
+    return { entries: parseArchiveOrgMetadata(await resp.json(), source, { hasRelay }), fetchedAt };
   }
   if (source.type === 'json') {
     let data;
@@ -871,7 +946,7 @@ async function fetchSource(source, fetchFn, signal, depth) {
       if (source.optional && !signal?.aborted && e?.name !== 'AbortError') return { entries: [], fetchedAt, missing: true };
       throw e;
     }
-    const parsed = parseJsonCatalog(data, source);
+    const parsed = parseJsonCatalog(data, source, { hasRelay });
     if (parsed.kind !== 'meta-index') return { entries: parsed.entries, fetchedAt };
     const entries = [];
     let sourceCount = 0;
@@ -879,7 +954,7 @@ async function fetchSource(source, fetchFn, signal, depth) {
     for (const child of parsed.sources) {
       if (child.enabled === false || depth >= 1) continue; // no nested meta-indexes
       try {
-        const r = await fetchSource(child, fetchFn, signal, depth + 1);
+        const r = await fetchSource(child, fetchFn, signal, depth + 1, hasRelay);
         entries.push(...r.entries);
         sourceCount++;
       } catch (e) {
@@ -893,8 +968,8 @@ async function fetchSource(source, fetchFn, signal, depth) {
 }
 
 // Fetch and parse one source -> { entries, fetchedAt, sourceCount?, metaSources? }.
-export function fetchCatalogSource(source, { fetchFn = fetch, signal = null } = {}) {
-  return fetchSource(source, fetchFn, signal, 0);
+export function fetchCatalogSource(source, { fetchFn = fetch, signal = null, hasRelay = false } = {}) {
+  return fetchSource(source, fetchFn, signal, 0, hasRelay);
 }
 
 // ---- browsing ----
