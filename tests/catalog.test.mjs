@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, parseSourceInput, gvizUrl, parseGvizResponse,
   parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
-  isEntryInstalled, filterCatalog, createDownloadQueue,
+  isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
 } from '../js/catalog.js';
 
 // A gviz response as Google Sheets sends it. Cells: plain values, null, or { v, f }.
@@ -79,8 +79,7 @@ test('resolveDownloadUrl: archive.org, GitHub, non-CORS hosts, plain links', () 
     { url: 'https://raw.githubusercontent.com/user/repo/main/songs/a%20b.zip', direct: true, host: 'github' });
 
   for (const [u, host] of [
-    ['https://1drv.ms/u/s!AkFLx6UquiX202f8mtiUgra7TMmn?e=SrgCVN', 'onedrive'],
-    ['https://onedrive.live.com/?id=x', 'onedrive'],
+    ['https://f005.backblazeb2.com/file/DrumGameDTX/LADYBABY%20-%20Doradora%20Busters.zip', 'backblaze'],
     ['https://mega.nz/file/xytTkRzZ#key', 'mega'],
     ['https://mega.co.nz/#!abc', 'mega'],
     ['https://www.mediafire.com/folder/6t77lz17wacvl/GDAmania', 'mediafire'],
@@ -100,6 +99,120 @@ test('resolveDownloadUrl: archive.org, GitHub, non-CORS hosts, plain links', () 
   assert.equal(resolveDownloadUrl('https://example.com/get?id=3', 'x.7z').direct, false);
   assert.equal(resolveDownloadUrl('not a url').direct, false);
   assert.equal(resolveDownloadUrl('ftp://example.com/a.zip').direct, false);
+});
+
+const OD_CHILD = 'https://onedrive.live.com/?cid=d1ad294828a88a5e&id=D1AD294828A88A5E!s123#odshare=u!aHR0cHM6Ly8xZHJ2Lm1zL2YvYy9hYmM';
+const OD_FILE = 'https://1drv.ms/u/s!AkFLx6UquiX202f8mtiUgra7TMmn?e=SrgCVN';
+
+test('resolveDownloadUrl: OneDrive files, folder children, folders and RAR/7z', () => {
+  for (const u of [OD_CHILD, OD_FILE, 'https://onedrive.live.com/?id=x', 'https://1drv.ms/b/s!abc']) {
+    assert.deepEqual(resolveDownloadUrl(u), { url: u, direct: true, host: 'onedrive', needsAsyncResolve: true }, u);
+  }
+  for (const u of [
+    'https://1drv.ms/f/c/d1ad294828a88a5e/IgBeiqgoSCmtIIDRSgEAAAAAAbP7mzy3PcsbUEEHqjIkZ9A?e=Je5tVK',
+    'https://1drv.ms/f/s!AkFLx6UquiX2hjqz4g7U9429wHAD',
+    'https://onedrive.live.com/?id=x&ithint=folder%2c&authkey=y',
+  ]) {
+    const r = resolveDownloadUrl(u);
+    assert.equal(r.host, 'onedrive-folder', u);
+    assert.equal(r.direct, false, u);
+    assert.ok(r.reason, u);
+  }
+  for (const [u, hint, fmt] of [[OD_CHILD, 'Pack.rar', 'rar'], [OD_FILE, 'pack.7z', '7z']]) {
+    const r = resolveDownloadUrl(u, hint);
+    assert.equal(r.direct, false);
+    assert.equal(r.host, 'onedrive');
+    assert.equal(r.format, fmt);
+    assert.match(r.reason, /RAR\/7z/);
+  }
+});
+
+// ---- resolveOneDriveDownloadUrl ----
+
+function odFetch(routes) {
+  const calls = [];
+  const fn = async (url, opts = {}) => {
+    calls.push({ url, opts });
+    const route = routes.find(([re]) => re.test(url));
+    if (!route) throw new Error('unexpected fetch ' + url);
+    const [status, body] = typeof route[1] === 'function' ? route[1](url, opts, calls) : route[1];
+    return { ok: status >= 200 && status < 300, status, json: async () => body, headers: new Headers() };
+  };
+  return { fn, calls };
+}
+const BADGER = /api-badgerp\.svc\.ms\/v1\.0\/token$/;
+let tokenN = 0;
+const badgerRoute = [BADGER, () => [200, { token: 'tok' + (++tokenN) }]];
+
+test('resolveOneDriveDownloadUrl: folder child, token and share redemption cached', async () => {
+  resetOneDriveAuthCache();
+  const { fn, calls } = odFetch([
+    badgerRoute,
+    [/\/shares\/u!aHR0cHM6Ly8xZHJ2Lm1zL2YvYy9hYmM\/driveItem\?\$select=id$/, [200, { id: 'root' }]],
+    [/\/drives\/d1ad294828a88a5e\/items\/D1AD294828A88A5E!s123$/, [200, { '@content.downloadUrl': 'https://dl.example/a.zip', name: 'A - B.zip', size: 42 }]],
+  ]);
+  const r = await resolveOneDriveDownloadUrl(OD_CHILD, { fetchFn: fn });
+  assert.deepEqual(r, { url: 'https://dl.example/a.zip', name: 'A - B.zip', size: 42 });
+  await resolveOneDriveDownloadUrl(OD_CHILD, { fetchFn: fn });
+  assert.equal(calls.filter((c) => BADGER.test(c.url)).length, 1);
+  assert.equal(calls.filter((c) => /\/shares\//.test(c.url)).length, 1);
+  assert.equal(calls.filter((c) => /\/drives\//.test(c.url)).length, 2);
+  const badger = calls.find((c) => BADGER.test(c.url));
+  assert.equal(badger.opts.method, 'POST');
+  assert.deepEqual(JSON.parse(badger.opts.body), { appId: '5cbed6ac-a083-4e14-b191-b4ba07653de2' });
+  const redeem = calls.find((c) => /\/shares\//.test(c.url));
+  assert.equal(redeem.opts.headers.Prefer, 'autoredeem');
+  assert.match(redeem.opts.headers.Authorization, /^Badger tok\d+$/);
+  assert.equal(calls.find((c) => /\/drives\//.test(c.url)).opts.headers.Prefer, undefined);
+});
+
+test('resolveOneDriveDownloadUrl: plain share link', async () => {
+  resetOneDriveAuthCache();
+  // base64url of the UTF-8 URL, unpadded, with a non-ASCII character
+  const url = 'https://1drv.ms/u/s!abc?name=曲';
+  const sid = 'u!' + Buffer.from(url, 'utf8').toString('base64url');
+  const { fn, calls } = odFetch([
+    badgerRoute,
+    [/\/shares\/[^/]+\/driveItem$/, (u) => (u.includes(`/shares/${sid}/`) ? [200, { '@content.downloadUrl': 'https://dl.example/b.zip', name: 'b.zip', size: '7' }] : [404, {}])],
+  ]);
+  assert.deepEqual(await resolveOneDriveDownloadUrl(url, { fetchFn: fn }), { url: 'https://dl.example/b.zip', name: 'b.zip', size: 7 });
+  assert.equal(calls.at(-1).opts.headers.Prefer, 'autoredeem');
+});
+
+test('resolveOneDriveDownloadUrl: 401 retries once with a fresh token', async () => {
+  resetOneDriveAuthCache();
+  let first = true;
+  const { fn, calls } = odFetch([
+    badgerRoute,
+    [/\/shares\//, (u, opts) => {
+      if (first) { first = false; return [401, {}]; }
+      return [200, { '@content.downloadUrl': 'https://dl.example/c.zip', name: 'c.zip' }];
+    }],
+  ]);
+  const r = await resolveOneDriveDownloadUrl(OD_FILE, { fetchFn: fn });
+  assert.equal(r.url, 'https://dl.example/c.zip');
+  const auths = calls.filter((c) => /\/shares\//.test(c.url)).map((c) => c.opts.headers.Authorization);
+  assert.equal(auths.length, 2);
+  assert.notEqual(auths[0], auths[1]);
+  assert.equal(calls.filter((c) => BADGER.test(c.url)).length, 2);
+
+  resetOneDriveAuthCache();
+  const always = odFetch([badgerRoute, [/\/shares\//, [403, {}]]]);
+  await assert.rejects(resolveOneDriveDownloadUrl(OD_FILE, { fetchFn: always.fn }), /HTTP 403/);
+  assert.equal(always.calls.filter((c) => /\/shares\//.test(c.url)).length, 2); // only one retry
+});
+
+test('resolveOneDriveDownloadUrl: folders and RAR/7z items are rejected', async () => {
+  for (const [body, re] of [
+    [{ name: 'Pack', folder: { childCount: 3 } }, /folder, not a single ZIP/],
+    [{ name: 'x.zip' }, /did not return a download URL/],
+    [{ name: 'Pack.rar', '@content.downloadUrl': 'https://dl.example/p.rar' }, /RAR\/7z/],
+    [{ name: 'Pack.7z', '@content.downloadUrl': 'https://dl.example/p.7z' }, /RAR\/7z/],
+  ]) {
+    resetOneDriveAuthCache();
+    const { fn } = odFetch([badgerRoute, [/\/shares\//, [200, body]]]);
+    await assert.rejects(resolveOneDriveDownloadUrl(OD_FILE, { fetchFn: fn }), re);
+  }
 });
 
 // ---- parseSourceInput ----

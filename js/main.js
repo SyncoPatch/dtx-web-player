@@ -14,7 +14,7 @@ import {
   writeBoxDef, encodeShiftJIS, AUDIO_EXTS, normalizeForSearch, normLevel,
 } from './library.js';
 import {
-  BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, parseSourceInput, fetchCatalogSource,
+  BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
   distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
 } from './catalog.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
@@ -488,7 +488,7 @@ async function importZipFiles(fileList) {
 }
 
 async function importFromUrl() {
-  const url = (prompt('URL of a ZIP containing .dtx charts and audio (a direct link, Google Drive file, archive.org or GitHub):') || '').trim();
+  const url = (prompt('URL of a ZIP containing .dtx charts and audio (a direct link, Google Drive, OneDrive, archive.org or GitHub):') || '').trim();
   if (!url) return;
   const resolved = resolveDownloadUrl(url);
   if (!resolved.direct) {
@@ -500,13 +500,15 @@ async function importFromUrl() {
   }
   try {
     showOverlay('Downloading…');
-    const entries = await extractRemoteZip(resolved.url, {
+    const od = resolved.host === 'onedrive' ? await resolveOneDriveDownloadUrl(resolved.url) : null;
+    const entries = await extractRemoteZip(od ? od.url : resolved.url, {
       skip: skipVideo(),
       onProgress: (p) => { el.overlayText.textContent = dlProgressText(p); },
     });
     let name = 'download';
     try { name = decodeURIComponent(new URL(url, location.href).pathname.split('/').pop() || name); } catch { /* keep */ }
     if (resolved.fileId) name = 'Google Drive download';
+    if (od) name = od.name || 'OneDrive download';
     const r = await importTree(
       name.replace(/\.zip$/i, ''),
       entries.map((e) => ({ path: e.name, blob: e.blob })),
@@ -3906,7 +3908,9 @@ function scheduleLibraryRefresh() {
 }
 
 async function runCatalogDownload(entry, { signal, onProgress }) {
-  const files = await extractRemoteZip(entry.downloadUrl, { skip: skipVideo(), onProgress, signal });
+  let url = entry.downloadUrl;
+  if (entry.host === 'onedrive') url = (await resolveOneDriveDownloadUrl(entry.downloadUrl, { signal })).url;
+  const files = await extractRemoteZip(url, { skip: skipVideo(), onProgress, signal });
   if (signal.aborted) throw new DOMException('The download was cancelled', 'AbortError');
   onProgress({ phase: 'import', loaded: 0, total: 0 });
   const dest = entry.dest || { mode: 'current', box: null };
