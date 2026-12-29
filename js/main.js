@@ -15,7 +15,7 @@ import {
 } from './library.js';
 import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
-  distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
+  resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
 } from './catalog.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
 import { Skin, collectSkinFiles } from './skin.js';
@@ -501,13 +501,16 @@ async function importFromUrl() {
   try {
     showOverlay('Downloading…');
     const od = resolved.host === 'onedrive' ? await resolveOneDriveDownloadUrl(resolved.url) : null;
-    const entries = await extractRemoteZip(od ? od.url : resolved.url, {
+    const gd = resolved.host === 'gdrive' ? await resolveGoogleDriveDownloadUrl(resolved.fileId, await getGDriveApiKey()) : null;
+    const remote = od || gd;
+    const entries = await extractRemoteZip(remote ? remote.url : resolved.url, {
       skip: skipVideo(),
       onProgress: (p) => { el.overlayText.textContent = dlProgressText(p); },
+      size: remote?.size || 0,
     });
     let name = 'download';
     try { name = decodeURIComponent(new URL(url, location.href).pathname.split('/').pop() || name); } catch { /* keep */ }
-    if (resolved.fileId) name = 'Google Drive download';
+    if (gd) name = gd.name || 'Google Drive download';
     if (od) name = od.name || 'OneDrive download';
     const r = await importTree(
       name.replace(/\.zip$/i, ''),
@@ -3358,18 +3361,35 @@ const CAT_SOURCES_KEY = 'dtx-catalog-sources';
 const CAT_PAGE = 60;
 const CAT_MAX_AGE = 24 * 3600 * 1000;
 
-// { custom: [source defs], enabled: { id: bool } (user choices), dest, direct, sort }
-const catPrefs = { custom: [], enabled: {}, dest: 'current', direct: 'direct', sort: 'newest' };
+// { custom: [source defs], enabled: { id: bool } (user choices), dest, direct, sort,
+//   gdriveApiKey (optional user override of the site's Drive API key) }
+const catPrefs = { custom: [], enabled: {}, dest: 'current', direct: 'direct', sort: 'newest', gdriveApiKey: '' };
 try {
   const saved = JSON.parse(localStorage.getItem(CAT_SOURCES_KEY) || 'null');
   const custom = Array.isArray(saved) ? saved : saved?.custom;
   if (Array.isArray(custom)) catPrefs.custom = custom.filter((s) => s && typeof s === 'object' && s.id && s.type);
   if (saved?.enabled && typeof saved.enabled === 'object') catPrefs.enabled = saved.enabled;
-  for (const k of ['dest', 'direct', 'sort']) if (typeof saved?.[k] === 'string') catPrefs[k] = saved[k];
+  for (const k of ['dest', 'direct', 'sort', 'gdriveApiKey']) if (typeof saved?.[k] === 'string') catPrefs[k] = saved[k];
 } catch { /* keep defaults */ }
 
 function saveCatPrefs() {
   try { localStorage.setItem(CAT_SOURCES_KEY, JSON.stringify(catPrefs)); } catch { /* storage blocked */ }
+}
+
+// Deploy-time settings (./catalog-config.json, optional): { gdriveApiKey }.
+let catRuntimeConfig = {};
+let catConfigPromise = null;
+function loadCatalogConfig() {
+  catConfigPromise ||= fetch('./catalog-config.json', { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : {}))
+    .then((c) => { catRuntimeConfig = c && typeof c === 'object' ? c : {}; return catRuntimeConfig; })
+    .catch(() => { catRuntimeConfig = {}; return catRuntimeConfig; });
+  return catConfigPromise;
+}
+
+async function getGDriveApiKey() {
+  await loadCatalogConfig();
+  return String(catPrefs.gdriveApiKey || '').trim() || String(catRuntimeConfig.gdriveApiKey || '').trim() || '';
 }
 
 const catData = new Map();     // sourceId -> { entries, fetchedAt, missing, error }
@@ -3786,9 +3806,12 @@ function paintCardActs(c) {
   } else if (st === 'error') {
     const err = document.createElement('span');
     err.className = 'cat-err';
-    err.textContent = 'Failed';
-    err.title = it.error || '';
-    push.append(err, smallBtn('Retry', () => enqueueCatalog([e]), { title: it.error || '' }));
+    const msg = String(it.error || 'Failed');
+    err.textContent = msg.length > 60 ? msg.slice(0, 57).trimEnd() + '…' : msg;
+    err.title = msg;
+    push.append(err, smallBtn('Retry', () => enqueueCatalog([e]), { title: msg }));
+    const open = linkBtn('Open link ↗', e.url || e.homepage, 'Open the download page in a new tab');
+    if (open) push.append(open);
   } else if (!e.direct) {
     const open = linkBtn('Open link ↗', e.url || e.homepage, e.reason || 'Open in a new tab');
     if (open) push.append(open);
@@ -3909,8 +3932,17 @@ function scheduleLibraryRefresh() {
 
 async function runCatalogDownload(entry, { signal, onProgress }) {
   let url = entry.downloadUrl;
-  if (entry.host === 'onedrive') url = (await resolveOneDriveDownloadUrl(entry.downloadUrl, { signal })).url;
-  const files = await extractRemoteZip(url, { skip: skipVideo(), onProgress, signal });
+  let size = 0;
+  if (entry.host === 'onedrive') {
+    const od = await resolveOneDriveDownloadUrl(entry.downloadUrl, { signal });
+    url = od.url;
+    size = od.size;
+  } else if (entry.host === 'gdrive') {
+    const gd = await resolveGoogleDriveDownloadUrl(entry.fileId || entry.downloadUrl, await getGDriveApiKey(), { signal });
+    url = gd.url;
+    size = gd.size;
+  }
+  const files = await extractRemoteZip(url, { skip: skipVideo(), onProgress, signal, size });
   if (signal.aborted) throw new DOMException('The download was cancelled', 'AbortError');
   onProgress({ phase: 'import', loaded: 0, total: 0 });
   const dest = entry.dest || { mode: 'current', box: null };
@@ -4143,8 +4175,39 @@ function openSourcesDialog() {
   paintSourcesList();
   paintDirectory();
   $('cats-add-msg').hidden = true;
+  $('cats-gdrive-key').value = '';
+  paintGDriveKeyStat();
   $('catalog-sources-dialog').showModal();
 }
+
+// The site key is never shown, only reported, so the input stays for overrides.
+async function paintGDriveKeyStat() {
+  await loadCatalogConfig();
+  const stat = $('cats-gdrive-stat');
+  const custom = String(catPrefs.gdriveApiKey || '').trim();
+  const site = String(catRuntimeConfig.gdriveApiKey || '').trim();
+  stat.textContent = custom ? 'Using custom key'
+    : site ? 'Using site key'
+      : 'Not configured — paste a free Google Drive API key to enable in-browser Drive downloads';
+  stat.classList.toggle('warn', !custom && !site);
+  $('cats-gdrive-clear').disabled = !custom;
+}
+
+$('cats-gdrive').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const key = $('cats-gdrive-key').value.trim();
+  if (!key) return;
+  catPrefs.gdriveApiKey = key;
+  saveCatPrefs();
+  $('cats-gdrive-key').value = '';
+  paintGDriveKeyStat();
+});
+$('cats-gdrive-clear').onclick = () => {
+  catPrefs.gdriveApiKey = '';
+  saveCatPrefs();
+  $('cats-gdrive-key').value = '';
+  paintGDriveKeyStat();
+};
 
 function showSourcesTab(tab) {
   for (const b of document.querySelectorAll('.cats-tabs [data-tab]')) {

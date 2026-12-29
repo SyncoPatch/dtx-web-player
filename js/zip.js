@@ -354,35 +354,50 @@ async function extractByRanges(url, tail, tailStart, total, { skip, onProgress, 
 // Returns the extractZip array with .skipped and
 // .stats = { downloadedBytes, fullBytes, usedRange }.
 // Errors with err.code === 'HTML_RESPONSE' when the host sent a web page.
-export async function extractRemoteZip(url, { skip = null, onProgress = null, signal = null, fetchFn = fetch } = {}) {
+// size: the file's byte size when already known (e.g. from a Drive/OneDrive
+// metadata call) — skips the HEAD probe.
+export async function extractRemoteZip(url, { skip = null, onProgress = null, signal = null, fetchFn = fetch, size = 0 } = {}) {
   const opts = { skip, onProgress, signal, fetchFn };
   let headOk = false;
   let total = 0;
-  try {
-    const head = await fetchFn(url, { method: 'HEAD', signal });
-    if (head.ok) {
-      checkNotHtml(head);
-      headOk = true;
-      total = Number(head.headers.get('Content-Length')) || 0;
+  if (Number(size) > 0) {
+    headOk = true;
+    total = Number(size);
+  } else {
+    try {
+      const head = await fetchFn(url, { method: 'HEAD', signal });
+      if (head.ok) {
+        checkNotHtml(head);
+        headOk = true;
+        total = Number(head.headers.get('Content-Length')) || 0;
+      }
+    } catch (e) {
+      if (e?.code === 'HTML_RESPONSE') throw e;
+      throwIfAborted(signal);
+      // HEAD refused (CORS, 405, network): fall back to a plain GET.
     }
-  } catch (e) {
-    if (e?.code === 'HTML_RESPONSE') throw e;
-    throwIfAborted(signal);
-    // HEAD refused (CORS, 405, network): fall back to a plain GET.
   }
 
   if (headOk && total > RANGE_MIN_BYTES && skip) {
     const tailStart = Math.max(0, total - TAIL_MAX);
-    const resp = await fetchFn(url, { headers: { Range: `bytes=${tailStart}-${total - 1}` }, signal });
-    checkNotHtml(resp);
-    if (resp.status === 206) {
-      const tail = new Uint8Array(await new Blob(await readBody(resp, signal)).arrayBuffer());
-      if (tail.length === total - tailStart) return extractByRanges(url, tail, tailStart, total, opts);
-      // The server answered some other range: download it all instead.
-    } else if (resp.status === 200) {
-      return extractWholeResponse(resp, total, opts); // Range ignored: this is the whole file
-    } else {
-      discardBody(resp);
+    let resp = null;
+    try {
+      resp = await fetchFn(url, { headers: { Range: `bytes=${tailStart}-${total - 1}` }, signal });
+    } catch (e) {
+      if (signal?.aborted || e?.name === 'AbortError' || e?.code === 'HTML_RESPONSE') throw e;
+      // Range preflight refused (CORS, network): fall back to a plain GET.
+    }
+    if (resp) {
+      checkNotHtml(resp);
+      if (resp.status === 206) {
+        const tail = new Uint8Array(await new Blob(await readBody(resp, signal)).arrayBuffer());
+        if (tail.length === total - tailStart) return extractByRanges(url, tail, tailStart, total, opts);
+        // The server answered some other range: download it all instead.
+      } else if (resp.status === 200) {
+        return extractWholeResponse(resp, total, opts); // Range ignored: this is the whole file
+      } else {
+        discardBody(resp);
+      }
     }
   }
 

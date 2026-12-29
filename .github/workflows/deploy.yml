@@ -23,6 +23,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Write runtime catalog config
+        env:
+          GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
+        run: |
+          if [ -n "$GDRIVE_API_KEY" ]; then
+            python3 -c 'import json, os; open("catalog-config.json", "w", encoding="utf-8").write(json.dumps({"gdriveApiKey": os.environ["GDRIVE_API_KEY"]}))'
+          fi
+
       - name: Publish to gh-pages
         id: publish
         continue-on-error: true

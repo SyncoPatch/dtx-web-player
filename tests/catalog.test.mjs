@@ -5,6 +5,7 @@ import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, parseSourceInput, gvizUrl, parseGvizResponse,
   parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
   isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
+  resolveGoogleDriveDownloadUrl,
 } from '../js/catalog.js';
 
 // A gviz response as Google Sheets sends it. Cells: plain values, null, or { v, f }.
@@ -216,6 +217,69 @@ test('resolveOneDriveDownloadUrl: folders and RAR/7z items are rejected', async 
 });
 
 // ---- parseSourceInput ----
+
+// ---- resolveGoogleDriveDownloadUrl ----
+
+function gdMock(status, body) {
+  const calls = [];
+  const fn = async (url, opts = {}) => {
+    calls.push({ url, opts });
+    return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  };
+  return { fn, calls };
+}
+
+test('resolveGoogleDriveDownloadUrl: requires an API key', async () => {
+  const m = gdMock(200, {});
+  for (const key of ['', '   ', null, undefined]) {
+    await assert.rejects(resolveGoogleDriveDownloadUrl('abc123', key, { fetchFn: m.fn }), (e) => e.code === 'NO_GDRIVE_KEY' && /API key/.test(e.message));
+  }
+  assert.equal(m.calls.length, 0);
+  await assert.rejects(resolveGoogleDriveDownloadUrl('', 'KEY', { fetchFn: m.fn }), /Not a Google Drive file/);
+});
+
+test('resolveGoogleDriveDownloadUrl: metadata -> alt=media URL, name, size', async () => {
+  const m = gdMock(200, { name: 'Song.zip', size: '3145728', mimeType: 'application/zip' });
+  const r = await resolveGoogleDriveDownloadUrl('https://drive.google.com/file/d/AbC-12_x/view?usp=sharing', ' K+Y ', { fetchFn: m.fn });
+  assert.deepEqual(r, {
+    url: 'https://www.googleapis.com/drive/v3/files/AbC-12_x?alt=media&supportsAllDrives=true&key=K%2BY',
+    name: 'Song.zip', size: 3145728,
+  });
+  assert.equal(m.calls[0].url, 'https://www.googleapis.com/drive/v3/files/AbC-12_x?fields=size,name,mimeType&supportsAllDrives=true&key=K%2BY');
+  const bare = await resolveGoogleDriveDownloadUrl('AbC-12_x', 'KEY', { fetchFn: gdMock(200, { name: 'a.zip', size: '7' }).fn });
+  assert.equal(bare.url, 'https://www.googleapis.com/drive/v3/files/AbC-12_x?alt=media&supportsAllDrives=true&key=KEY');
+  assert.equal(bare.size, 7);
+});
+
+test('resolveGoogleDriveDownloadUrl: folders and RAR/7z files are rejected', async () => {
+  await assert.rejects(resolveGoogleDriveDownloadUrl('id', 'KEY', { fetchFn: gdMock(200, { name: 'Pack', mimeType: 'application/vnd.google-apps.folder' }).fn }), /folder/);
+  for (const name of ['a.rar', 'b.7z']) {
+    await assert.rejects(resolveGoogleDriveDownloadUrl('id', 'KEY', { fetchFn: gdMock(200, { name, size: '1' }).fn }), /RAR\/7z/);
+  }
+});
+
+test('resolveGoogleDriveDownloadUrl: HTTP errors map to clear messages', async () => {
+  const cases = [
+    [404, { error: { message: 'File not found: id.' } }, /not found or not shared publicly/],
+    [403, { error: { message: 'The download quota for this file has been exceeded.', errors: [{ reason: 'downloadQuotaExceeded' }] } }, /quota exceeded/],
+    [403, { error: { message: 'Requests from referer https://x.test/ are blocked.', errors: [{ reason: 'forbidden' }] } }, /API key rejected/],
+    [400, { error: { message: 'API key not valid. Please pass a valid API key.', errors: [{ reason: 'badRequest' }] } }, /API key rejected/],
+    [500, { error: { message: 'Backend Error' } }, /^Google Drive: HTTP 500 — Backend Error$/],
+  ];
+  for (const [status, body, re] of cases) {
+    await assert.rejects(resolveGoogleDriveDownloadUrl('id', 'KEY', { fetchFn: gdMock(status, body).fn }), (e) => re.test(e.message));
+  }
+});
+
+test('makeEntry keeps the Google Drive fileId', () => {
+  const r = parseJsonCatalog([
+    { title: 'GD', url: 'https://drive.google.com/file/d/FILE_1/view' },
+    { title: 'GH', url: 'https://github.com/u/r/blob/main/a.zip' },
+  ], src('mine'));
+  assert.equal(r.entries[0].fileId, 'FILE_1');
+  assert.equal(r.entries[0].host, 'gdrive');
+  assert.equal(r.entries[1].fileId, null);
+});
 
 test('parseSourceInput: Google Sheets (with gid), archive.org items, JSON catalogs', () => {
   const s = parseSourceInput('https://docs.google.com/spreadsheets/d/191Qg4-03aUwPPFuoYKkK0hRa01n6-_Y3rJpbPy-TrZ4/edit#gid=123', { name: 'AZD' });

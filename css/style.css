@@ -581,7 +581,7 @@ input[type="range"] { accent-color: var(--accent); }
 .cat-actions .cat-push { margin-left: auto; display: flex; align-items: center; gap: 6px; min-width: 0; }
 .cat-badge { font-size: 12px; color: #7dffb4; white-space: nowrap; }
 .cat-prog { font-size: 12px; color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.cat-err { font-size: 12px; color: #ff8080; }
+.cat-err { font-size: 12px; color: #ff8080; min-width: 0; max-width: 32ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 #cat-queue {
   flex: 0 0 auto;
@@ -624,6 +624,16 @@ input[type="range"] { accent-color: var(--accent); }
 #cats-add { display: flex; flex-direction: column; gap: 8px; }
 #cats-add .panel-foot { margin-top: 4px; }
 #cats-add-msg.error { color: #ff8080; }
+#cats-gdrive { display: flex; flex-direction: column; gap: 6px; }
+.cats-gdrive-row { display: flex; align-items: center; gap: 6px; }
+.cats-gdrive-row input {
+  flex: 1; min-width: 0;
+  background: var(--panel2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 5px;
+  padding: 6px 8px; font-size: 14px;
+}
+#cats-gdrive-stat { margin-bottom: 0; }
+#cats-gdrive-stat.warn { color: #ffcc66; }
 .cats-tabs { display: flex; gap: 6px; margin-bottom: 10px; }
 #cats-list { list-style: none; display: flex; flex-direction: column; gap: 6px; }
 #cats-list li {

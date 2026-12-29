@@ -352,6 +352,57 @@ export async function resolveOneDriveDownloadUrl(rawUrl, { fetchFn = fetch, sign
   return { url: downloadUrl, name: data.name || '', size: Number(data.size) || 0 };
 }
 
+// ---- Google Drive (Drive v3 REST API; CORS + Range enabled, needs an API key) ----
+
+const GD_API = 'https://www.googleapis.com/drive/v3/files';
+
+function gdError(message, code) {
+  const err = new Error(message);
+  if (code) err.code = code;
+  return err;
+}
+
+// A Drive file id or link + an API key -> { url (alt=media), name, size }.
+// drive.usercontent.google.com rejects cross-site browser fetches (403, no
+// CORS headers); the v3 API accepts them.
+export async function resolveGoogleDriveDownloadUrl(fileIdOrUrl, apiKey, { fetchFn = fetch, signal = null } = {}) {
+  const raw = String(fileIdOrUrl ?? '').trim();
+  const fileId = /^https?:/i.test(raw) ? resolveDownloadUrl(raw).fileId : raw;
+  if (!fileId) throw gdError('Not a Google Drive file link');
+  const key = String(apiKey || '').trim();
+  if (!key) {
+    throw gdError('Google Drive downloads require a free Drive API key — add one in Sources… or use Open link ↗', 'NO_GDRIVE_KEY');
+  }
+  const base = `${GD_API}/${encodeURIComponent(fileId)}`;
+  const resp = await fetchFn(`${base}?fields=size,name,mimeType&supportsAllDrives=true&key=${encodeURIComponent(key)}`, { signal });
+  if (!resp.ok) {
+    let msg = '';
+    let reason = '';
+    try {
+      const body = await resp.json();
+      msg = String(body?.error?.message || '');
+      reason = String(body?.error?.errors?.[0]?.reason || body?.error?.status || '');
+    } catch { /* not JSON */ }
+    const text = `${msg} ${reason}`;
+    if (resp.status === 404) throw gdError('Google Drive file not found or not shared publicly', 'GDRIVE_NOT_FOUND');
+    if (resp.status === 403 && /quota|limit|rate/i.test(text)) {
+      throw gdError('Google Drive download quota exceeded — try again later or use Open link ↗', 'GDRIVE_QUOTA');
+    }
+    if ((resp.status === 403 || resp.status === 400) && /key|referrer|referer|API_KEY/i.test(text)) {
+      throw gdError('Google Drive API key rejected for this site — check your key in Sources…', 'GDRIVE_KEY_REJECTED');
+    }
+    throw gdError(`Google Drive: HTTP ${resp.status}${msg ? ' — ' + msg : ''}`);
+  }
+  const meta = await resp.json();
+  if (meta?.mimeType === 'application/vnd.google-apps.folder') throw gdError('This Google Drive link is a folder, not a single ZIP file');
+  if (archiveFormat(meta?.name)) throw new Error(ARCHIVE_REASON);
+  return {
+    url: `${base}?alt=media&supportsAllDrives=true&key=${encodeURIComponent(key)}`,
+    name: meta?.name || '',
+    size: Number(meta?.size) || 0,
+  };
+}
+
 // ---- source input ----
 
 // A pasted link -> a catalog source: a Google Sheet, an archive.org item, or
@@ -426,6 +477,7 @@ function makeEntry(f, source, order) {
     downloadUrl: dl.url,
     direct: dl.direct,
     host: dl.host,
+    fileId: dl.fileId || null,
     format: dl.format || null,
     reason: dl.reason || null,
     youtube: youtubeId(f.youtube),
