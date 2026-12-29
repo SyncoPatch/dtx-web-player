@@ -2,15 +2,15 @@
 """Build the DTX Web Player community catalog (catalog/community.json).
 
 Zero-mirror static indexer: reads public community sources (Google Sheets,
-Blogger feeds, public Google Drive / OneDrive folders, archive.org items,
-Hapadona, Jumprocks) and
+Blogger feeds, public Google Drive / OneDrive / MEGA / MediaFire folders,
+archive.org items, Hapadona, Jumprocks, FC2 blogs, static link pages) and
 writes one compact JSON index that js/catalog.js `parseJsonCatalog` reads.
 Nothing is downloaded or re-hosted; every song keeps its original link.
 
 Python 3.10+, standard library only.
 
     python3 tools/catalog-sync/sync.py --out build-catalog/community.json \
-        --prev prev-community.json [--only furukon,azd] [--timeout 30]
+        --prev prev-community.json [--only furukon,azd] [--timeout 30] [--full-blogs]
 
 Schema note: the per-source status list is written as "sourceStatus", not
 "sources" -- a top-level "sources" array makes parseJsonCatalog treat the
@@ -52,6 +52,21 @@ def _drive(id_, folder, charter, genre='', name=None):
 def _onedrive(id_, url, charter, genre='', name=None):
     return {'id': id_, 'name': name or charter, 'type': 'onedrive-folder', 'url': url, 'charter': charter,
             'genre': genre}
+
+
+def _mega(id_, url, charter, genre='', name=None):
+    return {'id': id_, 'name': name or f'{charter} (MEGA)', 'type': 'mega-folder', 'url': url, 'charter': charter,
+            'genre': genre}
+
+
+def _mediafire(id_, folder_key, charter, name=None, genre=''):
+    return {'id': id_, 'name': name or charter, 'type': 'mediafire-folder', 'folderKey': folder_key,
+            'charter': charter, 'genre': genre}
+
+
+def _fc2(id_, base_url, charter, name=None):
+    return {'id': id_, 'name': name or f'{charter} (FC2 Blog)', 'type': 'fc2-blog', 'baseUrl': base_url,
+            'charter': charter}
 
 
 SOURCES = [
@@ -123,11 +138,31 @@ SOURCES = [
               'APPROVED — GFDM Classic (OneDrive)'),
     _onedrive('ishiinu-od', 'https://1drv.ms/f/c/262467b6adb423c9/IgDJI7SttmckIIAmagAAAAAAARc2EzQP7vZeLrNjLd3ZRxM?e=P6MLcM',
               'いしいぬ', name='いしいぬ (OneDrive)'),
+
+    _mega('mega-chronon', 'https://mega.nz/folder/ntkynI4T#lQqyYxVFap5bs1itkNgvZg', 'chronon'),
+    _mega('mega-fung', 'https://mega.co.nz/#F!5x4BiDgQ!EfjomwvurQZMVau2K3OxYg', 'Fung'),
+    _mega('mega-maoke', 'https://mega.nz/folder/NZtjERxB#x4RlJvddFMh7_do-aB_zjw', 'Maoke Jackson'),
+
+    _mediafire('mf-gdamania', '6t77lz17wacvl', 'GDAmania Backup', 'GDAmania Backup (MediaFire)'),
+    _mediafire('mf-oe', 'lr85jlnnez2mw', 'o-E', 'o-E 6-Lane (MediaFire)'),
+    _mediafire('mf-arkhamg', 'ai31961fqjpft', 'ArkhamG', 'ArkhamG (MediaFire)'),
+    _mediafire('mf-valencia', 'e8j15jsncvc0g', 'valencia.01', 'valencia.01 (MediaFire)'),
+    _mediafire('mf-dmcomplete', 'a1dzfetqrwhko', 'DM Complete', 'DM Complete Simfiles (MediaFire)'),
+
+    _fc2('fc2-qudamnet', 'http://qudamnet.blog41.fc2.com', 'くだむ'),
+    _fc2('fc2-katakuken', 'http://katakuken.blog.fc2blog.us', 'カタクケン'),
+    _fc2('fc2-ninatsu', 'https://ninatsu.blog.fc2.com', '二夏'),
+    _fc2('fc2-sleepgoat', 'https://sleepgoat.fc2.net', 'SleepGoat'),
+
+    # dtx.html is the index; the songs are on its sub-pages (dtx3.html, dtxxg.html …).
+    {'id': 'html-mametang', 'name': 'Mametang', 'type': 'html-links', 'url': 'http://jackalope.web.fc2.com/dtx.html',
+     'charter': 'Mametang', 'follow': True},
 ]
 
 # Which source kinds carry the richest metadata (dedupe keeps the best).
-TYPE_RANK = {'google-sheet': 3, 'blogspot': 3, 'hapadona': 2, 'jumprocks': 2, 'archive-org': 2, 'gdrive-folder': 1,
-             'onedrive-folder': 1, 'onedrive-page': 1}
+TYPE_RANK = {'google-sheet': 3, 'blogspot': 3, 'fc2-blog': 3, 'hapadona': 2, 'jumprocks': 2, 'archive-org': 2,
+             'html-links': 2, 'gdrive-folder': 1, 'onedrive-folder': 1, 'onedrive-page': 1, 'mega-folder': 1,
+             'mediafire-folder': 1}
 
 # ---- HTTP ----
 
@@ -164,6 +199,39 @@ def http_get(url, timeout=DEFAULT_TIMEOUT, retries=2):
 
 def http_text(url, timeout=DEFAULT_TIMEOUT):
     return http_get(url, timeout).decode('utf-8', 'replace')
+
+
+CHARSET_RE = re.compile(rb'<meta\b[^>]*?charset\s*=\s*["\']?\s*([\w.:-]+)', re.I)
+CHARSET_ALIASES = {'shift_jis': 'cp932', 'shift-jis': 'cp932', 'sjis': 'cp932', 'x-sjis': 'cp932',
+                   'windows-31j': 'cp932', 'euc-jp': 'euc_jp', 'x-euc-jp': 'euc_jp'}
+
+
+def decode_html(data):
+    """Page bytes -> text: the <meta charset> if it decodes, else UTF-8, CP932 (Shift-JIS), EUC-JP."""
+    m = CHARSET_RE.search(data[:4096])
+    tries = []
+    if m:
+        cs = m.group(1).decode('ascii', 'ignore').lower()
+        tries.append(CHARSET_ALIASES.get(cs, cs))
+    for enc in tries + ['utf-8']:
+        try:
+            return data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    # No usable charset: EUC-JP bytes often also "decode" as CP932, into half-width
+    # katakana soup -- keep the decoding with the fewest of those.
+    found = []
+    for enc in ('cp932', 'euc_jp'):
+        try:
+            text = data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        found.append((sum(1 for ch in text if '｡' <= ch <= 'ﾟ'), text))
+    return min(found, key=lambda x: x[0])[1] if found else data.decode('utf-8', 'replace')
+
+
+def http_text_auto(url, timeout=DEFAULT_TIMEOUT):
+    return decode_html(http_get(url, timeout))
 
 
 def http_json(url, timeout=DEFAULT_TIMEOUT):
@@ -817,7 +885,7 @@ BPM_SLASH_RE = re.compile(
     r'(\d{2,3}(?:\.\d+)?)\s*BPM\s*[:：]?\s*((?:\d{1,3}(?:\.\d+)?|-+)(?:\s*/\s*(?:\d{1,3}(?:\.\d+)?|-+)){1,4})', re.I)
 BPM_RE = re.compile(r'\bBPM\s*[:：]?\s*(\d{2,3}(?:\.\d+)?)|(\d{2,3}(?:\.\d+)?)\s*BPM\b', re.I)
 FIELD_RE = {
-    'artist': re.compile(r'^(?:Artista|Artist|アーティスト)\s*[:：]\s*(.+)$', re.I),
+    'artist': re.compile(r'^(?:Artista|Artist|アーティスト|うた|歌)\s*[:：]\s*(.+)$', re.I),
     'title': re.compile(r'^(?:T[ií]tulo|Title|曲名)\s*[:：]\s*(.+)$', re.I),
     'genre': re.compile(r'^(?:G[ée]nero|Genre|ジャンル)\s*[:：]\s*(.+)$', re.I),
 }
@@ -841,27 +909,9 @@ def split_title_artist(s, loose=True):
     return t, a
 
 
-def parse_blog_post(entry, source):
-    """One Blogger feed entry -> a raw song dict, or None (no download link / not a song)."""
-    body = ((entry.get('content') or entry.get('summary') or {}).get('$t')) or ''
-    post_title = html.unescape((entry.get('title') or {}).get('$t') or '').strip()
-    url = pick_download(html_links(body) + all_urls(body))
-    if not url:
-        return None
-    lines = html_lines(body)
-    levels, bpm = {}, None
-
-    tags = BVG_TAG_RE.findall(post_title)
-    for k, v in tags:
-        levels.setdefault(BVG_KEYS[k.lower()], v)
-    title_text = BVG_TAG_RE.sub('', post_title).strip()
-    bare_level = None
-    if source.get('bareLevel'):  # "Artist - Title [71]": one unlabeled rating
-        m = BARE_LEVEL_RE.search(title_text)
-        if m:
-            bare_level = norm_level(m.group(1))
-            title_text = BARE_LEVEL_RE.sub('', title_text).strip()
-
+def scan_levels_bpm(lines, levels):
+    """Fill `levels` (unless already set) from "EXT: 6.5" pairs or "180BPM : 3/5/7/8"; return the BPM."""
+    bpm = None
     for ln in lines:
         if levels:
             break
@@ -883,6 +933,31 @@ def parse_blog_post(entry, source):
             if m:
                 bpm = m.group(1) or m.group(2)
                 break
+    return bpm
+
+
+def parse_blog_post(entry, source):
+    """One Blogger feed entry -> a raw song dict, or None (no download link / not a song)."""
+    body = ((entry.get('content') or entry.get('summary') or {}).get('$t')) or ''
+    post_title = html.unescape((entry.get('title') or {}).get('$t') or '').strip()
+    url = pick_download(html_links(body) + all_urls(body))
+    if not url:
+        return None
+    lines = html_lines(body)
+    levels = {}
+
+    tags = BVG_TAG_RE.findall(post_title)
+    for k, v in tags:
+        levels.setdefault(BVG_KEYS[k.lower()], v)
+    title_text = BVG_TAG_RE.sub('', post_title).strip()
+    bare_level = None
+    if source.get('bareLevel'):  # "Artist - Title [71]": one unlabeled rating
+        m = BARE_LEVEL_RE.search(title_text)
+        if m:
+            bare_level = norm_level(m.group(1))
+            title_text = BARE_LEVEL_RE.sub('', title_text).strip()
+
+    bpm = scan_levels_bpm(lines, levels)
     if not levels and bare_level is not None:
         levels[source['bareLevel']] = bare_level
 
@@ -1309,6 +1384,530 @@ def fetch_onedrive_page(source, timeout):
         raise RuntimeError('; '.join(errors)[:300])
     return out
 
+# ---- AES-128 (pure Python, for MEGA folder keys / attributes) ----
+
+def _aes_tables():
+    exp, log = [0] * 510, [0] * 256
+    x = 1
+    for i in range(255):  # powers of the generator 3 in GF(2^8)
+        exp[i] = exp[i + 255] = x
+        log[x] = i
+        x ^= ((x << 1) ^ (0x11b if x & 0x80 else 0)) & 0x1ff
+    sbox = [0] * 256
+    for a in range(256):
+        b = exp[255 - log[a]] if a else 0  # multiplicative inverse
+        s = b
+        for _ in range(4):
+            b = ((b << 1) | (b >> 7)) & 0xff
+            s ^= b
+        sbox[a] = s ^ 0x63
+    inv = [0] * 256
+    for a, s in enumerate(sbox):
+        inv[s] = a
+
+    def mul(a, b):
+        return exp[log[a] + log[b]] if a and b else 0
+    return sbox, inv, {k: [mul(a, k) for a in range(256)] for k in (2, 3, 9, 11, 13, 14)}
+
+
+_SBOX, _INV_SBOX, _MUL = _aes_tables()
+
+
+def aes128_expand_key(key):
+    """16-byte key -> 11 round keys of 16 bytes."""
+    if len(key) != 16:
+        raise ValueError('AES-128 needs a 16-byte key')
+    w = list(key)
+    rcon = 1
+    for i in range(4, 44):
+        t = w[4 * i - 4:4 * i]
+        if i % 4 == 0:
+            t = [_SBOX[t[1]] ^ rcon, _SBOX[t[2]], _SBOX[t[3]], _SBOX[t[0]]]
+            rcon = _MUL[2][rcon]
+        w += [w[4 * i - 16 + j] ^ t[j] for j in range(4)]
+    return [w[16 * r:16 * r + 16] for r in range(11)]
+
+
+def _shift(s, sign):  # state is column-major: byte i = row i % 4, column i // 4
+    return [s[(i + sign * 4 * (i % 4)) % 16] for i in range(16)]
+
+
+def aes128_encrypt_block(key, block, rk=None):
+    rk = rk or aes128_expand_key(key)
+    s = [b ^ k for b, k in zip(block, rk[0])]
+    m2, m3 = _MUL[2], _MUL[3]
+    for r in range(1, 11):
+        s = _shift([_SBOX[b] for b in s], 1)
+        if r < 10:
+            t = []
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = s[c:c + 4]
+                t += [m2[a0] ^ m3[a1] ^ a2 ^ a3, a0 ^ m2[a1] ^ m3[a2] ^ a3,
+                      a0 ^ a1 ^ m2[a2] ^ m3[a3], m3[a0] ^ a1 ^ a2 ^ m2[a3]]
+            s = t
+        s = [b ^ k for b, k in zip(s, rk[r])]
+    return bytes(s)
+
+
+def aes128_decrypt_block(key, block, rk=None):
+    rk = rk or aes128_expand_key(key)
+    s = [b ^ k for b, k in zip(block, rk[10])]
+    m9, m11, m13, m14 = _MUL[9], _MUL[11], _MUL[13], _MUL[14]
+    for r in range(9, -1, -1):
+        s = [_INV_SBOX[b] for b in _shift(s, -1)]
+        s = [b ^ k for b, k in zip(s, rk[r])]
+        if r:
+            t = []
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = s[c:c + 4]
+                t += [m14[a0] ^ m11[a1] ^ m13[a2] ^ m9[a3], m9[a0] ^ m14[a1] ^ m11[a2] ^ m13[a3],
+                      m13[a0] ^ m9[a1] ^ m14[a2] ^ m11[a3], m11[a0] ^ m13[a1] ^ m9[a2] ^ m14[a3]]
+            s = t
+    return bytes(s)
+
+
+def aes128_ecb_decrypt(key, data):
+    rk = aes128_expand_key(key)
+    return b''.join(aes128_decrypt_block(key, data[i:i + 16], rk) for i in range(0, len(data) - 15, 16))
+
+
+def aes128_cbc_decrypt_zero_iv(key, data):
+    rk = aes128_expand_key(key)
+    out, prev = [], bytes(16)
+    for i in range(0, len(data) - 15, 16):
+        blk = data[i:i + 16]
+        out.append(bytes(a ^ b for a, b in zip(aes128_decrypt_block(key, blk, rk), prev)))
+        prev = blk
+    return b''.join(out)
+
+# ---- MEGA public folders ----
+
+MEGA_API = 'https://g.api.mega.co.nz/cs'
+
+
+def b64url_decode(s):
+    s = str(s or '').replace('-', '+').replace('_', '/').replace(',', '')
+    return base64.b64decode(s + '=' * (-len(s) % 4))
+
+
+def parse_mega_folder_url(url):
+    """mega.nz/folder/<id>#<key> or legacy mega(.co).nz/#F!<id>!<key> -> (folder_id, folder_key_b64)."""
+    u = urllib.parse.urlparse(str(url or '').strip())
+    if not re.fullmatch(r'(?:www\.)?mega\.(?:nz|co\.nz)', (u.hostname or '').lower()):
+        raise ValueError(f'Not a MEGA link: {url}')
+    m = re.match(r'^/folder/([\w-]+)/?$', u.path)
+    if m:
+        k = re.match(r'^([\w-]+)', u.fragment)
+        if k:
+            return m.group(1), k.group(1)
+    m = re.match(r'^F!([\w-]+)!([\w-]+)', u.fragment)
+    if m and u.path in ('', '/'):
+        return m.group(1), m.group(2)
+    raise ValueError(f'Not a MEGA folder link: {url}')
+
+
+def _mega_node_name(node, folder_key):
+    """(aes key, name) of a folder-shared node, or (None, None) if it can't be decrypted."""
+    want = 32 if node.get('t') == 0 else 16
+    for part in str(node.get('k') or '').split('/'):
+        enc = part.split(':', 1)[-1]
+        try:
+            raw = b64url_decode(enc)
+        except ValueError:
+            continue
+        if len(raw) != want:
+            continue
+        k = aes128_ecb_decrypt(folder_key, raw)
+        aes_key = bytes(k[i] ^ k[i + 16] for i in range(16)) if want == 32 else k
+        try:
+            attr = aes128_cbc_decrypt_zero_iv(aes_key, b64url_decode(node.get('a') or '')).rstrip(b'\0')
+        except ValueError:
+            continue
+        if attr.startswith(b'MEGA{'):
+            try:
+                return aes_key, json.loads(attr[4:].decode('utf-8', 'replace')).get('n')
+            except json.JSONDecodeError:
+                continue
+    return None, None
+
+
+def parse_mega_folder_nodes(nodes, folder_id, folder_key_b64, source):
+    """The `f` node list of a public folder -> raw songs (.zip / .rar / .7z files)."""
+    folder_key = b64url_decode(folder_key_b64)
+    if len(folder_key) != 16:
+        raise RuntimeError('MEGA: bad folder key')
+    info = {}
+    for n in nodes:
+        if n.get('t') in (0, 1) and n.get('h'):
+            info[n['h']] = (n, _mega_node_name(n, folder_key)[1])
+
+    def path_of(n):
+        out, p, seen = [], n.get('p'), set()
+        while p in info and p not in seen:
+            seen.add(p)
+            parent, name = info[p]
+            if parent.get('p') not in info:  # the shared root itself
+                break
+            out.append(name or '?')
+            p = parent.get('p')
+        return out[::-1]
+
+    out = []
+    for h, (n, name) in info.items():
+        if n.get('t') != 0 or not name or not ARCHIVE_EXT_RE.search(name):
+            continue
+        path = path_of(n)
+        title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+        out.append({
+            'id': h,
+            'title': title,
+            'artist': artist,
+            'genre': source.get('genre') or (clean_od_genre(path[0]) if path else ''),
+            'comment': ' / '.join(path),
+            'url': f'https://mega.nz/folder/{folder_id}#{folder_key_b64}/file/{h}',
+            'filename': name,
+            'size': n.get('s'),
+            'addedAt': n['ts'] * 1000 if isinstance(n.get('ts'), (int, float)) else None,
+            'homepage': source['url'],
+        })
+    return out
+
+
+def fetch_mega_folder(source, timeout, post=None):
+    folder_id, key = parse_mega_folder_url(source['url'])
+    url = f'{MEGA_API}?id=1&n={folder_id}'
+    post = post or (lambda: json.loads(http_request(url, timeout, data=b'[{"a":"f","c":1,"r":1}]',
+                                                    headers={'Content-Type': 'text/plain'}).decode('utf-8')))
+    data = post()
+    res = data[0] if isinstance(data, list) and data else data
+    if isinstance(res, int):
+        raise RuntimeError(f'MEGA API error {res} (folder deleted, taken down or link expired)')
+    if not isinstance(res, dict) or not isinstance(res.get('f'), list):
+        raise RuntimeError('MEGA: unexpected folder listing')
+    return parse_mega_folder_nodes(res['f'], folder_id, key, source)
+
+# ---- MediaFire public folders ----
+
+MF_API = 'https://www.mediafire.com/api/1.5/folder/get_content.php'
+MF_DELAY = 0.15
+MF_MAX_DEPTH = 3
+MF_MAX_REQUESTS = 80
+
+
+def walk_mediafire(source, get_json, max_depth=MF_MAX_DEPTH, max_requests=MF_MAX_REQUESTS, delay=MF_DELAY):
+    """get_json(url) -> parsed API JSON. Every .zip / .rar / .7z becomes a song."""
+    out, seen, budget = [], set(), {'n': max_requests}
+    homepage = source.get('homepage') or f"https://www.mediafire.com/folder/{source['folderKey']}/"
+
+    def listing(key, kind):
+        items, chunk = [], 1
+        while budget['n'] > 0:
+            if delay and budget['n'] < max_requests:
+                time.sleep(delay)
+            budget['n'] -= 1
+            data = get_json(f'{MF_API}?folder_key={key}&content_type={kind}&response_format=json&chunk={chunk}')
+            resp = data.get('response') or {}
+            if resp.get('result') != 'Success':
+                raise RuntimeError(f"MediaFire: {resp.get('message') or resp.get('result') or 'bad response'}")
+            fc = resp.get('folder_content') or {}
+            items += fc.get(kind) or []
+            if fc.get('more_chunks') != 'yes':
+                break
+            chunk += 1
+        return items
+
+    def walk(key, path, depth):
+        if key in seen:
+            return
+        seen.add(key)
+        for f in listing(key, 'files'):
+            name = str(f.get('filename') or '')
+            if not f.get('quickkey') or not ARCHIVE_EXT_RE.search(name):
+                continue
+            title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+            size = str(f.get('size') or '')
+            out.append({
+                'id': f['quickkey'],
+                'title': title,
+                'artist': artist,
+                'genre': source.get('genre') or (path[0] if path else ''),
+                'comment': ' / '.join(path),
+                'url': f"https://www.mediafire.com/file/{f['quickkey']}/{urllib.parse.quote(name)}/file",
+                'filename': name,
+                'size': int(size) if size.isdigit() else None,
+                'addedAt': f.get('created_utc') or f.get('created'),
+                'homepage': homepage,
+            })
+        if depth >= max_depth:
+            return
+        for d in listing(key, 'folders'):
+            if d.get('folderkey'):
+                walk(d['folderkey'], path + [str(d.get('name') or '')], depth + 1)
+
+    walk(source['folderKey'], [], 0)
+    return out
+
+
+def fetch_mediafire_folder(source, timeout):
+    return walk_mediafire(source, lambda u: http_json(u, timeout))
+
+# ---- FC2 blogs & static link pages ----
+
+FC2_DELAY = 0.2
+FC2_MAX_POSTS = 40
+FC2_ENTRY_RE = re.compile(r'<a\b[^>]*?\bhref\s*=\s*["\']([^"\']*?blog-entry-(\d+)\.html)[^"\']*["\'][^>]*>(.*?)</a>',
+                          re.I | re.S)
+FC2_BODY_RE = re.compile(r'<(?:div|section|article)\b[^>]*\bclass\s*=\s*["\'][^"\']*(?:entry[_-]?(?:body|text|content)'
+                         r'|inner-contents|post-body|article-body)', re.I)
+FC2_BODY_END_RE = re.compile(r'entry[_-]footer|<footer\b|id=["\']comment|class=["\'][^"\']*comment|fc2button-clap', re.I)
+FC2_TAG_RE = re.compile(r'^\s*[「『\[【(（]?\s*DTX\w*\s*[」』\]】)）]\s*|^\s*【[^】]{0,24}】\s*', re.I)
+FC2_NUMBERED_RE = re.compile(r'^\s*(?:No\.?\s*)?\d+\s*(?:曲目|th|\.)?\s*[「『](.+?)[」』]\s*(.*)$'
+                             r'|^\s*\d+\s*曲目\s*[:：]\s*(.+)$')
+FC2_NO_RE = re.compile(r'^\s*No\.?\s*\d+\s+')
+FC2_TIEIN_RE = re.compile(r'^(?:OP|ED|IN|挿入歌|主題歌)\d*\s*[:：]\s*[「『]?(.+?)[」』]?$', re.I)  # "ED：Song"
+FC2_NOTICE_RE = re.compile(r'お知らせ|告知|更新終了|閉鎖|移転のご案内')
+# Anchor texts that name a host or an action, not a song.
+GENERIC_LABEL_RE = re.compile(r'^(?:download|dl|ダウンロード|ここ|こちら|コチラ|here|click.*|link|リンク.*|mirror\d*|mega|'
+                              r'mediafire|google ?drive|drive|onedrive|dropbox|uploader|譜面|dtx|zip|rar|7z|'
+                              r'(?:\S+\.(?:zip|rar|7z)))$', re.I)
+
+
+def clean_text(h):
+    return re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', h or ''))).strip()
+
+
+def is_file_link(url):
+    """A download link (file host, Drive file, or a direct .zip / .rar / .7z) — not a folder or a page."""
+    return bool(pick_download([url])) and not DL_PRIORITY[3].search(url)
+
+
+def link_filename(url):
+    """The archive name in a link path (…/x.zip, mediafire.com/file/<key>/x.zip/file), or None."""
+    segs = [urllib.parse.unquote(s) for s in urllib.parse.urlparse(url).path.split('/') if s]
+    return next((s for s in reversed(segs) if ARCHIVE_EXT_RE.search(s)), None)
+
+
+def parse_fc2_archives(text, base_url):
+    """archives.html -> [(post url, title)], newest entry first, deduplicated."""
+    posts = {}
+    for m in FC2_ENTRY_RE.finditer(text or ''):
+        n = int(m.group(2))
+        url = urllib.parse.urljoin(base_url.rstrip('/') + '/', html.unescape(m.group(1)))
+        title = clean_text(m.group(3))
+        if n not in posts or (title and not posts[n][1]):
+            posts[n] = (url, title)
+    return [posts[n] for n in sorted(posts, reverse=True)]
+
+
+def fc2_title_artist(raw):
+    """'「DTXMANIA」 Song｜Artist', '1279曲目「Song」', 'Song / Artist' -> (title, artist)."""
+    t = html.unescape(str(raw or '')).strip()
+    for _ in range(3):
+        t2 = FC2_TAG_RE.sub('', t).strip()
+        if t2 == t:
+            break
+        t = t2
+    m = FC2_NUMBERED_RE.match(t)
+    if m and m.group(3):
+        t = m.group(3).strip()
+    elif m:
+        return m.group(1).strip(), re.sub(r'^[/／｜|\s-]+', '', m.group(2)).strip()
+    t = FC2_NO_RE.sub('', t)
+    parts = re.split(r'\s*[｜]\s*|\s+\|\s+', t, maxsplit=1)
+    if len(parts) == 2 and parts[0] and parts[1]:
+        return parts[0], parts[1]
+    return split_title_artist(t) or (t, '')
+
+
+def fc2_entry_body(page):
+    m = FC2_BODY_RE.search(page or '')
+    if not m:
+        return page or ''
+    end = FC2_BODY_END_RE.search(page, m.end())
+    return page[m.start():end.start() if end else m.start() + 40000]
+
+
+def _anchors(h, base):
+    """[(absolute url, label text)] of every <a href> in `h`."""
+    out = []
+    for m in re.finditer(r'<a\b([^>]*)>(.*?)</a>', h or '', re.I | re.S):
+        hm = re.search(r'\bhref\s*=\s*["\']([^"\']+)["\']', m.group(1), re.I)
+        if hm:
+            out.append((urllib.parse.urljoin(base, html.unescape(hm.group(1)).strip()), clean_text(m.group(2)), m))
+    return out
+
+
+def parse_fc2_post(page, post_url, post_title, source):
+    """One blog post page -> raw songs (none without a download link)."""
+    body = fc2_entry_body(page)
+    links, seen = [], set()
+    for url, label, _ in _anchors(body, post_url):
+        if url not in seen and pick_download([url]):
+            seen.add(url)
+            links.append((url, label))
+    for url in all_urls(body):
+        if url not in seen and pick_download([url]):
+            seen.add(url)
+            links.append((url, ''))
+    if not links:
+        return []
+    lines = html_lines(body)
+    levels = {}
+    bpm = scan_levels_bpm(lines, levels)
+    fields = {}
+    for ln in lines:
+        for key, rx in FIELD_RE.items():
+            m = rx.match(ln)
+            if m and key not in fields:
+                fields[key] = m.group(1).strip()
+    raw_title = post_title
+    if not raw_title:
+        m = re.search(r'<h[12]\b[^>]*>(.*?)</h[12]>', page, re.S | re.I) or re.search(r'<title>(.*?)</title>', page, re.S | re.I)
+        raw_title = re.split(r'\s+\|\s+', clean_text(m.group(1)))[0] if m else ''
+    if FC2_NOTICE_RE.search(raw_title):
+        return []  # "【重要】…のお知らせ": a notice that links somewhere, not a song
+    title, artist = fc2_title_artist(raw_title)
+    comment = ''
+    m = FC2_TIEIN_RE.match(artist)
+    if m:  # "Anime ｜ ED：Song": the song is the title, the anime the comment
+        comment, title, artist = title, m.group(1).strip(), ''
+    title, artist = fields.get('title') or title, fields.get('artist') or artist
+    entry = re.search(r'blog-entry-(\d+)', post_url)
+    dm = re.search(r'\bdatetime\s*=\s*["\']([^"\']+)["\']', page) or re.search(r'(\d{4})年(\d{1,2})月(\d{1,2})日', page)
+    added = (dm.group(1) if dm.lastindex == 1 else '{}/{}/{}'.format(*dm.groups())) if dm else None
+    images = [urllib.parse.urljoin(post_url, u) for u in html_images(body) if not re.search(r'\.gif(?:$|\?)', u, re.I)]
+    youtube = next((youtube_id(u) for u in html_links(body) + all_urls(body) if YT_RE.search(u)), None)
+    base = {'bpm': bpm, 'levels': levels, 'genre': fields.get('genre') or '', 'comment': comment, 'youtube': youtube,
+            'bannerUrl': images[0] if images else None, 'homepage': post_url, 'addedAt': added}
+    eid = f"e{entry.group(1)}" if entry else short_hash(post_url)
+    files = [(u, lb) for u, lb in links if is_file_link(u)]
+    labels = [lb for _, lb in files]
+    if len(files) >= 2 and all(lb and not GENERIC_LABEL_RE.match(lb) for lb in labels) and len(set(labels)) == len(labels):
+        out = []  # a pack / song-list post: one song per labelled link
+        for u, lb in files:
+            t, a = split_title_artist(lb) or (lb, '')
+            out.append({**base, 'levels': {}, 'bpm': None, 'id': f'{eid}-{short_hash(u)[:6]}', 'title': t,
+                        'artist': a, 'url': u, 'filename': link_filename(u)})
+        return out
+    if not title:
+        return []
+    url = pick_download([u for u, _ in links])
+    return [{**base, 'id': eid, 'title': title, 'artist': artist, 'url': url, 'filename': link_filename(url)}]
+
+
+def _reuse(song, source):
+    """A previous catalog song -> a raw dict that make_song turns back into the same song."""
+    raw = dict(song)
+    prefix = f"{source['id']}:"
+    if str(raw.get('id') or '').startswith(prefix):
+        raw['id'] = raw['id'][len(prefix):]
+    return raw
+
+
+def fetch_fc2_blog(source, timeout, prev_songs=(), get=None, delay=FC2_DELAY):
+    """Newest posts first; posts already in --prev are reused without a request."""
+    get = get or (lambda u: http_text_auto(u, timeout))
+    base = source['baseUrl'].rstrip('/')
+    posts = parse_fc2_archives(get(base + '/archives.html'), base)
+    if not posts:
+        raise RuntimeError('FC2: no blog-entry links in archives.html')
+    cached = {}
+    for s in prev_songs:
+        if s.get('homepage'):
+            cached.setdefault(s['homepage'], []).append(s)
+    limit = source.get('maxPosts', FC2_MAX_POSTS)
+    out, fetched = [], 0
+    for url, title in posts:
+        if url in cached:
+            out += [_reuse(s, source) for s in cached[url]]
+            continue
+        if limit is not None and fetched >= limit:
+            continue
+        if fetched and delay:
+            time.sleep(delay)
+        fetched += 1
+        try:
+            out += parse_fc2_post(get(url), url, title, source)
+        except HTTPStatusError:
+            continue  # one deleted post never breaks the blog
+    return out
+
+
+fetch_fc2_blog.uses_prev = True
+
+
+def _enclosing(h, pos, tag, limit=4000):
+    """(html of the <tag> element around `pos`, offset of pos in it), or (None, 0)."""
+    start = h.rfind(f'<{tag}', 0, pos)
+    if start < 0 or h.rfind(f'</{tag}', start, pos) >= 0:
+        return None, 0
+    end = h.find(f'</{tag}', pos)
+    return h[start:end if end >= 0 else pos + limit], pos - start
+
+
+def parse_html_links(text, page_url, source):
+    """A static page -> raw songs, one per download link; the link text (or its
+    table row) gives title / artist / levels."""
+    out, seen = [], set()
+    for url, label, m in _anchors(text, page_url):
+        if url in seen or not is_file_link(url):
+            continue
+        seen.add(url)
+        row, at_in_row = _enclosing(text, m.start(), 'tr')
+        title, artist, levels, bpm, banner = label, '', {}, None, None
+        if row:
+            row_lines = html_lines(row)
+            # artist: the first line after the link in its cell ("Title</a><br>Artist"), skipping "※ notes"
+            after = row[at_in_row + len(m.group(0)):]
+            after = after[:after.find('</td')] if '</td' in after else after
+            artist = next((ln for ln in html_lines(after) if not re.match(r'[※＊]', ln)), '')
+            for ln in row_lines:
+                for k, v in PAIR_RE.findall(ln):
+                    levels.setdefault(LEVEL_WORDS[k.lower()], v)
+            if not levels:  # one unlabeled "LEVEL" cell: 6.20
+                cells = [clean_text(c) for c in re.findall(r'<td\b[^>]*>(.*?)</td>', row + '</td>', re.I | re.S)]
+                lv = next((c for c in reversed(cells) if re.fullmatch(r'\d{1,2}\.\d{1,2}', c)), None)
+                if lv:
+                    levels['lv'] = lv
+            bpm = scan_levels_bpm(row_lines, levels)
+            imgs = html_images(row)
+            banner = urllib.parse.urljoin(page_url, imgs[0]) if imgs else None
+        if not title or GENERIC_LABEL_RE.match(title):
+            fname = link_filename(url)
+            title = ARCHIVE_EXT_RE.sub('', fname) if fname else ''
+        if title and not artist:
+            title, artist = split_title_artist(title) or (title, '')
+        if not title:
+            continue
+        out.append({'title': title, 'artist': artist, 'levels': levels, 'bpm': bpm, 'url': url,
+                    'filename': link_filename(url), 'bannerUrl': banner, 'homepage': page_url})
+    return out
+
+
+def fetch_html_links(source, timeout, get=None, delay=FC2_DELAY, max_pages=20):
+    get = get or (lambda u: http_text_auto(u, timeout))
+    root = source['url']
+    text = get(root)
+    out = parse_html_links(text, root, source)
+    if source.get('follow'):
+        rp = urllib.parse.urlparse(root)
+        base_dir = rp.path.rsplit('/', 1)[0] + '/'
+        pages = []
+        for url, _, _ in _anchors(text, root):
+            u = urllib.parse.urlparse(url)
+            url = url.split('#')[0]
+            if (u.netloc == rp.netloc and u.path.startswith(base_dir) and re.search(r'\.html?$', u.path, re.I)
+                    and url != root and url not in pages):
+                pages.append(url)
+        for url in pages[:max_pages]:
+            if delay:
+                time.sleep(delay)
+            try:
+                out += parse_html_links(get(url), url, source)
+            except HTTPStatusError:
+                continue
+    return out
+
 # ---- pasted links ----
 
 LINK_PATTERNS = [
@@ -1385,6 +1984,10 @@ FETCHERS = {
     'jumprocks': fetch_jumprocks,
     'onedrive-folder': fetch_onedrive_folder,
     'onedrive-page': fetch_onedrive_page,
+    'mega-folder': fetch_mega_folder,
+    'mediafire-folder': fetch_mediafire_folder,
+    'fc2-blog': fetch_fc2_blog,
+    'html-links': fetch_html_links,
 }
 
 
@@ -1420,7 +2023,11 @@ def build_catalog(sources, fetchers=FETCHERS, timeout=DEFAULT_TIMEOUT, prev_song
             continue
         t0 = time.time()
         try:
-            raw = fetchers[stype](src, timeout)
+            fetcher = fetchers[stype]
+            if getattr(fetcher, 'uses_prev', False):  # incremental: reuses this source's previous songs
+                raw = fetcher(src, timeout, prev_songs=prev_by.get(src['id'], []))
+            else:
+                raw = fetcher(src, timeout)
             songs = unique_uids([make_song(f, src) for f in raw if f.get('title')])
             collected += [(s, stype) for s in songs]
             status.append({'id': src['id'], 'name': src['name'], 'type': stype, 'count': len(songs), 'ok': True,
@@ -1459,16 +2066,20 @@ def main(argv=None):
     ap.add_argument('--import-links', help='text file of pasted links; Drive folders / Sheets / archive.org / '
                                            'blogspot links become extra sources')
     ap.add_argument('--list', action='store_true', help='list the configured sources and exit')
+    ap.add_argument('--full-blogs', action='store_true',
+                    help=f'FC2 blogs: fetch every post not in --prev (default: at most {FC2_MAX_POSTS} per run)')
     args = ap.parse_args(argv)
 
     sources = list(SOURCES)
+    if args.full_blogs:
+        sources = [{**s, 'maxPosts': None} if s['type'] == 'fc2-blog' else s for s in sources]
     if args.import_links:
         extra = import_links(Path(args.import_links).read_text(encoding='utf-8', errors='replace'), sources)
         print(f'Imported {len(extra)} extra source(s) from {args.import_links}')
         sources += extra
     if args.list:
         for s in sources:
-            print(f"{s['id']:<22} {s['type']:<14} {s['name']}")
+            print(f"{s['id']:<22} {s['type']:<16} {s['name']}")
         return 0
     only = {x.strip() for x in args.only.split(',') if x.strip()} if args.only else None
     if only:

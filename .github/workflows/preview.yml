@@ -56,10 +56,18 @@ jobs:
         if: github.event.action != 'closed'
         env:
           GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
+          CATALOG_RELAY_URL: ${{ secrets.CATALOG_RELAY_URL }}
         run: |
-          if [ -n "$GDRIVE_API_KEY" ]; then
-            python3 -c 'import json, os; open("catalog-config.json", "w", encoding="utf-8").write(json.dumps({"gdriveApiKey": os.environ["GDRIVE_API_KEY"]}))'
-          fi
+          python3 - <<'EOF'
+          import json, os
+          cfg = {}
+          if os.environ.get("GDRIVE_API_KEY"):
+              cfg["gdriveApiKey"] = os.environ["GDRIVE_API_KEY"]
+          if os.environ.get("CATALOG_RELAY_URL"):
+              cfg["relayUrl"] = os.environ["CATALOG_RELAY_URL"]
+          if cfg:
+              open("catalog-config.json", "w", encoding="utf-8").write(json.dumps(cfg))
+          EOF
 
       - name: Strip .gitignore before preview publish
         if: github.event.action != 'closed'

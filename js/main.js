@@ -1,6 +1,8 @@
 // App wiring: import (ZIP / folder), persisted song list, playback screen.
 
-import { extractZip, extractRemoteZip } from './zip.js';
+import { extractZip } from './zip.js';
+import { extractArchive, extractRemoteArchive } from './archive.js';
+import { resolveMegaDownload } from './mega.js';
 import { createZip } from './zipwrite.js';
 import { parseDTX, decodeText } from './dtx.js';
 import {
@@ -16,6 +18,7 @@ import {
 import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
+  applyRelayAvailability, resolveRelayDownloadUrl,
 } from './catalog.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
 import { Skin, collectSkinFiles } from './skin.js';
@@ -470,9 +473,9 @@ async function importZipFiles(fileList) {
     }
     try {
       showOverlay(`Extracting ${file.name}…`);
-      const entries = await extractZip(file, { skip: skipVideo() });
+      const entries = await extractArchive(file, { name: file.name, skip: skipVideo() });
       const r = await importTree(
-        file.name.replace(/\.zip$/i, ''),
+        file.name.replace(/\.(?:zip|rar|7z)$/i, ''),
         entries.map((e) => ({ path: e.name, blob: e.blob })),
       );
       skipped.push(...entries.skipped);
@@ -487,10 +490,37 @@ async function importZipFiles(fileList) {
   importNotes(...summaries, skippedVideosNote(skipped));
 }
 
+// Download + extract a resolved link (resolveDownloadUrl result) of any
+// supported host -> { files (extractZip-style array), name (file name, or '') }.
+async function downloadRemoteArchive(dl, { name = '', size = 0, signal = null, onProgress = null } = {}) {
+  const opts = { format: dl.format || null, skip: skipVideo(), onProgress, signal };
+  if (dl.host === 'mega') {
+    const m = await resolveMegaDownload(dl.url, { signal });
+    const n = m.name || name;
+    return { name: n, files: await extractRemoteArchive(m.url, { ...opts, name: n, fetchFn: m.fetchFn, size: m.size }) };
+  }
+  if (dl.host === 'gdrive') {
+    const gd = await resolveGoogleDriveDownloadUrl(dl.fileId || dl.url, await getGDriveApiKey(), { signal });
+    const n = gd.name || name;
+    return { name: n, files: await extractRemoteArchive(gd.url, { ...opts, name: n, size: gd.size }) };
+  }
+  if (dl.host === 'onedrive') {
+    const od = await resolveOneDriveDownloadUrl(dl.url, { signal });
+    const n = od.name || name;
+    return { name: n, files: await extractRemoteArchive(od.url, { ...opts, name: n, size: od.size }) };
+  }
+  if (dl.needsRelay) {
+    const r = await resolveRelayDownloadUrl(dl.url, dl.host, await getRelayUrl(), { signal });
+    const n = r.name || name;
+    return { name: n, files: await extractRemoteArchive(r.url, { ...opts, name: n, size }) };
+  }
+  return { name, files: await extractRemoteArchive(dl.url, { ...opts, name, size }) };
+}
+
 async function importFromUrl() {
-  const url = (prompt('URL of a ZIP containing .dtx charts and audio (a direct link, Google Drive, OneDrive, archive.org or GitHub):') || '').trim();
+  const url = (prompt('URL of a ZIP, RAR or 7z with .dtx charts and audio (a direct link, Google Drive, OneDrive, MEGA, archive.org or GitHub):') || '').trim();
   if (!url) return;
-  const resolved = resolveDownloadUrl(url);
+  const resolved = resolveDownloadUrl(url, '', { hasRelay: !!(await getRelayUrl()) });
   if (!resolved.direct) {
     if (resolved.host === 'invalid') alert(`Can’t import from this link:\n${resolved.reason}.`);
     else if (confirm(`This link can’t be downloaded inside the browser:\n${resolved.reason}.\n\nOpen it in a new tab instead?`)) {
@@ -500,20 +530,19 @@ async function importFromUrl() {
   }
   try {
     showOverlay('Downloading…');
-    const od = resolved.host === 'onedrive' ? await resolveOneDriveDownloadUrl(resolved.url) : null;
-    const gd = resolved.host === 'gdrive' ? await resolveGoogleDriveDownloadUrl(resolved.fileId, await getGDriveApiKey()) : null;
-    const remote = od || gd;
-    const entries = await extractRemoteZip(remote ? remote.url : resolved.url, {
-      skip: skipVideo(),
+    let fallback = 'download';
+    if (resolved.host === 'gdrive') fallback = 'Google Drive download';
+    else if (resolved.host === 'onedrive') fallback = 'OneDrive download';
+    else if (resolved.host === 'mega') fallback = 'MEGA download';
+    else {
+      try { fallback = decodeURIComponent(new URL(url, location.href).pathname.split('/').pop() || fallback); } catch { /* keep */ }
+    }
+    const { files: entries, name } = await downloadRemoteArchive(resolved, {
+      name: fallback,
       onProgress: (p) => { el.overlayText.textContent = dlProgressText(p); },
-      size: remote?.size || 0,
     });
-    let name = 'download';
-    try { name = decodeURIComponent(new URL(url, location.href).pathname.split('/').pop() || name); } catch { /* keep */ }
-    if (gd) name = gd.name || 'Google Drive download';
-    if (od) name = od.name || 'OneDrive download';
     const r = await importTree(
-      name.replace(/\.zip$/i, ''),
+      (name || fallback).replace(/\.(?:zip|rar|7z)$/i, ''),
       entries.map((e) => ({ path: e.name, blob: e.blob })),
     );
     hideOverlay();
@@ -3362,29 +3391,38 @@ const CAT_PAGE = 60;
 const CAT_MAX_AGE = 24 * 3600 * 1000;
 
 // { custom: [source defs], enabled: { id: bool } (user choices), dest, direct, sort,
-//   gdriveApiKey (optional user override of the site's Drive API key) }
-const catPrefs = { custom: [], enabled: {}, dest: 'current', direct: 'direct', sort: 'newest', gdriveApiKey: '' };
+//   gdriveApiKey (optional user override of the site's Drive API key),
+//   relayUrl (optional user override of the site's CORS relay, tools/cors-relay) }
+const catPrefs = { custom: [], enabled: {}, dest: 'current', direct: 'direct', sort: 'newest', gdriveApiKey: '', relayUrl: '' };
 try {
   const saved = JSON.parse(localStorage.getItem(CAT_SOURCES_KEY) || 'null');
   const custom = Array.isArray(saved) ? saved : saved?.custom;
   if (Array.isArray(custom)) catPrefs.custom = custom.filter((s) => s && typeof s === 'object' && s.id && s.type);
   if (saved?.enabled && typeof saved.enabled === 'object') catPrefs.enabled = saved.enabled;
-  for (const k of ['dest', 'direct', 'sort', 'gdriveApiKey']) if (typeof saved?.[k] === 'string') catPrefs[k] = saved[k];
+  for (const k of ['dest', 'direct', 'sort', 'gdriveApiKey', 'relayUrl']) if (typeof saved?.[k] === 'string') catPrefs[k] = saved[k];
 } catch { /* keep defaults */ }
 
 function saveCatPrefs() {
   try { localStorage.setItem(CAT_SOURCES_KEY, JSON.stringify(catPrefs)); } catch { /* storage blocked */ }
 }
 
-// Deploy-time settings (./catalog-config.json, optional): { gdriveApiKey }.
+// Deploy-time settings (./catalog-config.json, optional): { gdriveApiKey, relayUrl }.
 let catRuntimeConfig = {};
 let catConfigPromise = null;
 function loadCatalogConfig() {
   catConfigPromise ||= fetch('./catalog-config.json', { cache: 'no-store' })
     .then((r) => (r.ok ? r.json() : {}))
     .then((c) => { catRuntimeConfig = c && typeof c === 'object' ? c : {}; return catRuntimeConfig; })
-    .catch(() => { catRuntimeConfig = {}; return catRuntimeConfig; });
+    .catch(() => { catRuntimeConfig = {}; return catRuntimeConfig; })
+    .then((c) => { if (relayUrlNow()) rebuildCatalog(); return c; }); // relay-only entries become downloadable
   return catConfigPromise;
+}
+
+// The CORS relay (tools/cors-relay): the user's override, else the site's.
+const relayUrlNow = () => String(catPrefs.relayUrl || '').trim() || String(catRuntimeConfig.relayUrl || '').trim() || '';
+async function getRelayUrl() {
+  await loadCatalogConfig();
+  return relayUrlNow();
 }
 
 async function getGDriveApiKey() {
@@ -3441,9 +3479,10 @@ function refreshSource(s) {
   const p = (async () => {
     const prev = catData.get(s.id);
     try {
-      const r = await fetchCatalogSource(s);
+      const hasRelay = !!(await getRelayUrl());
+      const r = await fetchCatalogSource(s, { hasRelay });
       const data = { entries: r.entries, fetchedAt: r.fetchedAt, missing: !!r.missing };
-      catData.set(s.id, { ...data, error: null });
+      catData.set(s.id, { ...data, error: null, relay: hasRelay });
       putCatalogCache(s.id, data).catch((err) => console.warn('catalog cache write failed', s.id, err));
     } catch (err) {
       console.warn('catalog source failed', s.id, err);
@@ -3509,6 +3548,11 @@ function mergeCatalogEntries(lists) {
 }
 
 function rebuildCatalog() {
+  // Cached entries were resolved with whatever relay was set back then.
+  const hasRelay = !!relayUrlNow();
+  for (const d of catData.values()) {
+    if (d.relay !== hasRelay) { applyRelayAvailability(d.entries, hasRelay); d.relay = hasRelay; }
+  }
   catEntries = mergeCatalogEntries(catActive().map((s) => catData.get(s.id)?.entries || []));
   catByUid = new Map(catEntries.map((e) => [e.uid, e]));
   for (const uid of catSel) if (!catByUid.has(uid)) catSel.delete(uid);
@@ -3931,18 +3975,8 @@ function scheduleLibraryRefresh() {
 }
 
 async function runCatalogDownload(entry, { signal, onProgress }) {
-  let url = entry.downloadUrl;
-  let size = 0;
-  if (entry.host === 'onedrive') {
-    const od = await resolveOneDriveDownloadUrl(entry.downloadUrl, { signal });
-    url = od.url;
-    size = od.size;
-  } else if (entry.host === 'gdrive') {
-    const gd = await resolveGoogleDriveDownloadUrl(entry.fileId || entry.downloadUrl, await getGDriveApiKey(), { signal });
-    url = gd.url;
-    size = gd.size;
-  }
-  const files = await extractRemoteZip(url, { skip: skipVideo(), onProgress, signal, size });
+  const dl = { url: entry.downloadUrl, host: entry.host, fileId: entry.fileId, format: entry.format, needsRelay: entry.needsRelay };
+  const { files } = await downloadRemoteArchive(dl, { name: entry.filename || '', size: entry.needsRelay ? entry.size || 0 : 0, signal, onProgress });
   if (signal.aborted) throw new DOMException('The download was cancelled', 'AbortError');
   onProgress({ phase: 'import', loaded: 0, total: 0 });
   const dest = entry.dest || { mode: 'current', box: null };
@@ -4177,6 +4211,8 @@ function openSourcesDialog() {
   $('cats-add-msg').hidden = true;
   $('cats-gdrive-key').value = '';
   paintGDriveKeyStat();
+  $('cats-relay-url').value = '';
+  paintRelayStat();
   $('catalog-sources-dialog').showModal();
 }
 
@@ -4208,6 +4244,41 @@ $('cats-gdrive-clear').onclick = () => {
   $('cats-gdrive-key').value = '';
   paintGDriveKeyStat();
 };
+
+async function paintRelayStat() {
+  await loadCatalogConfig();
+  const stat = $('cats-relay-stat');
+  const custom = String(catPrefs.relayUrl || '').trim();
+  const site = String(catRuntimeConfig.relayUrl || '').trim();
+  stat.textContent = custom ? 'Using custom relay'
+    : site ? 'Using site relay'
+      : 'Not set — optional, unlocks Jumprocks, MediaFire, Dropbox & archive.org';
+  stat.classList.toggle('warn', !custom && !site);
+  $('cats-relay-clear').disabled = !custom;
+}
+
+function setRelayUrl(url) {
+  catPrefs.relayUrl = url;
+  saveCatPrefs();
+  $('cats-relay-url').value = '';
+  paintRelayStat();
+  rebuildCatalog(); // relay-only entries flip between downloadable and not
+}
+
+$('cats-relay').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const raw = $('cats-relay-url').value.trim();
+  if (!raw) return;
+  let u;
+  try { u = new URL(raw); } catch { u = null; }
+  if (!u || !/^https?:$/.test(u.protocol)) {
+    $('cats-relay-stat').textContent = 'Enter the Worker URL, e.g. https://dtx-relay.you.workers.dev';
+    $('cats-relay-stat').classList.add('warn');
+    return;
+  }
+  setRelayUrl(u.origin + u.pathname.replace(/\/+$/, ''));
+});
+$('cats-relay-clear').onclick = () => setRelayUrl('');
 
 function showSourcesTab(tab) {
   for (const b of document.querySelectorAll('.cats-tabs [data-tab]')) {
@@ -4301,7 +4372,7 @@ $('cats-add').addEventListener('submit', async (ev) => {
     const src = parseSourceInput(url, overrides);
     const known = new Set(catSources().map((s) => s.id));
     if (known.has(src.id)) throw new Error('This source is already in the list.');
-    const r = await fetchCatalogSource(src);
+    const r = await fetchCatalogSource(src, { hasRelay: !!(await getRelayUrl()) });
     const store = (id, entries) => {
       const data = { entries, fetchedAt: r.fetchedAt, missing: false };
       catData.set(id, { ...data, error: null });
