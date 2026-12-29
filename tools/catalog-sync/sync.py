@@ -49,9 +49,12 @@ def _drive(id_, folder, charter, genre='', name=None):
             'charter': charter, 'genre': genre}
 
 
-def _onedrive(id_, url, charter, genre='', name=None):
-    return {'id': id_, 'name': name or charter, 'type': 'onedrive-folder', 'url': url, 'charter': charter,
-            'genre': genre}
+def _onedrive(id_, url, charter, genre='', name=None, songFolders=False):  # noqa: N803 — source key name
+    s = {'id': id_, 'name': name or charter, 'type': 'onedrive-folder', 'url': url, 'charter': charter,
+         'genre': genre}
+    if songFolders:
+        s['songFolders'] = True  # every root sub-folder is one loose song folder
+    return s
 
 
 def _mega(id_, url, charter, genre='', name=None):
@@ -138,6 +141,8 @@ SOURCES = [
               'APPROVED — GFDM Classic (OneDrive)'),
     _onedrive('ishiinu-od', 'https://1drv.ms/f/c/262467b6adb423c9/IgDJI7SttmckIIAmagAAAAAAARc2EzQP7vZeLrNjLd3ZRxM?e=P6MLcM',
               'いしいぬ', name='いしいぬ (OneDrive)'),
+    _onedrive('keiiitttt-od', 'https://1drv.ms/u/s!AsWxl5wJ5LnQhw8ZamX1rT6zKzj3?e=ADpaBB', 'keiiitttt',
+              name='keiiitttt (Letmewinpls / OneDrive)', songFolders=True),
 
     _mega('mega-chronon', 'https://mega.nz/folder/ntkynI4T#lQqyYxVFap5bs1itkNgvZg', 'chronon'),
     _mega('mega-fung', 'https://mega.co.nz/#F!5x4BiDgQ!EfjomwvurQZMVau2K3OxYg', 'Fung'),
@@ -1079,18 +1084,54 @@ def drive_file_song(f, path, source):
     }
 
 
+DRIVE_TITLE_RE = re.compile(r'<title>(.*?)</title>', re.S | re.I)
+CHART_FILE_RE = re.compile(r'(?:\.(?:dtx|gda|g2d|bms)|(?:^|/)set\.def)$', re.I)
+VIDEO_EXT_RE = re.compile(r'\.(?:avi|mp4|m4v|mov|wmv|mpg|mpeg|webm|mkv|flv|ogv|asf)$', re.I)
+
+
+def parse_drive_folder_title(text):
+    """The folder's own name from embeddedfolderview HTML (<title>), or ''."""
+    m = DRIVE_TITLE_RE.search(text or '')
+    if not m:
+        return ''
+    t = html.unescape(re.sub(r'<[^>]+>', '', m.group(1))).strip()
+    return re.sub(r'\s*-\s*Google Drive$', '', t).strip()
+
+
+def drive_song_folder(fid, name, parent_path, source):
+    """A folder of loose chart + audio files (no archive) -> one song."""
+    title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+    return {
+        'id': fid,
+        'title': title,
+        'artist': artist,
+        'genre': source.get('genre') or (parent_path[0] if parent_path else ''),
+        'comment': ' / '.join(parent_path),
+        'url': f'https://drive.google.com/drive/folders/{fid}#songfolder=1',
+        'folder': name,
+        'homepage': f'https://drive.google.com/drive/folders/{fid}',
+    }
+
+
 def walk_drive_folder(folder_id, source, fetch, max_depth=DRIVE_MAX_DEPTH, delay=DRIVE_DELAY):
-    """Recursively list a public folder; only .zip / .rar / .7z files become songs."""
+    """Recursively list a public folder: .zip / .rar / .7z files become songs,
+    and so does a folder holding loose charts (.dtx …) but no archive."""
     out, seen = [], set()
 
     def walk(fid, path, depth):
         if fid in seen:
             return
         seen.add(fid)
-        items = parse_drive_folder_html(fetch(f'https://drive.google.com/embeddedfolderview?id={fid}'))
-        for it in items:
-            if it['kind'] == 'file' and ARCHIVE_EXT_RE.search(it['name']):
-                out.append(drive_file_song(it, path, source))
+        text = fetch(f'https://drive.google.com/embeddedfolderview?id={fid}')
+        items = parse_drive_folder_html(text)
+        files = [it for it in items if it['kind'] == 'file']
+        archives = [it for it in files if ARCHIVE_EXT_RE.search(it['name'])]
+        for it in archives:
+            out.append(drive_file_song(it, path, source))
+        if not archives and any(CHART_FILE_RE.search(it['name']) for it in files):
+            name = path[-1] if path else (parse_drive_folder_title(text) or source.get('name') or fid)
+            out.append(drive_song_folder(fid, name, path[:-1], source))
+            return  # its sub-folders (BGA, keysounds …) belong to the song
         for it in items:
             if it['kind'] == 'folder' and depth < max_depth:
                 if delay:
@@ -1309,6 +1350,28 @@ def walk_onedrive(root, sid, source, list_children, max_depth=DRIVE_MAX_DEPTH, d
     if 'folder' not in root:
         if ARCHIVE_EXT_RE.search(root.get('name') or ''):
             out.append(onedrive_file_song(root, [], source, share_url))
+        return out
+
+    if source.get('songFolders'):
+        # One listing: root archives as usual, each non-empty sub-folder is a
+        # loose song folder (the browser lists and fetches its files).
+        drive_id = (root.get('parentReference') or {}).get('driveId') or root['id'].split('!')[0].lower()
+        for c in list_children(drive_id, root['id']):
+            cdrive = (c.get('parentReference') or {}).get('driveId') or drive_id
+            if 'folder' not in c:
+                if ARCHIVE_EXT_RE.search(c.get('name') or ''):
+                    out.append(onedrive_file_song(c, [], source, onedrive_child_url(cdrive, c['id'], sid)))
+            elif (c.get('folder') or {}).get('childCount', 1) > 0 and c.get('name'):
+                title, artist = title_from_filename(c['name'], source.get('filenameOrder', 'artist-title'))
+                out.append({
+                    'id': c['id'],
+                    'title': title,
+                    'artist': artist,
+                    'url': onedrive_child_url(cdrive, c['id'], sid) + '&folder=1',
+                    'folder': c['name'],
+                    'size': c.get('size'),
+                    'homepage': share_url,
+                })
         return out
 
     def walk(item, path, depth):
@@ -1553,6 +1616,45 @@ def parse_mega_folder_nodes(nodes, folder_id, folder_key_b64, source):
         return out[::-1]
 
     out = []
+    # Loose song folders: direct files include a chart and no archive.
+    direct = {}
+    for n, name in info.values():
+        if n.get('t') == 0 and name:
+            direct.setdefault(n.get('p'), []).append((n, name))
+    song_dirs = set()
+    for h, (n, name) in info.items():
+        kids = direct.get(h) or []
+        if (n.get('t') == 1 and name and any(CHART_FILE_RE.search(fn) for _, fn in kids)
+                and not any(ARCHIVE_EXT_RE.search(fn) for _, fn in kids)):
+            song_dirs.add(h)
+
+    def inside_song_dir(n):
+        p, seen = n.get('p'), set()
+        while p in info and p not in seen:
+            if p in song_dirs:
+                return True
+            seen.add(p)
+            p = info[p][0].get('p')
+        return False
+
+    for h, (n, name) in info.items():
+        if h not in song_dirs or inside_song_dir(n):
+            continue  # a sub-folder of a song folder downloads with it
+        parent_path = path_of(n)
+        title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+        out.append({
+            'id': h,
+            'title': title,
+            'artist': artist,
+            'genre': source.get('genre') or (clean_od_genre(parent_path[0]) if parent_path else ''),
+            'comment': ' / '.join(parent_path),
+            'url': f'https://mega.nz/folder/{folder_id}#{folder_key_b64}/folder/{h}',
+            'folder': name,
+            'size': sum(f.get('s') or 0 for f, fn in direct[h] if not VIDEO_EXT_RE.search(fn)) or None,
+            'addedAt': n['ts'] * 1000 if isinstance(n.get('ts'), (int, float)) else None,
+            'homepage': source['url'],
+        })
+
     for h, (n, name) in info.items():
         if n.get('t') != 0 or not name or not ARCHIVE_EXT_RE.search(name):
             continue

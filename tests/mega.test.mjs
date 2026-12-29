@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseMegaUrl, base64UrlToBytes, aesCbcDecryptRaw, aesEcbDecryptRaw, unpackFileKey, decryptMegaAttr,
-  makeCtrCounter, resolveMegaDownload, resetMegaCache,
+  makeCtrCounter, resolveMegaDownload, resetMegaCache, downloadMegaFolder,
 } from '../js/mega.js';
 import { extractRemoteZip } from '../js/zip.js';
 import { createZip } from '../js/zipwrite.js';
@@ -54,7 +54,7 @@ test('parseMegaUrl: files, folder files, folders, legacy forms', () => {
     { kind: 'folder', folderId: 'kR1BlIQR', folderKeyStr: 'Zs6pVnMFjx8sC_VFqX30AA' });
   assert.deepEqual(parseMegaUrl('https://mega.co.nz/#F!5x4BiDgQ!EfjomwvurQZMVau2K3OxYg'),
     { kind: 'folder', folderId: '5x4BiDgQ', folderKeyStr: 'EfjomwvurQZMVau2K3OxYg' });
-  assert.equal(parseMegaUrl('https://mega.nz/folder/a#b/folder/sub').kind, 'folder');
+  assert.deepEqual(parseMegaUrl('https://mega.nz/folder/a#b/folder/sub'), { kind: 'folder-dir', folderId: 'a', folderKeyStr: 'b', dirHandle: 'sub' });
   for (const bad of ['https://mega.nz/file/abc', 'https://mega.nz/#!abc', 'https://mega.nz/', 'https://example.com/file/a#b', 'nope', null]) {
     assert.equal(parseMegaUrl(bad), null, String(bad));
   }
@@ -248,4 +248,93 @@ test('resolveMegaDownload: MEGA errors and bad links', async () => {
   const r = await resolveMegaDownload(fileUrl(q.k32), { fetchFn: q.fetchFn });
   await assert.rejects((await r.fetchFn(r.url)).arrayBuffer(), /quota exceeded/);
   assert.equal((await r.fetchFn(r.url, { headers: { Range: 'bytes=0-9' } })).status, 509);
+});
+
+// ---- downloadMegaFolder ----
+
+// A shared folder ROOT > SONGDIR (chart.dtx, bgm.ogg, movie.mp4, sub/ > key.wav
+// and sub/deep/ > deeper/ > too-deep.wav) with real MEGA encryption.
+async function megaFolderMock({ apiError = null } = {}) {
+  const folderKey = rand(16);
+  const nodes = [];
+  const plain = {};
+  const keys = {};
+  const addDir = async (h, p, name) => {
+    const k16 = rand(16);
+    nodes.push({ h, p, t: 1, k: `ROOT:${b64url(await ecbEncryptRaw(folderKey, k16))}`, a: await encryptAttr({ n: name }, k16) });
+  };
+  const addFile = async (h, p, name, size) => {
+    const k32 = rand(32);
+    const { aesKey, nonce } = unpackFileKey(k32);
+    plain[h] = rand(size);
+    keys[h] = await ctrEncrypt(aesKey, nonce, plain[h]);
+    nodes.push({ h, p, t: 0, s: size, k: `ROOT:${b64url(await ecbEncryptRaw(folderKey, k32))}`, a: await encryptAttr({ n: name }, aesKey) });
+  };
+  await addDir('ROOT', 'OWNER', 'chronon');
+  await addDir('SONGDIR', 'ROOT', 'Artist - Song');
+  await addFile('DTX', 'SONGDIR', 'chart.dtx', 3000);
+  await addFile('OGG', 'SONGDIR', 'bgm.ogg', 5_000_000);
+  await addFile('MP4', 'SONGDIR', 'movie.mp4', 70_000);
+  await addDir('SUB', 'SONGDIR', 'sub');
+  await addFile('WAV', 'SUB', 'key.wav', 1234);
+  await addDir('DEEP', 'SUB', 'deep');
+  await addDir('DEEPER', 'DEEP', 'deeper');
+  await addFile('TOODEEP', 'DEEPER', 'too-deep.wav', 10);
+  await addFile('OTHER', 'ROOT', 'Other.zip', 10);
+  const calls = [];
+  const fetchFn = async (url, init = {}) => {
+    calls.push({ url, body: init.body });
+    if (init.signal?.aborted) throw init.signal.reason;
+    if (url.startsWith('https://g.api.mega.co.nz/cs?')) {
+      const [req] = JSON.parse(init.body);
+      if (apiError != null) return Response.json([apiError]);
+      if (req.a === 'f') return Response.json([{ f: nodes }]);
+      if (req.a === 'g') return Response.json([{ s: plain[req.n].length, g: `${CDN}/${req.n}` }]);
+    }
+    const m = /\/dl\/TOKEN\/(\w+)\/(\d+)-(\d+)$/.exec(url);
+    if (m) return new Response(keys[m[1]].slice(Number(m[2]), Number(m[3]) + 1));
+    throw new Error('unexpected fetch ' + url);
+  };
+  return { fetchFn, calls, folderKey, plain };
+}
+
+test('downloadMegaFolder: decrypts a song sub-tree, skips videos before asking for CDN URLs', async () => {
+  resetMegaCache();
+  const m = await megaFolderMock();
+  const url = `https://mega.nz/folder/FOLDER2#${b64url(m.folderKey)}/folder/SONGDIR`;
+  const progress = [];
+  const out = await downloadMegaFolder(url, { fetchFn: m.fetchFn, skip: (n) => n.endsWith('.mp4'), onProgress: (p) => progress.push(p) });
+  assert.deepEqual(out.map((f) => f.name).sort(), ['bgm.ogg', 'chart.dtx', 'sub/key.wav']); // depth 3 not walked
+  for (const f of out) {
+    const h = { 'bgm.ogg': 'OGG', 'chart.dtx': 'DTX', 'sub/key.wav': 'WAV' }[f.name];
+    assert.deepEqual(new Uint8Array(await f.blob.arrayBuffer()), m.plain[h], f.name);
+  }
+  assert.deepEqual(out.skipped, [{ name: 'movie.mp4', size: 70_000 }]);
+  assert.deepEqual(out.stats, { downloadedBytes: 5_004_234, fullBytes: 5_074_234, usedRange: false });
+  const gets = m.calls.filter((c) => /"a":"g"/.test(c.body || '')).map((c) => JSON.parse(c.body)[0].n).sort();
+  assert.deepEqual(gets, ['DTX', 'OGG', 'WAV']); // never MP4
+  assert.ok(m.calls.some((c) => c.url === 'https://g.api.mega.co.nz/cs?id=2&n=FOLDER2'));
+  const last = progress.at(-1);
+  assert.deepEqual([last.phase, last.loaded, last.total, last.skippedBytes], ['download', 5_004_234, 5_004_234, 70_000]);
+  assert.ok(progress.length > 3);
+  resetMegaCache();
+});
+
+test('downloadMegaFolder: abort, missing folder, bad links', async () => {
+  resetMegaCache();
+  const m = await megaFolderMock();
+  const key = b64url(m.folderKey);
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(downloadMegaFolder(`https://mega.nz/folder/FOLDER2#${key}/folder/SONGDIR`, { fetchFn: m.fetchFn, signal: ac.signal }),
+    (e) => e.name === 'AbortError');
+  const ac2 = new AbortController();
+  const p = downloadMegaFolder(`https://mega.nz/folder/FOLDER2#${key}/folder/SONGDIR`, {
+    fetchFn: m.fetchFn, signal: ac2.signal, onProgress: (x) => { if (x.loaded > 0) ac2.abort(); },
+  });
+  await assert.rejects(p, (e) => e.name === 'AbortError');
+  await assert.rejects(downloadMegaFolder(`https://mega.nz/folder/FOLDER2#${key}/folder/NOPE`, { fetchFn: m.fetchFn }), /not found/);
+  await assert.rejects(downloadMegaFolder(`https://mega.nz/folder/FOLDER2#${key}`, { fetchFn: m.fetchFn }), /song-folder/);
+  await assert.rejects(downloadMegaFolder('https://mega.nz/folder/FOLDER2#short/folder/SONGDIR', { fetchFn: m.fetchFn }), /decryption key/);
+  resetMegaCache();
 });

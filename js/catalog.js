@@ -15,6 +15,9 @@
 
 import { normalizeForSearch, searchTerms, matchTerms, normLevel } from './library.js';
 import { parseMegaUrl } from './mega.js';
+import {
+  MAX_FOLDER_FILES, FOLDER_MAX_DEPTH, throwIfAborted, tooManyFilesError, downloadFolderFiles,
+} from './folderdl.js';
 
 // ---- sources ----
 
@@ -78,7 +81,7 @@ export const COMMUNITY_DIRECTORY = [
   active('Sumbuddy', 'https://drive.google.com/drive/folders/1zjQd-q5sctZv_-7-X0LFZ0LvxoIAF0og?usp=sharing', 'gdrive-folder', 'Plus OK Computer & Somewhere City album folders'),
   active('yal', 'https://drive.google.com/drive/u/2/folders/1CDcahUcOLjGB69Cnz7yf3oiuVQImHtd_', 'gdrive-folder'),
   active('TheAwkwardTofu', 'https://drive.google.com/drive/folders/1etGXzcNoS_IohjMlep9I59fvPnR4x3ve?usp=sharing', 'gdrive-folder'),
-  active('chadimacoy & keiiitttt', 'https://1drv.ms/u/s!AsWxl5wJ5LnQhw8ZamX1rT6zKzj3?e=ADpaBB', 'onedrive', '143+ songs; plus GRST Drive folder'),
+  active('keiiitttt (Letmewinpls / formerly Deleted User)', 'https://1drv.ms/u/s!AsWxl5wJ5LnQhw8ZamX1rT6zKzj3?e=ADpaBB', 'onedrive', '145 song folders (with chadimacoy); plus GRST Drive folder'),
   active('DSCT', 'https://drive.google.com/drive/folders/11GhiD-lzDWRYE3Okya4EgcgnEZBzv0jy?usp=sharing', 'gdrive-folder'),
   active('John Smith', 'https://drive.google.com/drive/folders/1e7v_6y3unMYXa3kUVHVUow_BxFj4jBgO?usp=share_link', 'gdrive-folder'),
   active('Orca', 'https://www.youtube.com/channel/UCS4y7I8RB5B_oO3YxbjMy9g', 'youtube'),
@@ -227,6 +230,12 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '', { hasRelay = false
   const path = u.pathname;
 
   if (host === 'drive.google.com' || host === 'drive.usercontent.google.com' || (host === 'docs.google.com' && !/^\/spreadsheets\//.test(path))) {
+    // A loose song folder (tools/catalog-sync marks it #songfolder=1): its
+    // files download one by one (downloadGoogleDriveFolder).
+    const songFolder = /\/folders\/([\w-]+)/.exec(path)?.[1];
+    if (songFolder && /(?:^#?|[#&])songfolder=1(?:&|$)/.test(u.hash)) {
+      return { url: raw, direct: true, host: 'gdrive', fileId: songFolder, format: 'folder', needsAsyncResolve: true };
+    }
     if (/\/folders\//.test(path) || /^\/(?:drive\/)?folderview/.test(path)) {
       return { url: raw, direct: false, host: 'gdrive-folder', reason: 'Google Drive folder — open in browser to pick files' };
     }
@@ -268,6 +277,7 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '', { hasRelay = false
   // (resolveOneDriveDownloadUrl, at download time); folders can't.
   if (hostIs(host, '1drv.ms') || hostIs(host, 'onedrive.live.com')) {
     const isChild = host === 'onedrive.live.com' && oneDriveChild(u);
+    if (isChild && isChild.isFolder) return { url: raw, direct: true, host: 'onedrive', format: 'folder', needsAsyncResolve: true };
     const isFolder = !isChild && (hostIs(host, '1drv.ms')
       ? /^\/f\//.test(path)
       : /^folder/i.test(u.searchParams.get('ithint') || ''));
@@ -281,6 +291,7 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '', { hasRelay = false
   // MEGA: files decrypt in the browser (mega.js); folders can't be listed here.
   if (hostIs(host, 'mega.nz') || hostIs(host, 'mega.co.nz')) {
     const link = parseMegaUrl(raw);
+    if (link?.kind === 'folder-dir') return { url: raw, direct: true, host: 'mega', format: 'folder', needsAsyncResolve: true };
     if (link?.kind === 'folder') return { url: raw, direct: false, host: 'mega-folder', reason: 'MEGA folder — open in browser to pick files' };
     if (link) return { url: raw, direct: true, host: 'mega', format: archiveFormat(filenameHint), needsAsyncResolve: true };
     return { url: raw, direct: false, host: 'mega', reason: 'MEGA page — open in browser' };
@@ -362,6 +373,7 @@ export function resetOneDriveAuthCache() {
 
 // A file inside a shared folder, as written by tools/catalog-sync:
 // https://onedrive.live.com/?cid=<driveId>&id=<itemId>#odshare=<shareId>
+// (a loose song folder adds &folder=1 to the hash).
 function oneDriveChild(u) {
   const driveId = u.searchParams.get('cid');
   const itemId = u.searchParams.get('id');
@@ -369,7 +381,7 @@ function oneDriveChild(u) {
   if (!driveId || !itemId || !share) return null;
   let shareId = share;
   try { shareId = decodeURIComponent(share); } catch { /* keep */ }
-  return { driveId, itemId, shareId };
+  return { driveId, itemId, shareId, isFolder: /(?:^#?|[#&])folder=1(?:&|$)/.test(u.hash) };
 }
 
 // 'u!' + unpadded base64url of the UTF-8 share URL (Graph "shares" encoding).
@@ -427,6 +439,76 @@ export async function resolveOneDriveDownloadUrl(rawUrl, { fetchFn = fetch, sign
   return { url: downloadUrl, name: data.name || '', size: Number(data.size) || 0 };
 }
 
+// GET an api.onedrive.com URL as JSON for a shared item: the share is
+// redeemed once per token, and a 401/403 retries once with a fresh token.
+async function oneDriveShareJson(shareId, url, fetchFn, signal) {
+  const attempt = async (token) => {
+    const auth = { Authorization: 'Badger ' + token };
+    if (!redeemedShares.has(shareId)) {
+      const r = await fetchFn(`${OD_API}/shares/${shareId}/driveItem?$select=id`, { headers: { ...auth, Prefer: 'autoredeem' }, signal });
+      if (!r.ok) return r;
+      redeemedShares.add(shareId);
+    }
+    return fetchFn(url, { headers: auth, signal });
+  };
+  let resp = await attempt(await badgerToken(fetchFn, signal));
+  if (resp.status === 401 || resp.status === 403) {
+    resetOneDriveAuthCache();
+    resp = await attempt(await badgerToken(fetchFn, signal));
+  }
+  if (!resp.ok) throw new Error(`OneDrive: HTTP ${resp.status}`);
+  return resp.json();
+}
+
+// A loose song folder in a shared OneDrive folder (the catalog-sync link
+// with #odshare=…&folder=1) -> extractRemoteZip-style [{ name, blob }]
+// (.skipped, .stats). Files are listed (sub-folders to FOLDER_MAX_DEPTH)
+// and fetched from their pre-authenticated download URLs, 4 at a time.
+export async function downloadOneDriveFolder(rawUrl, { skip = null, onProgress = null, signal = null, fetchFn = fetch } = {}) {
+  let u;
+  try { u = new URL(String(rawUrl ?? '').trim()); } catch { throw new Error('Not a OneDrive link'); }
+  const child = u.hostname.toLowerCase() === 'onedrive.live.com' ? oneDriveChild(u) : null;
+  if (!child) throw new Error('Not a OneDrive song-folder link');
+  throwIfAborted(signal);
+
+  const files = [];
+  const walk = async (driveId, itemId, prefix, depth) => {
+    let url = `${OD_API}/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}/children?$top=1000`;
+    const subs = [];
+    while (url) {
+      throwIfAborted(signal);
+      const data = await oneDriveShareJson(child.shareId, url, fetchFn, signal);
+      for (const c of data?.value || []) {
+        const name = String(c?.name || '');
+        if (!name) continue;
+        if (c.folder) { subs.push(c); continue; }
+        files.push({
+          relPath: prefix + name, size: Number(c.size) || 0, downloadUrl: c['@content.downloadUrl'] || null,
+          driveId: c.parentReference?.driveId || driveId, id: c.id,
+        });
+        if (files.length > MAX_FOLDER_FILES) throw tooManyFilesError();
+      }
+      url = data?.['@odata.nextLink'] || null;
+    }
+    if (depth >= FOLDER_MAX_DEPTH) return;
+    for (const s of subs) await walk(s.parentReference?.driveId || driveId, s.id, `${prefix}${s.name}/`, depth + 1);
+  };
+  await walk(child.driveId, child.itemId, '', 0);
+
+  return downloadFolderFiles(files, {
+    skip, onProgress, signal, concurrency: 4,
+    fetchFile: async (f, sig) => {
+      let dl = f.downloadUrl;
+      if (!dl) {
+        const item = await oneDriveShareJson(child.shareId, `${OD_API}/drives/${encodeURIComponent(f.driveId)}/items/${encodeURIComponent(f.id)}`, fetchFn, sig);
+        dl = item?.['@content.downloadUrl'];
+        if (!dl) throw new Error(`OneDrive did not return a download URL for ${f.relPath}`);
+      }
+      return fetchFn(dl, { signal: sig });
+    },
+  });
+}
+
 // ---- Google Drive (Drive v3 REST API; CORS + Range enabled, needs an API key) ----
 
 const GD_API = 'https://www.googleapis.com/drive/v3/files';
@@ -434,6 +516,30 @@ const GD_API = 'https://www.googleapis.com/drive/v3/files';
 function gdError(message, code) {
   const err = new Error(message);
   if (code) err.code = code;
+  return err;
+}
+
+const NO_GDRIVE_KEY_MSG = 'Google Drive downloads require a free Drive API key — add one in Sources… or use Open link ↗';
+
+// A failed Drive v3 response -> a readable Error (with .code).
+async function gdHttpError(resp, what = 'file') {
+  let msg = '';
+  let reason = '';
+  try {
+    const body = await resp.json();
+    msg = String(body?.error?.message || '');
+    reason = String(body?.error?.errors?.[0]?.reason || body?.error?.status || '');
+  } catch { /* not JSON */ }
+  const text = `${msg} ${reason}`;
+  if (resp.status === 404) return gdError(`Google Drive ${what} not found or not shared publicly`, 'GDRIVE_NOT_FOUND');
+  if (resp.status === 403 && /quota|limit|rate/i.test(text)) {
+    return gdError('Google Drive download quota exceeded — try again later or use Open link ↗', 'GDRIVE_QUOTA');
+  }
+  if ((resp.status === 403 || resp.status === 400) && /key|referrer|referer|API_KEY/i.test(text)) {
+    return gdError('Google Drive API key rejected for this site — check your key in Sources…', 'GDRIVE_KEY_REJECTED');
+  }
+  const err = gdError(`Google Drive: HTTP ${resp.status}${msg ? ' — ' + msg : ''}`);
+  err.status = resp.status;
   return err;
 }
 
@@ -445,29 +551,10 @@ export async function resolveGoogleDriveDownloadUrl(fileIdOrUrl, apiKey, { fetch
   const fileId = /^https?:/i.test(raw) ? resolveDownloadUrl(raw).fileId : raw;
   if (!fileId) throw gdError('Not a Google Drive file link');
   const key = String(apiKey || '').trim();
-  if (!key) {
-    throw gdError('Google Drive downloads require a free Drive API key — add one in Sources… or use Open link ↗', 'NO_GDRIVE_KEY');
-  }
+  if (!key) throw gdError(NO_GDRIVE_KEY_MSG, 'NO_GDRIVE_KEY');
   const base = `${GD_API}/${encodeURIComponent(fileId)}`;
   const resp = await fetchFn(`${base}?fields=size,name,mimeType&supportsAllDrives=true&key=${encodeURIComponent(key)}`, { signal });
-  if (!resp.ok) {
-    let msg = '';
-    let reason = '';
-    try {
-      const body = await resp.json();
-      msg = String(body?.error?.message || '');
-      reason = String(body?.error?.errors?.[0]?.reason || body?.error?.status || '');
-    } catch { /* not JSON */ }
-    const text = `${msg} ${reason}`;
-    if (resp.status === 404) throw gdError('Google Drive file not found or not shared publicly', 'GDRIVE_NOT_FOUND');
-    if (resp.status === 403 && /quota|limit|rate/i.test(text)) {
-      throw gdError('Google Drive download quota exceeded — try again later or use Open link ↗', 'GDRIVE_QUOTA');
-    }
-    if ((resp.status === 403 || resp.status === 400) && /key|referrer|referer|API_KEY/i.test(text)) {
-      throw gdError('Google Drive API key rejected for this site — check your key in Sources…', 'GDRIVE_KEY_REJECTED');
-    }
-    throw gdError(`Google Drive: HTTP ${resp.status}${msg ? ' — ' + msg : ''}`);
-  }
+  if (!resp.ok) throw await gdHttpError(resp);
   const meta = await resp.json();
   if (meta?.mimeType === 'application/vnd.google-apps.folder') throw gdError('This Google Drive link is a folder, not a single ZIP file');
   return {
@@ -475,6 +562,58 @@ export async function resolveGoogleDriveDownloadUrl(fileIdOrUrl, apiKey, { fetch
     name: meta?.name || '',
     size: Number(meta?.size) || 0,
   };
+}
+
+const GD_FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+// A loose song folder on Drive (folder id, or a /folders/<id> link) + an API
+// key -> extractRemoteZip-style [{ name, blob }] (.skipped, .stats). Lists
+// the folder (sub-folders to FOLDER_MAX_DEPTH) through the v3 API, skips
+// Google Docs/Sheets, and fetches files with alt=media, 4 at a time.
+export async function downloadGoogleDriveFolder(folderIdOrUrl, apiKey, { skip = null, onProgress = null, signal = null, fetchFn = fetch } = {}) {
+  const raw = String(folderIdOrUrl ?? '').trim();
+  const folderId = /^https?:/i.test(raw) ? /\/folders\/([\w-]+)/.exec(raw)?.[1] : raw;
+  if (!folderId || !/^[\w-]+$/.test(folderId)) throw gdError('Not a Google Drive folder link');
+  const key = String(apiKey || '').trim();
+  if (!key) throw gdError(NO_GDRIVE_KEY_MSG, 'NO_GDRIVE_KEY');
+  throwIfAborted(signal);
+
+  const files = [];
+  const walk = async (id, prefix, depth) => {
+    const subs = [];
+    let pageToken = '';
+    do {
+      throwIfAborted(signal);
+      const q = encodeURIComponent(`'${id}' in parents and trashed = false`);
+      const url = `${GD_API}?q=${q}&fields=nextPageToken,files(id,name,size,mimeType)&pageSize=200` +
+        `&supportsAllDrives=true&includeItemsFromAllDrives=true&key=${encodeURIComponent(key)}` +
+        (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
+      const resp = await fetchFn(url, { signal });
+      if (!resp.ok) throw await gdHttpError(resp, 'folder');
+      const data = await resp.json();
+      for (const f of data?.files || []) {
+        const name = String(f?.name || '');
+        if (!name || !f.id) continue;
+        if (f.mimeType === GD_FOLDER_MIME) { subs.push(f); continue; }
+        if (/^application\/vnd\.google-apps\./.test(f.mimeType || '')) continue; // Docs, Sheets, shortcuts …
+        files.push({ relPath: prefix + name, size: Number(f.size) || 0, id: f.id });
+        if (files.length > MAX_FOLDER_FILES) throw tooManyFilesError();
+      }
+      pageToken = data?.nextPageToken || '';
+    } while (pageToken);
+    if (depth >= FOLDER_MAX_DEPTH) return;
+    for (const s of subs) await walk(s.id, `${prefix}${s.name}/`, depth + 1);
+  };
+  await walk(folderId, '', 0);
+
+  return downloadFolderFiles(files, {
+    skip, onProgress, signal, concurrency: 4,
+    fetchFile: async (f, sig) => {
+      const resp = await fetchFn(`${GD_API}/${encodeURIComponent(f.id)}?alt=media&supportsAllDrives=true&key=${encodeURIComponent(key)}`, { signal: sig });
+      if (!resp.ok) throw await gdHttpError(resp);
+      return resp;
+    },
+  });
 }
 
 // ---- source input ----

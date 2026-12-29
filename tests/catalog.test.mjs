@@ -6,6 +6,7 @@ import {
   parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
   isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
+  downloadOneDriveFolder, downloadGoogleDriveFolder,
 } from '../js/catalog.js';
 
 // A gviz response as Google Sheets sends it. Cells: plain values, null, or { v, f }.
@@ -842,4 +843,177 @@ test('createDownloadQueue: running out of storage stops the rest (retryable)', a
   assert.equal(q.retryFailed(), 3);
   await q.whenIdle();
   assert.deepEqual(ran, ['a', 'b', 'b', 'c', 'd']);
+});
+
+// ---- loose song folders ----
+
+const OD_SONG = 'https://onedrive.live.com/?cid=c5b1&id=C5B1!100#odshare=u!c2hhcmU&folder=1';
+const GD_SONG = 'https://drive.google.com/drive/folders/1SongFolder_-x#songfolder=1';
+const MEGA_SONG = 'https://mega.nz/folder/ntkynI4T#lQqyYxVFap5bs1itkNgvZg/folder/AbCdEfGh';
+
+test('resolveDownloadUrl: loose song folders on OneDrive, Google Drive and MEGA are direct', () => {
+  assert.deepEqual(resolveDownloadUrl(OD_SONG), { url: OD_SONG, direct: true, host: 'onedrive', format: 'folder', needsAsyncResolve: true });
+  assert.deepEqual(resolveDownloadUrl(GD_SONG),
+    { url: GD_SONG, direct: true, host: 'gdrive', fileId: '1SongFolder_-x', format: 'folder', needsAsyncResolve: true });
+  assert.deepEqual(resolveDownloadUrl(MEGA_SONG), { url: MEGA_SONG, direct: true, host: 'mega', format: 'folder', needsAsyncResolve: true });
+  // Plain folders still aren't downloadable.
+  assert.deepEqual(resolveDownloadUrl('https://drive.google.com/drive/folders/1SongFolder_-x').direct, false);
+  assert.equal(resolveDownloadUrl('https://drive.google.com/drive/folders/1SongFolder_-x#songfolder=10').host, 'gdrive-folder');
+  assert.equal(resolveDownloadUrl('https://mega.nz/folder/ntkynI4T#lQqyYxVFap5bs1itkNgvZg').host, 'mega-folder');
+  assert.equal(resolveDownloadUrl('https://1drv.ms/f/s!AkFLx6UquiX2hjqz4g7U9429wHAD').host, 'onedrive-folder');
+  assert.equal(resolveDownloadUrl(OD_SONG.replace('&folder=1', '')).format, undefined); // a folder child file
+  // Catalog entries keep the folder format and the Drive folder id.
+  const { entries } = parseJsonCatalog([{ title: 'S', url: GD_SONG, folder: 'A - S' }, { title: 'O', url: OD_SONG }], src('c'));
+  assert.deepEqual(entries.map((e) => [e.direct, e.host, e.format, e.fileId]), [[true, 'gdrive', 'folder', '1SongFolder_-x'], [true, 'onedrive', 'folder', null]]);
+  applyRelayAvailability(entries, true);
+  assert.deepEqual(entries.map((e) => e.format), ['folder', 'folder']);
+});
+
+const isVideo = (n) => /\.(?:mp4|avi|mkv)$/i.test(n);
+const fileResp = (bytes) => new Response(new Blob([bytes]).stream());
+
+function songFolderFetch(routes) {
+  const calls = [];
+  const fn = async (url, opts = {}) => {
+    calls.push({ url, opts });
+    if (opts.signal?.aborted) throw opts.signal.reason;
+    const route = routes.find(([re]) => re.test(url));
+    if (!route) throw new Error('unexpected fetch ' + url);
+    return route[1](url, opts, calls);
+  };
+  return { fn, calls };
+}
+
+test('downloadOneDriveFolder: walks sub-folders (depth 2), pages, skips videos, reports progress', async () => {
+  resetOneDriveAuthCache();
+  const bytes = { dtx: new Uint8Array(3000).fill(1), ogg: new Uint8Array(200_000).fill(2), wav: new Uint8Array(77).fill(3) };
+  const children = {
+    'C5B1!100': [{ value: [
+      { id: 'f1', name: 'song.dtx', size: 3000, file: {}, '@content.downloadUrl': 'https://dl.od/song.dtx' },
+      { id: 'f2', name: 'bga.mp4', size: 9_000_000, file: {}, '@content.downloadUrl': 'https://dl.od/bga.mp4' },
+    ], '@odata.nextLink': 'https://api.onedrive.com/v1.0/drives/c5b1/items/C5B1!100/children?page=2' },
+    { value: [
+      { id: 'f3', name: '01_LC.ogg', size: 200_000, file: {} }, // no download URL in the listing
+      { id: 'd1', name: 'sub', folder: { childCount: 1 }, parentReference: { driveId: 'c5b1' } },
+    ] }],
+    d1: [{ value: [{ id: 'f4', name: 'k.wav', size: 77, file: {}, '@content.downloadUrl': 'https://dl.od/k.wav' },
+      { id: 'd2', name: 'deep', folder: {} }] }],
+    d2: [{ value: [{ id: 'd3', name: 'deeper', folder: {} }] }],
+  };
+  const { fn, calls } = songFolderFetch([
+    [BADGER, () => Response.json({ token: 'tok' })],
+    [/\/shares\/u!c2hhcmU\/driveItem/, () => Response.json({ id: 'x' })],
+    [/\/children/, (url) => {
+      const id = decodeURIComponent(/items\/([^/]+)\/children/.exec(url)[1]);
+      return Response.json(children[id][/page=2/.test(url) ? 1 : 0]);
+    }],
+    [/\/items\/f3$/, () => Response.json({ '@content.downloadUrl': 'https://dl.od/01_LC.ogg' })],
+    [/^https:\/\/dl\.od\//, (url) => fileResp(bytes[{ 'song.dtx': 'dtx', '01_LC.ogg': 'ogg', 'k.wav': 'wav' }[url.split('/').pop()]])],
+  ]);
+  const progress = [];
+  const out = await downloadOneDriveFolder(OD_SONG, { fetchFn: fn, skip: isVideo, onProgress: (p) => progress.push(p) });
+  assert.deepEqual(out.map((f) => [f.name, f.blob.size]), [['song.dtx', 3000], ['01_LC.ogg', 200_000], ['sub/k.wav', 77]]);
+  assert.deepEqual(out.skipped, [{ name: 'bga.mp4', size: 9_000_000 }]);
+  assert.deepEqual(out.stats, { downloadedBytes: 203_077, fullBytes: 9_203_077, usedRange: false });
+  assert.ok(!calls.some((c) => c.url.includes('bga.mp4'))); // never downloaded
+  assert.ok(!calls.some((c) => c.url.includes('/items/d3/'))); // depth 3 not listed
+  assert.ok(calls.some((c) => c.url.includes('/drives/c5b1/items/C5B1!100/children?$top=1000')));
+  assert.equal(calls.filter((c) => /\/shares\//.test(c.url)).length, 1); // redeemed once
+  const apiCall = calls.find((c) => /\/children/.test(c.url));
+  assert.equal(apiCall.opts.headers.Authorization, 'Badger tok');
+  assert.equal(calls.find((c) => c.url.startsWith('https://dl.od/')).opts.headers, undefined); // pre-authenticated
+  const last = progress.at(-1);
+  assert.deepEqual([last.phase, last.loaded, last.total, last.fullBytes, last.skippedBytes], ['download', 203_077, 203_077, 9_203_077, 9_000_000]);
+  assert.equal(progress[0].loaded, 0);
+});
+
+test('downloadOneDriveFolder: abort, HTTP errors, file cap, bad links', async () => {
+  resetOneDriveAuthCache();
+  const listing = (n) => Response.json({ value: Array.from({ length: n }, (_, i) => ({ id: 'f' + i, name: `${i}.wav`, size: 10, file: {}, '@content.downloadUrl': `https://dl.od/${i}` })) });
+  const ac = new AbortController();
+  const ok = songFolderFetch([
+    [BADGER, () => Response.json({ token: 't' })],
+    [/\/shares\//, () => Response.json({})],
+    [/\/children/, () => listing(8)],
+    [/^https:\/\/dl\.od\//, () => { ac.abort(); return fileResp(new Uint8Array(10)); }],
+  ]);
+  await assert.rejects(downloadOneDriveFolder(OD_SONG, { fetchFn: ok.fn, signal: ac.signal }), (e) => e.name === 'AbortError');
+  assert.ok(ok.calls.filter((c) => c.url.startsWith('https://dl.od/')).length <= 4); // stopped early
+
+  const pre = new AbortController();
+  pre.abort();
+  await assert.rejects(downloadOneDriveFolder(OD_SONG, { fetchFn: ok.fn, signal: pre.signal }), (e) => e.name === 'AbortError');
+
+  resetOneDriveAuthCache();
+  const big = songFolderFetch([[BADGER, () => Response.json({ token: 't' })], [/\/shares\//, () => Response.json({})], [/\/children/, () => listing(251)]]);
+  await assert.rejects(downloadOneDriveFolder(OD_SONG, { fetchFn: big.fn }), /more than 250 files/);
+
+  resetOneDriveAuthCache();
+  const gone = songFolderFetch([
+    [BADGER, () => Response.json({ token: 't' })], [/\/shares\//, () => Response.json({})], [/\/children/, () => listing(2)],
+    [/^https:\/\/dl\.od\//, () => new Response('', { status: 410 })],
+  ]);
+  await assert.rejects(downloadOneDriveFolder(OD_SONG, { fetchFn: gone.fn }), /HTTP 410/);
+
+  resetOneDriveAuthCache();
+  const denied = songFolderFetch([[BADGER, () => Response.json({ token: 't' })], [/\/shares\//, () => new Response('', { status: 403 })]]);
+  await assert.rejects(downloadOneDriveFolder(OD_SONG, { fetchFn: denied.fn }), /OneDrive: HTTP 403/);
+  assert.equal(denied.calls.filter((c) => BADGER.test(c.url)).length, 2); // one token refresh
+
+  await assert.rejects(downloadOneDriveFolder('https://1drv.ms/f/s!abc', { fetchFn: ok.fn }), /song-folder/);
+  resetOneDriveAuthCache();
+});
+
+test('downloadGoogleDriveFolder: v3 listing, pages, sub-folders, skips Docs and videos', async () => {
+  const lists = {
+    ROOT: [{ files: [
+      { id: 'g1', name: 'chart.dtx', size: '1500', mimeType: 'text/plain' },
+      { id: 'g2', name: 'movie.avi', size: '5000000', mimeType: 'video/x-msvideo' },
+      { id: 'doc', name: 'Notes', mimeType: 'application/vnd.google-apps.document' },
+    ], nextPageToken: 'P2' },
+    { files: [
+      { id: 'g3', name: 'bgm.ogg', size: '40000', mimeType: 'audio/ogg' },
+      { id: 'SUB', name: 'snd', mimeType: 'application/vnd.google-apps.folder' },
+    ] }],
+    SUB: [{ files: [{ id: 'g4', name: 'hh.wav', size: '12', mimeType: 'audio/wav' }] }],
+  };
+  const sizes = { g1: 1500, g3: 40000, g4: 12 };
+  const { fn, calls } = songFolderFetch([
+    [/\/drive\/v3\/files\?q=/, (url) => {
+      const q = new URL(url).searchParams;
+      const id = /^'([\w-]+)' in parents and trashed = false$/.exec(q.get('q'))[1];
+      assert.equal(q.get('key'), 'KEY');
+      assert.equal(q.get('supportsAllDrives'), 'true');
+      assert.equal(q.get('fields'), 'nextPageToken,files(id,name,size,mimeType)');
+      return Response.json(lists[id][q.get('pageToken') === 'P2' ? 1 : 0]);
+    }],
+    [/\/drive\/v3\/files\/(\w+)\?alt=media/, (url) => fileResp(new Uint8Array(sizes[/files\/(\w+)\?/.exec(url)[1]]))],
+  ]);
+  const progress = [];
+  const out = await downloadGoogleDriveFolder('https://drive.google.com/drive/folders/ROOT#songfolder=1', 'KEY',
+    { fetchFn: fn, skip: isVideo, onProgress: (p) => progress.push(p) });
+  assert.deepEqual(out.map((f) => [f.name, f.blob.size]), [['chart.dtx', 1500], ['bgm.ogg', 40000], ['snd/hh.wav', 12]]);
+  assert.deepEqual(out.skipped, [{ name: 'movie.avi', size: 5_000_000 }]);
+  assert.equal(out.stats.downloadedBytes, 41_512);
+  assert.ok(!calls.some((c) => /g2|doc/.test(c.url) && /alt=media/.test(c.url)));
+  assert.ok(calls.some((c) => c.url === 'https://www.googleapis.com/drive/v3/files/g1?alt=media&supportsAllDrives=true&key=KEY'));
+  assert.deepEqual([progress.at(-1).loaded, progress.at(-1).total, progress.at(-1).skippedBytes], [41_512, 41_512, 5_000_000]);
+
+  // A bare folder id works too.
+  assert.equal((await downloadGoogleDriveFolder('SUB', 'KEY', { fetchFn: fn })).length, 1);
+});
+
+test('downloadGoogleDriveFolder: key required, error mapping, abort', async () => {
+  await assert.rejects(downloadGoogleDriveFolder('ROOT', ''), (e) => e.code === 'NO_GDRIVE_KEY');
+  await assert.rejects(downloadGoogleDriveFolder("x' or '1", 'KEY'), /Not a Google Drive folder/);
+  const err = (status, body) => songFolderFetch([[/googleapis/, () => Response.json(body, { status })]]).fn;
+  await assert.rejects(downloadGoogleDriveFolder('ROOT', 'KEY', { fetchFn: err(404, {}) }), (e) => e.code === 'GDRIVE_NOT_FOUND' && /folder not found/.test(e.message));
+  await assert.rejects(downloadGoogleDriveFolder('ROOT', 'KEY', { fetchFn: err(403, { error: { message: 'Rate Limit Exceeded' } }) }), (e) => e.code === 'GDRIVE_QUOTA');
+  await assert.rejects(downloadGoogleDriveFolder('ROOT', 'KEY', { fetchFn: err(403, { error: { message: 'Requests from referer are blocked.', status: 'PERMISSION_DENIED' } }) }),
+    (e) => e.code === 'GDRIVE_KEY_REJECTED');
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(downloadGoogleDriveFolder('ROOT', 'KEY', { fetchFn: err(200, { files: [] }), signal: ac.signal }), (e) => e.name === 'AbortError');
+  const empty = await downloadGoogleDriveFolder('ROOT', 'KEY', { fetchFn: err(200, { files: [] }) });
+  assert.deepEqual([empty.length, empty.skipped, empty.stats], [0, [], { downloadedBytes: 0, fullBytes: 0, usedRange: false }]);
 });

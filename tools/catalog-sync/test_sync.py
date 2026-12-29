@@ -315,6 +315,46 @@ class TestDrive(unittest.TestCase):
         self.assertEqual(songs[0]['genre'], 'GITADORA GALAXY WAVE')
 
 
+    def test_loose_song_folders(self):
+        root = ('<html><head><title>Orca DTX - Google Drive</title></head><body>'
+                '<div class="flip-entry"><a href="https://drive.google.com/drive/folders/1SONGAAAAAAAAAAAAAAAAAAAAAAAAAAAA">'
+                '<div class="flip-entry-title">Queen - Bohemian Rhapsody</div></a></div>'
+                '<div class="flip-entry"><a href="https://drive.google.com/drive/folders/1PACKAAAAAAAAAAAAAAAAAAAAAAAAAAAA">'
+                '<div class="flip-entry-title">Packs</div></a></div></body></html>')
+        song = ('<div class="flip-entry"><a href="https://drive.google.com/file/d/1DTXAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/view">'
+                '<div class="flip-entry-title">mstr.DTX</div></a></div>'
+                '<div class="flip-entry"><a href="https://drive.google.com/file/d/1OGGAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/view">'
+                '<div class="flip-entry-title">bgm.ogg</div></a></div>'
+                '<div class="flip-entry"><a href="https://drive.google.com/drive/folders/1BGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">'
+                '<div class="flip-entry-title">bga</div></a></div>')
+        # a chart next to an archive: the archive is the song, not the folder
+        pack = ('<div class="flip-entry"><a href="https://drive.google.com/file/d/1ZIPAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/view">'
+                '<div class="flip-entry-title">A - B.zip</div></a></div>'
+                '<div class="flip-entry"><a href="https://drive.google.com/file/d/1PDTXAAAAAAAAAAAAAAAAAAAAAAAAAAAA/view">'
+                '<div class="flip-entry-title">preview.dtx</div></a></div>')
+        pages = {'ROOT': root, '1SONGAAAAAAAAAAAAAAAAAAAAAAAAAAAA': song, '1PACKAAAAAAAAAAAAAAAAAAAAAAAAAAAA': pack}
+        fetched = []
+
+        def fetch(url):
+            fid = url.split('id=')[1]
+            fetched.append(fid)
+            return pages[fid]
+        source = {'id': 'orca-t', 'name': 'Orca T', 'type': 'gdrive-folder', 'folderId': 'ROOT', 'charter': 'Orca'}
+        songs = finish(sync.walk_drive_folder('ROOT', source, fetch, delay=0), source)
+        self.assertNotIn('1BGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', fetched)  # a song folder's sub-folders aren't walked
+        self.assertEqual([s['title'] for s in songs], ['Bohemian Rhapsody', 'B'])
+        q = songs[0]
+        self.assertEqual(q['url'], 'https://drive.google.com/drive/folders/1SONGAAAAAAAAAAAAAAAAAAAAAAAAAAAA#songfolder=1')
+        self.assertEqual((q['artist'], q['folder'], q['uid']), ('Queen', 'Queen - Bohemian Rhapsody', 'orca-t:1SONGAAAAAAAAAAAAAAAAAAAAAAAAAAAA'))
+        self.assertEqual(q['homepage'], 'https://drive.google.com/drive/folders/1SONGAAAAAAAAAAAAAAAAAAAAAAAAAAAA')
+        self.assertNotIn('filename', q)
+        # The shared root itself is a song folder: named by its <title>.
+        (r,) = finish(sync.walk_drive_folder('S', source, lambda u: '<title>Tito - Song &amp; Co - Google Drive</title>' + song, delay=0), source)
+        self.assertEqual((r['title'], r['artist'], r['folder']), ('Song & Co', 'Tito', 'Tito - Song & Co'))
+        self.assertEqual(sync.parse_drive_folder_title('<title>x</title>'), 'x')
+        self.assertEqual(sync.parse_drive_folder_title(''), '')
+
+
 class TestArchiveOrg(unittest.TestCase):
     def test_metadata(self):
         meta = {'metadata': {'identifier': 'raredtxgda', 'creator': 'djlain'},
@@ -515,6 +555,34 @@ class TestOneDrive(unittest.TestCase):
         (s,) = finish(sync.walk_onedrive(root, 'u!x', source, lambda *_: self.fail('no listing')), source)
         self.assertEqual((s['url'], s['genre'], s['title']), (source['url'], 'OneDrive Pack', 'Pack'))
 
+    def test_song_folders(self):
+        drive = 'c5b1'
+        ref = {'driveId': drive}
+        root = {'id': 'C5B1!1', 'name': 'keiiitttt', 'folder': {'childCount': 4}, 'parentReference': ref}
+        listing = [
+            {'id': 'C5B1!10', 'name': 'Artist - Song', 'size': 4321, 'folder': {'childCount': 5}, 'parentReference': ref},
+            {'id': 'C5B1!11', 'name': 'Empty', 'folder': {'childCount': 0}, 'parentReference': ref},
+            {'id': 'C5B1!12', 'name': 'Pack.zip', 'size': 9, 'file': {}, 'parentReference': ref},
+            {'id': 'C5B1!13', 'name': 'readme.txt', 'file': {}, 'parentReference': ref},
+        ]
+        calls = []
+
+        def children(drive_id, item_id):
+            calls.append(item_id)
+            return listing
+        source = sync._onedrive('od-sf', 'https://1drv.ms/u/s!X', 'keiiitttt', songFolders=True)
+        self.assertTrue(source['songFolders'])
+        self.assertNotIn('songFolders', sync._onedrive('od-x', 'https://1drv.ms/u/s!X', 'C'))
+        songs = finish(sync.walk_onedrive(root, SID, source, children, delay=0), source)
+        self.assertEqual(calls, ['C5B1!1'])  # one listing, song folders not descended
+        self.assertEqual([s['title'] for s in songs], ['Song', 'Pack'])
+        f, z = songs
+        self.assertEqual(f['url'], f'https://onedrive.live.com/?cid={drive}&id=C5B1!10#odshare={SID}&folder=1')
+        self.assertEqual((f['artist'], f['folder'], f['uid'], f['size'], f['homepage']),
+                         ('Artist', 'Artist - Song', 'od-sf:C5B1!10', 4321, 'https://1drv.ms/u/s!X'))
+        self.assertEqual(z['url'], f'https://onedrive.live.com/?cid={drive}&id=C5B1!12#odshare={SID}')
+        self.assertTrue(src('keiiitttt-od')['songFolders'])
+
     def test_page_links(self):
         page = ('<a href="https://1drv.ms/f/s!AAA">DrumMania V6</a> <a href="https://1drv.ms/f/s!BBB"><b>GITADORA</b> '
                 'HIGH-VOLTAGE</a> <a href="https://1drv.ms/u/s!CCC">DTX Template</a> '
@@ -640,6 +708,33 @@ class TestMega(unittest.TestCase):
         self.assertEqual((r['title'], r['artist'], r['filename']), ('曲名', '緑茶', '001. 緑茶 - 曲名.rar'))
         self.assertEqual((r['genre'], r['comment']), ('GITADORA', 'DTXFiles.GITADORA / Deep'))
         self.assertEqual(r['homepage'], source['url'])
+
+    def test_loose_song_folders(self):
+        nodes = MEGA_NODES + [
+            mega_node('SONG0000', 'SUB00000', 'Artist - Loose Song', ts=1650000000),
+            mega_node('FILE0010', 'SONG0000', 'mas.dtx', 3000),
+            mega_node('FILE0011', 'SONG0000', 'bgm.ogg', 400000),
+            mega_node('FILE0012', 'SONG0000', 'bga.mp4', 9000000),
+            mega_node('INNER000', 'SONG0000', 'Inner'),  # a sub-folder with its own chart: part of the song
+            mega_node('FILE0013', 'INNER000', 'alt.dtx', 5),
+            mega_node('MIXED000', 'ROOT0000', 'Mixed'),  # chart next to an archive: not a song folder
+            mega_node('FILE0014', 'MIXED000', 'x.dtx', 5),
+            mega_node('FILE0015', 'MIXED000', 'Band - Packed.zip', 50),
+        ]
+        source = {'id': 'mega-t', 'name': 'T', 'type': 'mega-folder', 'charter': 'C',
+                  'url': f'https://mega.nz/folder/FOLDERID#{FOLDER_KEY_B64}'}
+        songs = finish(sync.parse_mega_folder_nodes(nodes, 'FOLDERID', FOLDER_KEY_B64, source), source)
+        by_id = {s['uid'].split(':', 1)[1]: s for s in songs}
+        self.assertEqual(sorted(by_id), ['FILE0001', 'FILE0002', 'FILE0015', 'SONG0000'])
+        f = by_id['SONG0000']
+        self.assertEqual(f['url'], f'https://mega.nz/folder/FOLDERID#{FOLDER_KEY_B64}/folder/SONG0000')
+        self.assertEqual((f['title'], f['artist'], f['folder']), ('Loose Song', 'Artist', 'Artist - Loose Song'))
+        self.assertEqual((f['genre'], f['comment'], f['size'], f['addedAt']), ('GITADORA', 'DTXFiles.GITADORA', 403000, 1650000000000))
+        self.assertNotIn('filename', f)
+        # The shared root holding loose charts is itself a song folder.
+        root_only = [mega_node('ROOT0000', 'OWNER000', 'Solo - Root Song'), mega_node('FILE0020', 'ROOT0000', 'set.def', 1)]
+        (r,) = sync.parse_mega_folder_nodes(root_only, 'FOLDERID', FOLDER_KEY_B64, source)
+        self.assertEqual((r['title'], r['url']), ('Root Song', f'https://mega.nz/folder/FOLDERID#{FOLDER_KEY_B64}/folder/ROOT0000'))
 
     def test_fetch_errors(self):
         source = src('mega-chronon')
@@ -875,6 +970,11 @@ class TestBrowserParser(unittest.TestCase):
                             'filename': 'A - MF.zip'}, mf),
             *[sync.make_song(f, src('djlain-1')) for f in sync.parse_archive_metadata(
                 {'metadata': {'identifier': 'raredtxgda'}, 'files': [{'name': 'C/A - IA.zip'}]}, src('djlain-1'))],
+            sync.make_song(sync.drive_song_folder('1SONGAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'A - GD Folder', [], src('orca-1')), src('orca-1')),
+            sync.make_song({'id': 'C5B1!10', 'title': 'OD Folder', 'folder': 'A - OD Folder',
+                            'url': f'https://onedrive.live.com/?cid=c5b1&id=C5B1!10#odshare={SID}&folder=1'}, src('keiiitttt-od')),
+            sync.make_song({'id': 'SONG0000', 'title': 'MEGA Folder',
+                            'url': f'https://mega.nz/folder/FOLDERID#{FOLDER_KEY_B64}/folder/SONG0000'}, mega_src),
         ]
         cat = {'version': 1, 'name': 'x', 'generatedAt': 'now', 'sourceStatus': [{'id': 'furukon', 'ok': True}],
                'songs': songs}
@@ -886,7 +986,14 @@ class TestBrowserParser(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         r, relayed = json.loads(res.stdout)
         self.assertEqual(r['kind'], 'songs')
-        z, rar, od_zip, od_rar, od_pack, hapa_a, hapa_b, jr_a, jr_b, mega_zip, mega_rar, mf_e, ia = r['entries']
+        z, rar, od_zip, od_rar, od_pack, hapa_a, hapa_b, jr_a, jr_b, mega_zip, mega_rar, mf_e, ia, gdf, odf, mgf = r['entries']
+        # Loose song folders download file by file in the browser.
+        for e, host in ((gdf, 'gdrive'), (odf, 'onedrive'), (mgf, 'mega')):
+            self.assertEqual((e['direct'], e['host'], e['format'], e['needsRelay']), (True, host, 'folder', False), e['title'])
+            self.assertEqual(e['downloadUrl'], e['url'])
+        self.assertEqual((gdf['fileId'], gdf['folder'], gdf['title'], gdf['artist']),
+                         ('1SONGAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'A - GD Folder', 'GD Folder', 'A'))
+        self.assertEqual(odf['uid'], 'community:keiiitttt-od:C5B1!10')
         for e in (od_zip, od_pack):
             self.assertEqual((e['direct'], e['host']), (True, 'onedrive'), e['title'])
             self.assertEqual(e['downloadUrl'], e['url'])  # resolved at download time

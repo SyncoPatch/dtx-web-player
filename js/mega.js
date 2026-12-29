@@ -5,6 +5,10 @@
 // archive.js extractRemoteArchive can read MEGA files like any other URL.
 // Web Crypto only (globalThis.crypto.subtle): runs in browsers and Node 22.
 
+import {
+  MAX_FOLDER_FILES, FOLDER_MAX_DEPTH, throwIfAborted, tooManyFilesError, downloadFolderFiles,
+} from './folderdl.js';
+
 const API = 'https://g.api.mega.co.nz/cs';
 const FOLDER_TTL = 15 * 60 * 1000;
 const STREAM_CHUNK = 4 * 1024 * 1024;
@@ -16,6 +20,7 @@ const ZERO_IV = new Uint8Array(16);
 
 // A MEGA link -> { kind: 'file', fileId, keyStr }
 //              | { kind: 'folder-file', folderId, folderKeyStr, fileHandle }
+//              | { kind: 'folder-dir', folderId, folderKeyStr, dirHandle }
 //              | { kind: 'folder', folderId, folderKeyStr } | null.
 export function parseMegaUrl(rawUrl) {
   let u;
@@ -31,9 +36,10 @@ export function parseMegaUrl(rawUrl) {
     return { kind: 'file', fileId: m[1], keyStr: hash };
   }
   if ((m = new RegExp(`^/folder/(${ID})/?$`).exec(path))) {
-    const h = new RegExp(`^(${ID})(?:/file/(${ID}))?(?:/.*)?$`).exec(hash);
+    const h = new RegExp(`^(${ID})(?:/(file|folder)/(${ID}))?(?:/.*)?$`).exec(hash);
     if (!h) return null;
-    if (h[2]) return { kind: 'folder-file', folderId: m[1], folderKeyStr: h[1], fileHandle: h[2] };
+    if (h[2] === 'file') return { kind: 'folder-file', folderId: m[1], folderKeyStr: h[1], fileHandle: h[3] };
+    if (h[2] === 'folder') return { kind: 'folder-dir', folderId: m[1], folderKeyStr: h[1], dirHandle: h[3] };
     return { kind: 'folder', folderId: m[1], folderKeyStr: h[1] };
   }
   if (path === '/' || path === '') {
@@ -258,7 +264,7 @@ function keyBytes(str) {
 export async function resolveMegaDownload(rawUrl, { fetchFn = fetch, signal = null } = {}) {
   const link = parseMegaUrl(rawUrl);
   if (!link) throw new Error('Not a MEGA link');
-  if (link.kind === 'folder') throw new Error('This MEGA link is a folder, not a single file');
+  if (link.kind === 'folder' || link.kind === 'folder-dir') throw new Error('This MEGA link is a folder, not a single file');
 
   let aesKey, nonce, attrB64, g;
   if (link.kind === 'file') {
@@ -289,4 +295,66 @@ export async function resolveMegaDownload(rawUrl, { fetchFn = fetch, signal = nu
   if (attrB64) name = String((await decryptMegaAttr(attrB64, aesKey))?.n || '');
 
   return { url: cdnUrl, name, size, fetchFn: makeDecryptFetch({ cdnUrl, size, aesKey, nonce, fetchFn, signal }) };
+}
+
+// A node's decrypted { aesKey, nonce?, name }, or null if undecryptable.
+async function decryptFolderNode(node, folderKey, folderId) {
+  const enc = nodeEncKey(node.k, folderId);
+  if (!enc) return null;
+  try {
+    const k = await aesEcbDecryptRaw(folderKey, base64UrlToBytes(enc));
+    const { aesKey, nonce } = node.t === 0 ? unpackFileKey(k) : { aesKey: k, nonce: null };
+    const name = String((await decryptMegaAttr(node.a, aesKey))?.n || '');
+    return name ? { aesKey, nonce, name } : null;
+  } catch {
+    return null;
+  }
+}
+
+// A loose song folder inside a shared MEGA folder
+// (mega.nz/folder/<id>#<key>/folder/<dirHandle>) -> extractRemoteZip-style
+// [{ name, blob }] (.skipped, .stats). Uses the cached folder listing,
+// decrypts the sub-tree (to FOLDER_MAX_DEPTH), asks for CDN URLs only for
+// files that aren't skipped, and decrypts them as they stream, 3 at a time.
+export async function downloadMegaFolder(rawUrl, { skip = null, onProgress = null, signal = null, fetchFn = fetch } = {}) {
+  const link = parseMegaUrl(rawUrl);
+  if (link?.kind !== 'folder-dir') throw new Error('Not a MEGA song-folder link');
+  const folderKey = keyBytes(link.folderKeyStr);
+  if (folderKey.length !== 16) throw new Error('MEGA folder link has no valid decryption key');
+  throwIfAborted(signal);
+
+  const nodes = await folderNodes(fetchFn, link.folderId, signal);
+  if (!nodes.some((n) => n?.h === link.dirHandle && n.t === 1)) throw megaError(-9);
+  const byParent = new Map();
+  for (const n of nodes) {
+    if (!n?.h || (n.t !== 0 && n.t !== 1)) continue;
+    if (!byParent.has(n.p)) byParent.set(n.p, []);
+    byParent.get(n.p).push(n);
+  }
+
+  const files = [];
+  const walk = async (handle, prefix, depth) => {
+    const subs = [];
+    for (const n of byParent.get(handle) || []) {
+      const d = await decryptFolderNode(n, folderKey, link.folderId);
+      if (!d) continue;
+      if (n.t === 1) { subs.push([n, d]); continue; }
+      files.push({ relPath: prefix + d.name, size: Number(n.s) || 0, h: n.h, aesKey: d.aesKey, nonce: d.nonce });
+      if (files.length > MAX_FOLDER_FILES) throw tooManyFilesError();
+    }
+    if (depth >= FOLDER_MAX_DEPTH) return;
+    for (const [n, d] of subs) await walk(n.h, `${prefix}${d.name}/`, depth + 1);
+  };
+  await walk(link.dirHandle, '', 0);
+
+  return downloadFolderFiles(files, {
+    skip, onProgress, signal, concurrency: 3,
+    fetchFile: async (f, sig) => {
+      const g = await megaApi(fetchFn, `id=2&n=${encodeURIComponent(link.folderId)}`, { a: 'g', g: 1, ssl: 2, n: f.h }, sig);
+      const cdnUrl = typeof g.g === 'string' ? g.g : Array.isArray(g.g) ? g.g[0] : '';
+      if (!cdnUrl) throw new Error(`MEGA did not return a download URL for ${f.relPath}`);
+      const size = Number(g.s) || f.size;
+      return makeDecryptFetch({ cdnUrl, size, aesKey: f.aesKey, nonce: f.nonce, fetchFn, signal: sig })(cdnUrl, { signal: sig });
+    },
+  });
 }
