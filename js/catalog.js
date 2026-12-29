@@ -13,8 +13,9 @@
 //   folder (song folder name as listed, else the file name without extension)
 // }
 
-import { normalizeForSearch, searchTerms, matchTerms, normLevel } from './library.js';
+import { normalizeForSearch, normLevel } from './library.js';
 import { parseMegaUrl } from './mega.js';
+import { createSearchEngine } from './search.js';
 import {
   MAX_FOLDER_FILES, FOLDER_MAX_DEPTH, throwIfAborted, tooManyFilesError, downloadFolderFiles,
 } from './folderdl.js';
@@ -685,6 +686,7 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
     levels,
     level: norm.length ? Math.max(...norm) : null,
     genre: String(f.genre ?? '').trim(),
+    album: String(f.album ?? '').trim(),
     comment: String(f.comment ?? '').trim(),
     url: url || null,
     downloadUrl: dl.url,
@@ -960,6 +962,7 @@ function jsonSong(s, defaults = {}) {
     bpm: s.bpm,
     levels: jsonLevels(s.levels ?? s.level ?? s.dlevel),
     genre: s.genre,
+    album: s.album,
     comment: s.comment ?? s.note ?? s.description,
     url: s.url || s.download || s.downloadUrl || s.dl,
     filename: s.filename || s.file,
@@ -1177,16 +1180,6 @@ export function isEntryInstalled(entry, matcher) {
   return matcher.titlesNoArtist.has(t);
 }
 
-const haystacks = new WeakMap();
-function entryHaystack(e) {
-  let h = haystacks.get(e);
-  if (h == null) {
-    h = normalizeForSearch([e.title, e.artist, e.charter, e.genre, e.comment, e.sourceName].filter(Boolean).join('\n'));
-    haystacks.set(e, h);
-  }
-  return h;
-}
-
 const optNum = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 
 const CATALOG_SORTS = {
@@ -1197,13 +1190,43 @@ const CATALOG_SORTS = {
   level: (a, b) => (b.level ?? -1) - (a.level ?? -1) || coll.compare(a.title, b.title),
 };
 
+// Backfill album / artist / genre from catalog/search-index.json (keyed by entry uid).
+// Never overwrites a value the source itself listed.
+export function applySearchIndex(entries, searchIndex) {
+  const songs = searchIndex?.songs;
+  if (!songs) return entries;
+  for (const e of entries || []) {
+    const si = songs[e.uid];
+    if (!si) continue;
+    if (!e.album && si.ab) e.album = String(si.ab).trim();
+    if (!e.artist && si.ar) { e.artist = String(si.ar).trim(); e.artistInferred = true; }
+    if (!e.genre && si.gn) { e.genre = String(si.gn).trim(); e.genreInferred = true; }
+  }
+  return entries;
+}
+
+let defaultSearchEngine = null;
+
 // opts: { query, sourceId, charter, levelMin, levelMax (0–10 scale),
-//         status: '' | 'new' | 'installed', directOnly, sort }
-export function filterCatalog(entries, opts = {}, matcher = null) {
-  const terms = searchTerms(opts.query || '');
+//         status: '' | 'new' | 'installed', directOnly,
+//         sort: 'newest' | 'title' | 'artist' | 'charter' | 'level' | 'relevance',
+//         autoRelevance (default true: a query ranks by score unless an explicit non-newest sort),
+//         hints: Map<uid, matchHint> filled for hits matched on a non-visible field }
+// engine: a createSearchEngine() instance (aliases / readings / search index loaded); a bare
+// module-level engine is used when omitted.
+export function filterCatalog(entries, opts = {}, matcher = null, engine = null) {
+  const query = String(opts.query ?? '').trim();
+  let eng = null, pq = null;
+  if (query) {
+    eng = engine || (defaultSearchEngine ||= createSearchEngine());
+    pq = eng.parseQuery(query);
+    if (!pq.terms.length) pq = null;
+  }
+  const hints = opts.hints instanceof Map ? opts.hints : null;
   const charter = opts.charter ? charterKey(opts.charter) : null;
   const lo = optNum(opts.levelMin), hi = optNum(opts.levelMax);
   const out = [];
+  const scores = new Map();
   for (const e of entries || []) {
     if (opts.sourceId && e.sourceId !== opts.sourceId) continue;
     if (charter && charterKey(e.charter) !== charter) continue;
@@ -1212,12 +1235,21 @@ export function filterCatalog(entries, opts = {}, matcher = null) {
       const lv = Object.values(e.levels || {}).map(normLevel);
       if (!lv.some((l) => l >= (lo ?? -Infinity) && l <= (hi ?? Infinity))) continue;
     }
-    if (terms.length && !matchTerms(entryHaystack(e), terms)) continue;
     if (opts.status === 'new' && isEntryInstalled(e, matcher)) continue;
     if (opts.status === 'installed' && !isEntryInstalled(e, matcher)) continue;
+    if (pq) {
+      const { score, matchHint } = eng.scoreEntry(e, pq, 'catalog');
+      if (!(score > 0)) continue;
+      scores.set(e, score);
+      if (hints && matchHint) hints.set(e.uid, matchHint);
+    }
     out.push(e);
   }
-  return out.sort(CATALOG_SORTS[opts.sort] || CATALOG_SORTS.newest);
+  const base = opts.sort === 'relevance' ? CATALOG_SORTS.newest : (CATALOG_SORTS[opts.sort] || CATALOG_SORTS.newest);
+  const byScore = pq && (opts.sort === 'relevance'
+    || (opts.autoRelevance !== false && (!opts.sort || opts.sort === 'newest')));
+  if (byScore) return out.sort((a, b) => scores.get(b) - scores.get(a) || base(a, b));
+  return out.sort(base);
 }
 
 // ---- download queue ----

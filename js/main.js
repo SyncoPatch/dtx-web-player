@@ -12,14 +12,15 @@ import {
 } from './db.js';
 import {
   normPath, dirname, basename, makeResolver, scanTree,
-  searchTerms, matchTerms, songHaystack, boxPathOf, descendantIds, passesFilters, SORTS,
+  searchTerms, matchTerms, boxPathOf, descendantIds, passesFilters, SORTS,
   writeBoxDef, encodeShiftJIS, AUDIO_EXTS, normalizeForSearch, normLevel,
 } from './library.js';
 import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
-  applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder,
+  applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex,
 } from './catalog.js';
+import { createSearchEngine } from './search.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
 import { Skin, collectSkinFiles } from './skin.js';
 import { isGuitarProFile, convertGuitarPro } from './gp.js'; // alphaTab itself loads lazily
@@ -31,6 +32,74 @@ import { SoundBank } from './audio.js';
 import { ROLES, listModels, removeModel, installFromFiles, installFromUrl, opfsAvailable } from './models.js';
 
 const $ = (id) => document.getElementById(id);
+
+// ---- multilingual search (aliases, CJK readings, catalog search index) ----
+// One engine for catalog and library. Dictionaries load lazily, once each, in
+// the background; a query that is open when one arrives is repainted.
+const searchEngine = createSearchEngine();
+let catSearchIndex = null;     // catalog/search-index.json, once loaded
+const searchDataLoads = new Map();
+
+function repaintOpenSearch() {
+  // Only runs after a fetch settles, so the catalog bindings below are initialised.
+  if (catalogVisible() && $('cat-search').value.trim()) paintCatalog();
+  if ($('lib-search').value.trim()) paintLibrary();
+}
+
+function loadSearchData(key, url, apply) {
+  if (!searchDataLoads.has(key)) {
+    searchDataLoads.set(key, (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        apply(await res.json());
+        repaintOpenSearch();
+      } catch (err) {
+        console.warn('search data load failed', url, err);
+        searchDataLoads.delete(key); // allow a later retry
+      }
+    })());
+  }
+  return searchDataLoads.get(key);
+}
+
+const loadAliasesData = () => loadSearchData('aliases', './js/data/aliases.json', (d) => searchEngine.setAliases(d));
+const loadCjkReadings = () => loadSearchData('cjk', './js/data/cjk-readings.json', (d) => searchEngine.setCjkReadings(d));
+const loadSearchDictionaries = () => { loadAliasesData(); loadCjkReadings(); };
+
+function useCatalogSearchIndex(data) {
+  catSearchIndex = data;
+  searchEngine.setSearchIndex(data);
+  applySearchIndex(catEntries, data);
+  fillCatSelects();
+  if (catalogVisible()) paintCatalog();
+}
+
+let catSearchIndexLoading = null;
+function loadCatalogSearchIndex(forceRefresh = false) {
+  if (catSearchIndexLoading) return catSearchIndexLoading;
+  if (catSearchIndex && !forceRefresh) return Promise.resolve();
+  catSearchIndexLoading = (async () => {
+    try {
+      if (!forceRefresh && !catSearchIndex) {
+        const c = await getCatalogCache('search-index').catch(() => null);
+        if (c?.data?.songs) useCatalogSearchIndex(c.data);
+      }
+      const res = await fetch('./catalog/search-index.json', { cache: forceRefresh ? 'no-cache' : 'default' });
+      if (res.status === 404) return; // not generated yet
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data || typeof data !== 'object' || !data.songs) return;
+      putCatalogCache('search-index', { fetchedAt: Date.now(), data }).catch((err) => console.warn('search index cache write failed', err));
+      useCatalogSearchIndex(data);
+    } catch (err) {
+      console.warn('catalog search index load failed', err);
+    } finally {
+      catSearchIndexLoading = null;
+    }
+  })();
+  return catSearchIndexLoading;
+}
 
 // crypto.randomUUID exists only in secure contexts (HTTPS, localhost); a LAN
 // dev server (http://192.168.…) on iPad lacks it. getRandomValues works anywhere.
@@ -252,10 +321,10 @@ const readText = async (blob) => decodeText(await blob.arrayBuffer());
 // re-importing an updated library adds only what's new.
 // Returns { imported, duplicates, failed: [{ title, error }], boxes, stopped }.
 // opts: targetBoxId (box to import into instead of the open one; null = top
-// level), catalogUid / catalogUrl / charter (stored on the song record so the
+// level), catalogUid / catalogUrl / charter / album (stored on the song record so the
 // catalog sees it as installed), silent (no overlay: the background queue).
 async function importTree(fallbackTitle, entries, opts = {}) {
-  const { targetBoxId = undefined, catalogUid = null, catalogUrl = null, charter = null, silent = false } = opts;
+  const { targetBoxId = undefined, catalogUid = null, catalogUrl = null, charter = null, album = '', silent = false } = opts;
   if (!silent) showOverlay('Reading charts…');
   const { boxes, songs } = await scanTree(entries, readText);
   if (!songs.length) throw new Error('No .dtx files found in the import.');
@@ -307,6 +376,7 @@ async function importTree(fallbackTitle, entries, opts = {}) {
     };
     if (catalogUid || catalogUrl) song.catalog = { uid: catalogUid, url: catalogUrl };
     if (charter) song.charter = charter;
+    if (album) song.album = album;
     try {
       await storeSong(song, sc.files);
       have.add(key);
@@ -602,7 +672,8 @@ const LIB_BOX_KEY = 'dtx-library-box';
 const LIB_PAGE = 200;
 let libSongs = [];       // every song record, as last read
 let libBoxes = [];       // the box tree
-let libHay = new Map();  // song id -> normalised search text
+let libSearchItems = new Map(); // song id -> song + boxPath, as the search engine reads it (cached by identity)
+let libMatchHints = new Map();  // song id -> why a search hit matched (hidden field)
 let curBox = null;       // id of the open box, null = top level
 try { curBox = localStorage.getItem(LIB_BOX_KEY) || null; } catch { /* storage blocked */ }
 let libShown = LIB_PAGE; // result cards shown while searching
@@ -642,10 +713,10 @@ async function renderSongList() {
   libSongs = songs;
   libBoxes = boxes;
   const paths = new Map();
-  libHay = new Map(songs.map((s) => {
+  libSearchItems = new Map(songs.map((s) => {
     const b = songBox(s);
-    if (!paths.has(b)) paths.set(b, boxPathOf(boxes, b));
-    return [s.id, songHaystack(s, paths.get(b))];
+    if (!paths.has(b)) paths.set(b, boxPathOf(boxes, b).map((x) => ({ title: x.title, genre: x.genre })));
+    return [s.id, { ...s, boxPath: paths.get(b) }];
   }));
   paintLibrary();
   catalogLibraryChanged();
@@ -669,9 +740,12 @@ const filtersActive = (f) => f.levelMin != null || f.levelMax != null || f.bpmMi
 function paintLibrary() {
   const box = libraryBox();
   if (curBox && !box) curBox = null;
-  const terms = searchTerms($('lib-search').value);
+  const query = $('lib-search').value.trim();
+  const pq = query ? searchEngine.parseQuery(query) : null;
+  const hasQuery = !!pq?.terms.length;
   const filters = libFilters();
-  const searching = terms.length > 0 || filtersActive(filters);
+  const searching = hasQuery || filtersActive(filters);
+  libMatchHints = new Map();
   $('btn-clear-filters').hidden = !filtersActive(filters);
   paintCrumbs(box, searching);
   const sort = SORTS[settings.libSort] || SORTS.title;
@@ -680,9 +754,18 @@ function paintLibrary() {
   const items = [];
   if (searching) {
     const scope = $('lib-scope').value === 'box' && box ? descendantIds(libBoxes, box) : null;
-    const hits = libSongs.filter((s) => (!scope || scope.has(songBox(s)))
-      && (!terms.length || matchTerms(libHay.get(s.id) || '', terms))
-      && passesFilters(s, filters)).sort(sort);
+    let hits = libSongs.filter((s) => (!scope || scope.has(songBox(s))) && passesFilters(s, filters));
+    if (hasQuery) {
+      loadSearchDictionaries();
+      const scores = new Map();
+      hits = hits.filter((s) => {
+        const { score, matchHint } = searchEngine.scoreEntry(libSearchItems.get(s.id) || s, pq, 'library');
+        if (!(score > 0)) return false;
+        scores.set(s, score);
+        if (matchHint) libMatchHints.set(s.id, matchHint);
+        return true;
+      }).sort((a, b) => scores.get(b) - scores.get(a) || sort(a, b));
+    } else hits.sort(sort);
     for (const s of hits.slice(0, libShown)) items.push(safeCard(() => songCard(s, { pathChip: true }), s));
     if (!hits.length) items.push(libNote('lib-empty', 'No songs match.'));
     if (hits.length > libShown) {
@@ -707,6 +790,14 @@ function paintLibrary() {
     }
   }
   el.songList.replaceChildren(...items);
+}
+
+function matchHintBadge(hint) {
+  const b = document.createElement('span');
+  b.className = 'cat-match-hint';
+  b.textContent = `↳ ${hint}`;
+  b.title = `Matched ${hint}`;
+  return b;
 }
 
 function libNote(cls, text) {
@@ -885,6 +976,8 @@ function songCard(song, { pathChip = false } = {}) {
     chip.onclick = () => { clearSearch(); enterBox(songBox(song)); };
     li.append(chip);
   }
+  const hint = pathChip ? libMatchHints.get(song.id) : null;
+  if (hint) li.append(matchHintBadge(hint));
 
   const info = document.createElement('div');
   info.className = 'song-info';
@@ -3509,6 +3602,7 @@ function refreshSource(s) {
 // Refresh sources with no cache or a cache older than a day (all with force).
 // Primary indexes go first: whether they have songs decides the fallbacks.
 async function autoRefreshCatalog(force = false) {
+  loadCatalogSearchIndex(force);
   const stale = (s) => {
     const d = catData.get(s.id);
     return force || !d || d.missing || !d.fetchedAt || Date.now() - d.fetchedAt > CAT_MAX_AGE;
@@ -3562,6 +3656,7 @@ function rebuildCatalog() {
     if (d.relay !== hasRelay) { applyRelayAvailability(d.entries, hasRelay); d.relay = hasRelay; }
   }
   catEntries = mergeCatalogEntries(catActive().map((s) => catData.get(s.id)?.entries || []));
+  if (catSearchIndex) applySearchIndex(catEntries, catSearchIndex);
   catByUid = new Map(catEntries.map((e) => [e.uid, e]));
   for (const uid of catSel) if (!catByUid.has(uid)) catSel.delete(uid);
   fillCatSelects();
@@ -3634,8 +3729,11 @@ function catEmptyText() {
   return 'No songs match.';
 }
 
+let catMatchHints = new Map(); // uid -> why a search hit matched (hidden field)
+
 function paintCatalog() {
-  catFiltered = filterCatalog(catEntries, catOpts(), catMatcher);
+  catMatchHints = new Map();
+  catFiltered = filterCatalog(catEntries, { ...catOpts(), hints: catMatchHints }, catMatcher, searchEngine);
   catCards.clear();
   const list = $('cat-list');
   list.replaceChildren();
@@ -3775,8 +3873,11 @@ function catCard(e) {
     pill.onclick = () => setCharterFilter(e.charter);
     sub.append(pill);
   }
+  const hint = catMatchHints.get(e.uid);
+  if (hint) sub.append(matchHintBadge(hint));
   main.append(sub);
-  const metaText = [e.bpm ? `BPM ${fmtBpm(e.bpm)}` : '', e.genre, e.comment, e.size ? fmtSize(e.size) : ''].filter(Boolean).join(' · ');
+  const album = e.album && e.album !== e.title && e.album !== e.genre ? e.album : '';
+  const metaText = [e.bpm ? `BPM ${fmtBpm(e.bpm)}` : '', album, e.genre, e.comment, e.size ? fmtSize(e.size) : ''].filter(Boolean).join(' · ');
   if (metaText) {
     const meta = document.createElement('div');
     meta.className = 'cat-meta';
@@ -3999,7 +4100,7 @@ async function runCatalogDownload(entry, { signal, onProgress }) {
   if (dest.mode === 'charter') box = await ensureAutoBox(entry.charter || 'Unknown charter', box);
   else if (dest.mode === 'source') box = await ensureAutoBox(entry.sourceName || 'Catalog', box);
   const r = await importTree(entry.title || entry.folder || 'Download', files.map((f) => ({ path: f.name, blob: f.blob })), {
-    targetBoxId: box, catalogUid: entry.uid, catalogUrl: entry.url, charter: entry.charter || null, silent: true,
+    targetBoxId: box, catalogUid: entry.uid, catalogUrl: entry.url, charter: entry.charter || null, album: entry.album || '', silent: true,
   });
   if (r.imported || r.boxes) scheduleLibraryRefresh();
   if (r.stopped || (!r.imported && !r.duplicates)) {
@@ -4123,6 +4224,8 @@ async function openCatalog() {
   paintCatalog();
   paintCatStatus();
   paintQueue();
+  loadSearchDictionaries();
+  loadCatalogSearchIndex();
   await readCatalogCaches(); // cached lists show at once …
   rebuildCatalog();
   autoRefreshCatalog();      // … then stale ones refresh in the background
@@ -4155,7 +4258,7 @@ for (const id of ['cat-source', 'cat-charter', 'cat-lvl-min', 'cat-lvl-max', 'ca
   $(id).addEventListener('input', catRepaint);
 }
 $('cat-direct-flt').value = catPrefs.direct === 'all' ? 'all' : 'direct';
-$('cat-sort').value = ['newest', 'title', 'artist', 'charter', 'level'].includes(catPrefs.sort) ? catPrefs.sort : 'newest';
+$('cat-sort').value = ['newest', 'relevance', 'title', 'artist', 'charter', 'level'].includes(catPrefs.sort) ? catPrefs.sort : 'newest';
 $('cat-dest').value = ['current', 'charter', 'source'].includes(catPrefs.dest) ? catPrefs.dest : 'current';
 for (const [id, key] of [['cat-direct-flt', 'direct'], ['cat-sort', 'sort'], ['cat-dest', 'dest']]) {
   $(id).addEventListener('change', () => { catPrefs[key] = $(id).value; saveCatPrefs(); });

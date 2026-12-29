@@ -1,0 +1,921 @@
+#!/usr/bin/env python3
+"""Build catalog/search-index.json: extra search data for the Community Index.
+
+It reads community.json (written by sync.py) and writes the compact
+`searchIndex` that js/search.js reads:
+
+  { version: 1, generatedAt,
+    artists: { <foldedArtist>: { al, rm, py, jy } },
+    songs:   { <uid>: { ab, ar, gn, al, rm, py, jy } } }
+
+Passes:
+  1. Cross-catalog backfill: a song without an artist / a real genre takes it
+     from other songs with the same title (only when the match is unambiguous).
+  2. Readings: Japanese romaji (rm), Mandarin pinyin (py), Cantonese Jyutping (jy)
+     for titles and artists. Uses pykakasi / fugashi(+unidic-lite) / pypinyin
+     when installed, else js/data/cjk-readings.json + a built-in kana table.
+  3. Curated aliases (js/data/aliases.json) and metadata already in the catalog
+     (Jumprocks RomanTitle folders, 「franchise」 names in comments).
+  4. External lookups, cached in enrich-cache.json: MusicBrainz artist aliases
+     and iTunes Search album / genre / localized names. Cached results are
+     always applied; at most --max-lookups requests are made per run.
+
+Standard library only (Python 3.10+); the NLP packages are optional.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+
+UA = 'DTXPlayerWeb/1.0 (+https://github.com/SyncoPatch/dtx-web-player)'
+MB_URL = 'https://musicbrainz.org/ws/2/artist'
+ITUNES_URL = 'https://itunes.apple.com/search'
+MB_DELAY = 1.1          # MusicBrainz asks for at most 1 request / second
+ITUNES_DELAY = 3.0      # iTunes Search allows roughly 20 requests / minute
+MAX_FAILS = 3           # consecutive errors before a service is skipped for this run
+NEG_TTL = 90 * 86400    # retry a cached miss after 90 days
+POS_TTL = 365 * 86400   # refresh a cached hit after a year (it is still applied meanwhile)
+DOMINANT = 0.75
+MAX_AL = 12
+
+# ---------------------------------------------------------------------------
+# Text folding (mirrors foldText / keyOf in js/phonetics.js + js/search.js)
+
+_APOS = re.compile(r"['’`]")
+_DIACRITICS = re.compile('[̀-ͯ]')
+_HAN = '⺀-⿕々〇〡-〩〸-〻㐀-䶿一-鿿豈-﫿\U00020000-\U0003FFFF'
+RE_HAN = re.compile(f'[{_HAN}]')
+RE_HAN_RUN = re.compile(f'[{_HAN}]+')
+RE_KANA = re.compile('[぀-ヿ]')
+RE_KANA_CH = re.compile('[぀-ゟー]')
+RE_HANGUL = re.compile('[가-힣]')
+RE_CJK_CH = re.compile(f'[{_HAN}぀-ヿ가-힣]')
+RE_ASCII_WORD = re.compile(r'^[a-z0-9]+$')
+
+
+def _s(v):
+    return '' if v is None else str(v).strip()
+
+
+def to_hiragana(s):
+    return ''.join(chr(ord(c) - 0x60) if 'ァ' <= c <= 'ヶ' else c for c in s)
+
+
+def fold_text(s, t2s=None):
+    """NFKC, lowercase, no Latin diacritics, katakana -> hiragana, optional T->S,
+    everything except letters / digits / marks -> single spaces."""
+    if s is None:
+        return ''
+    t = unicodedata.normalize('NFKC', str(s)).lower()
+    t = unicodedata.normalize('NFC', _DIACRITICS.sub('', unicodedata.normalize('NFD', t)))
+    t = to_hiragana(t)
+    if t2s:
+        t = ''.join(t2s.get(c, c) for c in t)
+    out, gap = [], False
+    for c in t:
+        if unicodedata.category(c)[0] in 'LNM':
+            if gap and out:
+                out.append(' ')
+            out.append(c)
+            gap = False
+        else:
+            gap = True
+    return ''.join(out)
+
+
+def fold(s, t2s=None):
+    return fold_text(_APOS.sub('', _s(s)), t2s)
+
+
+def key_of(s, t2s=None):
+    """searchIndex.artists key: js/search.js re-keys with keyOf() on load, so the
+    T->S-free folded form matches whether or not the app loaded cjk-readings."""
+    return fold(s, t2s).replace(' ', '')
+
+
+def cjk_count(s):
+    return len(RE_CJK_CH.findall(s))
+
+
+def eligible_title(k):
+    """Long enough that a title match is meaningful: >= 4 chars or >= 2 CJK/kana/hangul."""
+    return len(k) >= 4 or cjk_count(k) >= 2
+
+
+def uniq_by_key(names, t2s=None, exclude=()):
+    seen = {key_of(x, t2s) for x in exclude}
+    out = []
+    for n in names:
+        n = _s(n)
+        k = key_of(n, t2s)
+        if n and k and k not in seen:
+            seen.add(k)
+            out.append(n)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Kana -> Hepburn romaji (port of kanaToRomaji in js/phonetics.js)
+
+KANA = dict(zip(
+    'あいうえおかきくけこがぎぐげごさしすせそざじずぜぞたちつてとだぢづでどなにぬねのはひふへほばびぶべぼぱぴぷぺぽまみむめもやゆよらりるれろわゐゑをんゔぁぃぅぇぉゃゅょゎゕゖヷヸヹヺ',
+    ['a', 'i', 'u', 'e', 'o', 'ka', 'ki', 'ku', 'ke', 'ko', 'ga', 'gi', 'gu', 'ge', 'go',
+     'sa', 'shi', 'su', 'se', 'so', 'za', 'ji', 'zu', 'ze', 'zo', 'ta', 'chi', 'tsu', 'te', 'to',
+     'da', 'ji', 'zu', 'de', 'do', 'na', 'ni', 'nu', 'ne', 'no', 'ha', 'hi', 'fu', 'he', 'ho',
+     'ba', 'bi', 'bu', 'be', 'bo', 'pa', 'pi', 'pu', 'pe', 'po', 'ma', 'mi', 'mu', 'me', 'mo',
+     'ya', 'yu', 'yo', 'ra', 'ri', 'ru', 're', 'ro', 'wa', 'i', 'e', 'o', 'n', 'vu',
+     'a', 'i', 'u', 'e', 'o', 'ya', 'yu', 'yo', 'wa', 'ka', 'ke', 'va', 'vi', 've', 'vo']))
+KANA2 = {
+    'しぇ': 'she', 'ちぇ': 'che', 'じぇ': 'je', 'ぢぇ': 'je', 'いぇ': 'ye',
+    'ふぁ': 'fa', 'ふぃ': 'fi', 'ふぇ': 'fe', 'ふぉ': 'fo', 'ふゅ': 'fyu',
+    'てぃ': 'ti', 'でぃ': 'di', 'とぅ': 'tu', 'どぅ': 'du', 'てゅ': 'tyu', 'でゅ': 'dyu',
+    'うぃ': 'wi', 'うぇ': 'we', 'うぉ': 'wo',
+    'ゔぁ': 'va', 'ゔぃ': 'vi', 'ゔぇ': 've', 'ゔぉ': 'vo', 'ゔゅ': 'vyu',
+    'つぁ': 'tsa', 'つぃ': 'tsi', 'つぇ': 'tse', 'つぉ': 'tso',
+    'くぁ': 'kwa', 'ぐぁ': 'gwa',
+}
+for _k, _c in {'き': 'ky', 'ぎ': 'gy', 'に': 'ny', 'ひ': 'hy', 'み': 'my', 'り': 'ry', 'び': 'by', 'ぴ': 'py',
+               'し': 'sh', 'ち': 'ch', 'じ': 'j', 'ぢ': 'j'}.items():
+    KANA2[_k + 'ゃ'] = _c + 'a'
+    KANA2[_k + 'ゅ'] = _c + 'u'
+    KANA2[_k + 'ょ'] = _c + 'o'
+SMALL_VOWEL = {'ぁ': 'a', 'ぃ': 'i', 'ぅ': 'u', 'ぇ': 'e', 'ぉ': 'o'}
+_CONS_V = re.compile(r'^([^aeiou]+)[aeiou]$')
+
+
+def kana_to_romaji(text):
+    s = to_hiragana(_s(text))
+    out, sokuon, i = '', False, 0
+    while i < len(s):
+        c = s[i]
+        if c == 'っ':
+            sokuon, i = True, i + 1
+            continue
+        if c == 'ー':
+            if out and out[-1] in 'aeiou':
+                out += out[-1]
+            i += 1
+            continue
+        n, two = 1, s[i:i + 2]
+        if two in KANA2:
+            r, n = KANA2[two], 2
+        elif c in KANA:
+            r = KANA[c]
+            sv = SMALL_VOWEL.get(s[i + 1]) if i + 1 < len(s) else None
+            m = sv and _CONS_V.match(r)
+            if m:
+                r, n = m.group(1) + sv, 2
+        else:
+            r = c
+        if sokuon:
+            if r.startswith('ch'):
+                out += 't'
+            elif re.match(r'^[bcdfghjklmpqrstvwxz]', r):
+                out += r[0]
+            sokuon = False
+        out += r
+        i += n
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Readings
+
+def _optional_libs():
+    libs = {}
+    try:
+        import pykakasi  # type: ignore
+        libs['kakasi'] = pykakasi.kakasi()
+    except Exception:  # noqa: BLE001 — any import/init failure means "not installed"
+        pass
+    if 'kakasi' not in libs:
+        try:
+            import fugashi  # type: ignore
+            libs['tagger'] = fugashi.Tagger()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from pypinyin import Style, lazy_pinyin  # type: ignore
+        libs['pinyin'] = lambda run: lazy_pinyin(run, style=Style.NORMAL, errors='ignore')
+    except Exception:  # noqa: BLE001
+        pass
+    return libs
+
+
+def _words(s):
+    return [w for w in fold_text(s).split(' ') if RE_ASCII_WORD.match(w)]
+
+
+class Readings:
+    def __init__(self, cjk=None, libs=None):
+        cjk = cjk or {}
+        self.t2s = cjk.get('t2s') or {}
+        self.py = cjk.get('py') or {}
+        self.jy = cjk.get('jy') or {}
+        self.jp = cjk.get('jp') or {}
+        self.libs = libs or {}
+
+    @property
+    def has_jp_lib(self):
+        return 'kakasi' in self.libs or 'tagger' in self.libs
+
+    def _table(self, table, ch):
+        r = table.get(ch)
+        if r is None and ch in self.t2s:
+            r = table.get(self.t2s[ch])
+        return r
+
+    def _per_char(self, table, text, norm):
+        out, prev = [], None
+        for run in RE_HAN_RUN.findall(unicodedata.normalize('NFKC', _s(text))):
+            for ch in run:
+                r = prev if ch == '々' else self._table(table, ch)
+                prev = r
+                if r:
+                    v = norm(str(r).split('|')[0])
+                    if v:
+                        out.append(v)
+        return out
+
+    def pinyin(self, text):
+        """Mandarin syllables for every Han character (v = ü), [] if none."""
+        if 'pinyin' in self.libs:
+            out = []
+            for run in RE_HAN_RUN.findall(unicodedata.normalize('NFKC', _s(text))):
+                for syl in self.libs['pinyin'](run.replace('々', '')):
+                    v = re.sub('[^a-z]', '', str(syl).lower().replace('ü', 'v'))
+                    if v:
+                        out.append(v)
+            if out:
+                return out
+        return self._per_char(self.py, text, lambda x: re.sub('[^a-z]', '', x.lower().replace('ü', 'v')))
+
+    def jyutping(self, text):
+        return self._per_char(self.jy, text, lambda x: re.sub('[^a-z]', '', x.lower()))
+
+    def romaji(self, text):
+        """Japanese words: morphological when pykakasi / fugashi is installed,
+        else kana -> romaji plus the primary kanji reading from cjk-readings.json."""
+        text = unicodedata.normalize('NFKC', _s(text))
+        if not text:
+            return []
+        if 'kakasi' in self.libs:
+            out = []
+            for item in self.libs['kakasi'].convert(text):
+                out += _words(item.get('hepburn') or item.get('orig') or '')
+            return out
+        if 'tagger' in self.libs:
+            out = []
+            for w in self.libs['tagger'](text):
+                kana = getattr(getattr(w, 'feature', None), 'kana', None)
+                src = kana if kana and kana != '*' else w.surface
+                out += _words(kana_to_romaji(src))
+            return out
+        return self._romaji_fallback(text)
+
+    def _romaji_fallback(self, nf):
+        out = []
+        for chunk in fold_text(nf).split(' '):
+            cur, kind = '', None
+
+            def flush(cur, kind):
+                if not cur:
+                    return
+                if kind == 'kana':
+                    out.append(kana_to_romaji(cur))
+                elif kind == 'han':
+                    kana, prev = '', ''
+                    for ch in cur:
+                        c = prev if ch == '々' else ch
+                        r = self._table(self.jp, c)
+                        if r:
+                            kana += str(r).split('|')[0]
+                        prev = c
+                    if kana:
+                        out.append(kana_to_romaji(kana))
+                else:
+                    out.append(cur)
+
+            for ch in chunk:
+                t = 'kana' if RE_KANA_CH.match(ch) else 'han' if (RE_HAN.match(ch) or ch == '々') else 'other'
+                if t != kind:
+                    flush(cur, kind)
+                    cur, kind = '', t
+                cur += ch
+            flush(cur, kind)
+        return [w for w in out if RE_ASCII_WORD.match(w)]
+
+
+# ---------------------------------------------------------------------------
+# Pass 1: cross-catalog backfill
+
+GENERIC_GENRES = {'drummania', 'gitadora', 'one drive pack', 'rock band', 'dtx', 'dtxmania', 'guitarfreaks',
+                  'gfdm', 'other', 'others', 'misc', 'unknown', 'none', 'various'}
+PACK_RE = re.compile(r'\b(gitadora|drummania|guitar ?freaks|gf ?dm|dtx ?mania|dtx|rock ?band|c3|one ?drive|pack|packs'
+                     r'|vol|volume|backup|archive|folder|charts?|customs?|misc|others?|unknown|none)\b')
+
+
+def is_real_genre(genre, song=None):
+    g = fold(genre)
+    if not g or g in GENERIC_GENRES or PACK_RE.search(g):
+        return False
+    if ' - ' in _s(genre):          # "Artist - Album" pack folders
+        return False
+    if song is not None:
+        k = g.replace(' ', '')
+        for f in ('charter', 'sourceName', 'sourceId'):
+            if k and k == key_of(song.get(f)):
+                return False
+    return True
+
+
+def dominant(counter, share=DOMINANT):
+    total = sum(counter.values())
+    if not total:
+        return None
+    top, n = counter.most_common(1)[0]
+    return top if n / total >= share else None
+
+
+def backfill(songs, t2s=None):
+    """-> { uid: {'ar': artist, 'gn': genre} } for songs missing them."""
+    t_artists = defaultdict(Counter)        # title key -> Counter(artist key)
+    a_display = defaultdict(Counter)        # artist key -> Counter(raw artist)
+    real_g = defaultdict(Counter)           # (title key, artist key) -> Counter(genre key)
+    real_gt = defaultdict(Counter)          # title key -> Counter(genre key)
+    gen_g = defaultdict(Counter)            # generic genre fallback, same keys as real_g
+    g_display = defaultdict(Counter)
+    keyed = []
+    for s in songs:
+        tk = key_of(s.get('title'), t2s)
+        ak = key_of(s.get('artist'), t2s)
+        keyed.append((s, tk, ak))
+        if not tk:
+            continue
+        if ak:
+            t_artists[tk][ak] += 1
+            a_display[ak][_s(s.get('artist'))] += 1
+        genre = _s(s.get('genre'))
+        gk = fold(genre)
+        if gk:
+            g_display[gk][genre] += 1
+            if is_real_genre(genre, s):
+                real_g[(tk, ak)][gk] += 1
+                real_gt[tk][gk] += 1
+            else:
+                gen_g[(tk, ak)][gk] += 1
+
+    out = {}
+    for s, tk, ak in keyed:
+        uid = _s(s.get('uid') or s.get('id'))
+        if not uid or not tk:
+            continue
+        rec = {}
+        if not ak and eligible_title(tk) and t_artists.get(tk):
+            top = dominant(t_artists[tk])
+            if top:
+                ak = top
+                rec['ar'] = a_display[top].most_common(1)[0][0]
+        if not is_real_genre(s.get('genre'), s):
+            gk = dominant(real_g.get((tk, ak), Counter())) if ak else None
+            if not gk and eligible_title(tk):
+                arts = t_artists.get(tk) or Counter()
+                # Title-only genre match only when every charted artist agrees.
+                if len(arts) <= 1 and (not ak or not arts or ak in arts):
+                    gk = dominant(real_gt.get(tk, Counter()))
+            if not gk and not _s(s.get('genre')) and ak:
+                gk = dominant(gen_g.get((tk, ak), Counter()))
+            if gk:
+                rec['gn'] = g_display[gk].most_common(1)[0][0]
+        if rec:
+            out[uid] = rec
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Pass 4 helpers: MusicBrainz / iTunes parsing
+
+_PAREN = re.compile(r'\s*[\(\[（【][^\)\]）】]*[\)\]）】]\s*')
+_ALBUM_SUFFIX = re.compile(r'\s+-\s+(Single|EP)\s*$', re.I)
+
+
+def strip_album(name):
+    return _ALBUM_SUFFIX.sub('', _s(name)).strip()
+
+
+def _tokens(folded):
+    toks = set()
+    for w in folded.split(' '):
+        if RE_CJK_CH.search(w):
+            toks.update(c for c in w)
+        elif w:
+            toks.add(w)
+    return toks
+
+
+def title_matches(ours, theirs, t2s=None):
+    """Folded exact match (ignoring (…) / […] decorations), or token overlap >= 0.8
+    for titles long enough to be unambiguous."""
+    oa = {key_of(ours, t2s), key_of(_PAREN.sub(' ', _s(ours)), t2s)} - {''}
+    ob = {key_of(theirs, t2s), key_of(_PAREN.sub(' ', _s(theirs)), t2s)} - {''}
+    if not oa or not ob:
+        return False
+    if oa & ob:
+        return True
+    if not any(eligible_title(k) for k in oa):
+        return False
+    for a in (fold(ours, t2s), fold(_PAREN.sub(' ', _s(ours)), t2s)):
+        for b in (fold(theirs, t2s), fold(_PAREN.sub(' ', _s(theirs)), t2s)):
+            ta, tb = _tokens(a), _tokens(b)
+            if ta and tb and len(ta & tb) / max(len(ta), len(tb)) >= 0.8:
+                return True
+    return False
+
+
+def artist_matches(ours, theirs, t2s=None, known=()):
+    a, b = key_of(ours, t2s), key_of(theirs, t2s)
+    if not a or not b:
+        return False
+    if a == b or b in known:
+        return True
+    if min(len(a), len(b)) >= 3 and (a in b or b in a):
+        return True
+    ta, tb = _tokens(fold(ours, t2s)), _tokens(fold(theirs, t2s))
+    return bool(ta and tb and len(ta & tb) / max(len(ta), len(tb)) >= 0.5)
+
+
+def parse_musicbrainz(data, artist, t2s=None):
+    """MusicBrainz artist search JSON -> list of alias names, or None when no
+    confident (score >= 90, name/alias equal to ours) artist is found."""
+    k = key_of(artist, t2s)
+    for a in (data or {}).get('artists') or []:
+        try:
+            score = int(a.get('score') or 0)
+        except (TypeError, ValueError):
+            score = 0
+        if score < 90:
+            continue
+        aliases = a.get('aliases') or []
+        names = [a.get('name'), a.get('sort-name')] + [x.get('name') for x in aliases] \
+            + [x.get('sort-name') for x in aliases]
+        if k not in {key_of(n, t2s) for n in names if n}:
+            continue
+        out = [a.get('name')]
+        sort = _s(a.get('sort-name'))
+        if sort:
+            out.append(sort)
+            parts = [p.strip() for p in sort.split(',')]
+            if len(parts) == 2 and all(parts):
+                out.append(f'{parts[1]} {parts[0]}')
+        for x in aliases:
+            loc = _s(x.get('locale')).lower()
+            if loc[:2] in ('en', 'ja', 'zh', 'ko') or x.get('primary'):
+                out.append(x.get('name'))
+                srt = _s(x.get('sort-name'))
+                if srt and srt.isascii() and ',' not in srt:
+                    out.append(srt)
+        return uniq_by_key(out, t2s, exclude=[artist])[:MAX_AL]
+    return None
+
+
+def parse_itunes(results, title, artist='', t2s=None, known_artists=()):
+    """iTunes Search results -> {ar, ab, gn, al, aal} or None.
+
+    With an artist: only results whose title AND artist match.
+    Without: the title must be long enough, and >= 75 % of title-matching
+    results must agree on one artist; otherwise no artist is guessed."""
+    songs = [r for r in results or [] if isinstance(r, dict) and r.get('trackName')
+             and r.get('wrapperType', 'track') == 'track' and r.get('kind', 'song') == 'song']
+    matches = [r for r in songs if title_matches(title, r['trackName'], t2s)]
+    if not matches:
+        return None
+    rec = {}
+    if _s(artist):
+        matches = [r for r in matches if artist_matches(artist, r.get('artistName'), t2s, known_artists)]
+        if not matches:
+            return None
+    else:
+        if not eligible_title(key_of(title, t2s)):
+            return None
+        top = dominant(Counter(key_of(r.get('artistName'), t2s) for r in matches))
+        if not top:
+            return None
+        matches = [r for r in matches if key_of(r.get('artistName'), t2s) == top]
+        rec['ar'] = _s(matches[0].get('artistName'))
+    best = matches[0]
+    ab = strip_album(best.get('collectionName'))
+    if ab and key_of(ab, t2s) != key_of(title, t2s):
+        rec['ab'] = ab
+    if _s(best.get('primaryGenreName')):
+        rec['gn'] = _s(best['primaryGenreName'])
+    al = uniq_by_key([r['trackName'] for r in matches] + [_PAREN.sub(' ', r['trackName']).strip() for r in matches],
+                     t2s, exclude=[title])
+    if al:
+        rec['al'] = al[:MAX_AL]
+    aal = uniq_by_key([r.get('artistName') for r in matches], t2s, exclude=[artist or rec.get('ar')])
+    if aal:
+        rec['aal'] = aal[:MAX_AL]
+    return rec
+
+
+# ---------------------------------------------------------------------------
+# Enricher
+
+JP_HINT = re.compile(r'anime|アニメ|あにめ|\bj ?pop\b|\bj ?rock\b|vocaloid|ボカロ|ぼかろ|ボーカロイド|ぼーかろいど|東方|touhou'
+                     r'|邦楽|アイドル|あいどる|\bidol\b|japanese|\bjpn\b|\bjp\b|ゲーム|げーむ|ニコニコ|にこにこ|utaite|歌い手')
+SKIP_ARTISTS = {'variousartists', 'various', 'unknown', 'unknownartist', 'traditional', 'anonymous', 'na', 'none',
+                'other', 'others', 'va'}
+
+
+def track_key(title, artist, t2s=None):
+    return f'{key_of(title, t2s)}|{key_of(artist, t2s)}'
+
+
+def http_json(url, timeout):
+    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': 'application/json'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 — fixed https endpoints
+        return json.loads(r.read().decode('utf-8'))
+
+
+def load_json(path, default=None):
+    if not path:
+        return default
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json_atomic(path, data, pretty=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            if pretty:
+                json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
+            else:
+                json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def empty_cache():
+    return {'version': 1, 'artists': {}, 'tracks': {}}
+
+
+class Enricher:
+    def __init__(self, cjk=None, aliases=None, cache=None, use_libs=True, libs=None,
+                 fetch=None, sleep=time.sleep, now=time.time, log=None, timeout=15):
+        self.readings = Readings(cjk, libs if libs is not None else (_optional_libs() if use_libs else {}))
+        self.t2s = self.readings.t2s
+        self.aliases = aliases or {}
+        cache = cache if isinstance(cache, dict) else {}
+        self.cache = empty_cache()
+        self.cache['artists'].update(cache.get('artists') or {})
+        self.cache['tracks'].update(cache.get('tracks') or {})
+        self.fetch = fetch or http_json
+        self.sleep = sleep
+        self.now = now
+        self.log = log or (lambda msg: print(msg, file=sys.stderr))
+        self.timeout = timeout
+        self.calls = 0
+        self.stats = Counter()
+        self._alias_art = self._alias_map(self.aliases.get('artists'), 'canonical')
+        self._alias_song = self._alias_map(self.aliases.get('songs'), 'title')
+
+    # ---- helpers ----
+
+    def key(self, s):
+        return key_of(s, self.t2s)
+
+    def _alias_map(self, groups, name_key):
+        m = defaultdict(list)
+        for g in groups or []:
+            names = uniq_by_key([g.get(name_key)] + list(g.get('aliases') or []))
+            for n in names:
+                k = key_of(n, self.t2s)
+                if k and names not in m[k]:
+                    m[k].append(names)
+        return m
+
+    def alias_names(self, amap, name):
+        return [n for g in amap.get(self.key(name), []) for n in g]
+
+    def _fresh(self, entry):
+        if not isinstance(entry, dict):
+            return False
+        age = self.now() - float(entry.get('ts') or 0)
+        positive = any(entry.get(f) for f in ('al', 'ab', 'ar', 'gn', 'aal'))
+        return age < (POS_TTL if positive else NEG_TTL)
+
+    def _get(self, service, url):
+        """One counted request; returns parsed JSON or raises."""
+        self.calls += 1
+        self.stats[f'{service}_calls'] += 1
+        return self.fetch(url, self.timeout)
+
+    # ---- main ----
+
+    def run(self, catalog, max_lookups=0):
+        songs = [s for s in (catalog or {}).get('songs') or [] if isinstance(s, dict) and _s(s.get('title'))]
+        t2s = self.t2s
+        recs = {}       # uid -> song record being built
+        eff = {}        # uid -> (title, effective artist)
+
+        # Pass 1
+        bf = backfill(songs, t2s)
+        for s in songs:
+            uid = _s(s.get('uid') or s.get('id'))
+            if not uid:
+                continue
+            r = recs.setdefault(uid, {})
+            r.update(bf.get(uid, {}))
+            self.stats['inferred_ar'] += 'ar' in r
+            self.stats['inferred_gn'] += 'gn' in r
+
+        def artist_of(s, r):
+            return _s(s.get('artist')) or _s(r.get('ar'))
+
+        def apply_track(s, r, hit):
+            if not hit:
+                return
+            if hit.get('ab') and not r.get('ab'):
+                r['ab'] = hit['ab']
+            if hit.get('ar') and not _s(s.get('artist')) and not r.get('ar'):
+                r['ar'] = hit['ar']
+                self.stats['cache_ar'] += 1
+            if hit.get('gn') and not is_real_genre(s.get('genre'), s) and not r.get('gn'):
+                r['gn'] = hit['gn']
+                self.stats['cache_gn'] += 1
+            if hit.get('al'):
+                r.setdefault('al', []).extend(hit['al'])
+            if hit.get('aal'):
+                r.setdefault('_aal', []).extend(hit['aal'])
+
+        def track_cache_key(s, r):
+            return track_key(s.get('title'), _s(s.get('artist')), t2s)
+
+        # Pass 4a: every cached track hit
+        by_uid = {}
+        for s in songs:
+            uid = _s(s.get('uid') or s.get('id'))
+            if uid:
+                by_uid[uid] = s
+                apply_track(s, recs[uid], self.cache['tracks'].get(track_cache_key(s, recs[uid])))
+
+        # Pass 4b: network lookups
+        if max_lookups > 0:
+            self._lookups(songs, recs, by_uid, artist_of, apply_track, track_cache_key, max_lookups)
+
+        # Artist table
+        artist_songs = defaultdict(list)
+        artist_raw = {}
+        for uid, s in by_uid.items():
+            r = recs[uid]
+            a = artist_of(s, r)
+            if a:
+                k = self.key(a)
+                artist_songs[k].append((s, r))
+                artist_raw.setdefault(k, Counter())[a] += 1
+            eff[uid] = (_s(s.get('title')), a)
+
+        jp_artists = set()
+        for k, items in artist_songs.items():
+            for s, r in items:
+                if self._japanese_hint(s, r):
+                    jp_artists.add(k)
+                    break
+
+        # Artists
+        artists = {}
+        for k, items in artist_songs.items():
+            for raw, _n in artist_raw[k].most_common():
+                out_key = key_of(raw)        # T->S-free: js/search.js re-keys with its own keyOf()
+                if out_key in artists:
+                    continue
+                al = []
+                cached = self.cache['artists'].get(k)
+                if cached and cached.get('al'):
+                    al += cached['al']
+                al += self.alias_names(self._alias_art, raw)
+                for _s2, r in items:
+                    al += r.get('_aal', [])
+                rec = {'al': uniq_by_key(al, t2s, exclude=[raw])[:MAX_AL]}
+                rec.update(self._readings_for(raw, k in jp_artists))
+                rec = {f: v for f, v in rec.items() if v}
+                if rec:
+                    artists[out_key] = rec
+
+        # Songs
+        out_songs = {}
+        for uid, s in by_uid.items():
+            r = recs[uid]
+            title = _s(s.get('title'))
+            al = list(r.get('al', []))
+            al += self.alias_names(self._alias_song, title)
+            if _s(s.get('sourceId')) == 'jumprocks' and _s(s.get('folder')):
+                al.append(_s(s['folder']))
+            for m in re.findall(r'[「『]([^」』]{2,40})[」』]', _s(s.get('comment'))):
+                al.append(m)
+            rec = {
+                'ab': r.get('ab'),
+                'ar': r.get('ar'),
+                'gn': r.get('gn'),
+                'al': uniq_by_key(al, t2s, exclude=[title])[:MAX_AL],
+            }
+            rec.update(self._readings_for(title, self._japanese_hint(s, r)))
+            rec = {f: v for f, v in rec.items() if v}
+            if rec:
+                out_songs[uid] = rec
+
+        self.stats['songs'] = len(out_songs)
+        self.stats['artists'] = len(artists)
+        return {
+            'version': 1,
+            'generatedAt': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'artists': artists,
+            'songs': out_songs,
+        }
+
+    def _japanese_hint(self, s, r):
+        if any(RE_KANA.search(_s(x)) for x in (s.get('title'), s.get('artist'), r.get('ar'))):
+            return True
+        if JP_HINT.search(fold(' '.join(_s(s.get(f)) for f in ('genre', 'comment', 'sourceName', 'charter'))
+                               + ' ' + _s(r.get('gn')))):
+            return True
+        artist = _s(s.get('artist')) or _s(r.get('ar'))
+        return any(RE_KANA.search(n) for n in self.alias_names(self._alias_art, artist))
+
+    def _readings_for(self, text, japanese):
+        out = {}
+        nf = unicodedata.normalize('NFKC', text)
+        has_kana, has_han = bool(RE_KANA.search(nf)), bool(RE_HAN.search(nf))
+        if has_kana or (has_han and (japanese or self.readings.has_jp_lib)):
+            out['rm'] = self.readings.romaji(nf)
+        if has_han:
+            out['py'] = self.readings.pinyin(nf)
+            out['jy'] = self.readings.jyutping(nf)
+        return out
+
+    # ---- external lookups ----
+
+    def _lookups(self, songs, recs, by_uid, artist_of, apply_track, track_cache_key, max_lookups):
+        t2s = self.t2s
+        # Artist candidates by song count.
+        counts, raw = Counter(), {}
+        for uid, s in by_uid.items():
+            a = artist_of(s, recs[uid])
+            k = self.key(a)
+            if k and k not in SKIP_ARTISTS and len(k) >= 2:
+                counts[k] += 1
+                raw.setdefault(k, a)
+        art_q = [k for k, _n in counts.most_common() if not self._fresh(self.cache['artists'].get(k))]
+
+        # Track candidates: missing artist, then missing genre, then album only.
+        groups = {}
+        for uid, s in by_uid.items():
+            r = recs[uid]
+            ck = track_cache_key(s, r)
+            if self._fresh(self.cache['tracks'].get(ck)):
+                continue
+            no_artist = not artist_of(s, r)
+            if no_artist and not eligible_title(self.key(s.get('title'))):
+                continue        # never guess an artist for a short title
+            prio = 0 if no_artist else 1 if not (is_real_genre(s.get('genre'), s) or r.get('gn')) else 2
+            g = groups.setdefault(ck, {'prio': prio, 'n': 0, 'uids': [], 'song': s})
+            g['prio'] = min(g['prio'], prio)
+            g['n'] += 1
+            g['uids'].append(uid)
+        trk_q = sorted(groups.values(), key=lambda g: (g['prio'], -g['n']))
+
+        art_budget = max_lookups - min(max_lookups // 2, len(trk_q))
+        fails = Counter()
+
+        for i, k in enumerate(art_q):
+            if self.calls >= min(art_budget, max_lookups) or fails['mb'] >= MAX_FAILS:
+                break
+            name = raw[k]
+            q = name.replace('\\', ' ').replace('"', ' ')
+            url = MB_URL + '?' + urllib.parse.urlencode(
+                {'query': f'artist:"{q}" OR alias:"{q}"', 'fmt': 'json', 'limit': 5})
+            if i:
+                self.sleep(MB_DELAY)
+            try:
+                data = self._get('mb', url)
+            except Exception as e:  # noqa: BLE001 — network errors are not cached
+                fails['mb'] += 1
+                self.log(f'  musicbrainz: {name}: {e}')
+                continue
+            fails['mb'] = 0
+            al = parse_musicbrainz(data, name, t2s)
+            entry = {'ts': int(self.now())}
+            if al:
+                entry['al'] = al
+                self.stats['mb_hits'] += 1
+            self.cache['artists'][k] = entry
+
+        first = True
+        for g in trk_q:
+            if self.calls >= max_lookups or fails['itunes'] >= MAX_FAILS:
+                break
+            s = g['song']
+            title, artist = _s(s.get('title')), _s(s.get('artist'))
+            term = f'{artist} {title}' if artist else title
+            countries = ['jp', 'us'] if RE_CJK_CH.search(title + artist) else ['us']
+            results, ok = [], False
+            for c in countries:
+                if self.calls >= max_lookups:
+                    break
+                if not first:
+                    self.sleep(ITUNES_DELAY)
+                first = False
+                url = ITUNES_URL + '?' + urllib.parse.urlencode(
+                    {'term': term, 'entity': 'song', 'limit': 5, 'country': c})
+                try:
+                    data = self._get('itunes', url)
+                except Exception as e:  # noqa: BLE001
+                    fails['itunes'] += 1
+                    self.log(f'  itunes: {term}: {e}')
+                    continue
+                fails['itunes'] = 0
+                ok = True
+                results += (data or {}).get('results') or []
+            if not ok:
+                continue
+            known = {self.key(n) for n in self.alias_names(self._alias_art, artist)}
+            known |= {self.key(n) for n in (self.cache['artists'].get(self.key(artist)) or {}).get('al', [])}
+            hit = parse_itunes(results, title, artist, t2s, known)
+            entry = {'ts': int(self.now())}
+            if hit:
+                entry.update(hit)
+                self.stats['itunes_hits'] += 1
+            self.cache['tracks'][track_key(title, artist, t2s)] = entry
+            for uid in g['uids']:
+                apply_track(by_uid[uid], recs[uid], hit)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--catalog', default='catalog/community.json')
+    ap.add_argument('--out', default='catalog/search-index.json')
+    ap.add_argument('--cache', default=None, help='enrich-cache.json (read, then rewritten)')
+    ap.add_argument('--aliases', default=str(REPO / 'js/data/aliases.json'))
+    ap.add_argument('--cjk', default=str(REPO / 'js/data/cjk-readings.json'))
+    ap.add_argument('--max-lookups', type=int, default=0, help='network requests allowed this run (0 = cache only)')
+    ap.add_argument('--timeout', type=float, default=15)
+    ap.add_argument('--no-libs', action='store_true', help='ignore pykakasi / fugashi / pypinyin even if installed')
+    a = ap.parse_args(argv)
+
+    catalog = load_json(a.catalog)
+    if not isinstance(catalog, dict) or not isinstance(catalog.get('songs'), list):
+        print(f'enrich: {a.catalog} has no songs', file=sys.stderr)
+        return 1
+    cjk = load_json(a.cjk, {}) or {}
+    if not cjk:
+        print(f'enrich: warning: no CJK readings at {a.cjk}', file=sys.stderr)
+    aliases = load_json(a.aliases, {}) or {}
+    cache = load_json(a.cache, None) if a.cache else None
+
+    t0 = time.time()
+    en = Enricher(cjk=cjk, aliases=aliases, cache=cache, use_libs=not a.no_libs, timeout=a.timeout)
+    libs = ', '.join(sorted(en.readings.libs)) or 'none (cjk-readings.json fallback)'
+    print(f'enrich: optional libs: {libs}', file=sys.stderr)
+    index = en.run(catalog, max_lookups=max(0, a.max_lookups))
+    write_json_atomic(a.out, index)
+    if a.cache:
+        write_json_atomic(a.cache, en.cache)
+    st = en.stats
+    print(f"enrich: {st['songs']} song entries, {st['artists']} artist entries "
+          f"({Path(a.out).stat().st_size} bytes) in {time.time() - t0:.1f}s; "
+          f"backfilled ar={st['inferred_ar']} gn={st['inferred_gn']}, cached ar={st['cache_ar']} gn={st['cache_gn']}; "
+          f"requests mb={st['mb_calls']} (hits {st['mb_hits']}) itunes={st['itunes_calls']} (hits {st['itunes_hits']}); "
+          f"cache {len(en.cache['artists'])} artists / {len(en.cache['tracks'])} tracks", file=sys.stderr)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

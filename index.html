@@ -40,7 +40,7 @@
     </div>
     <div class="lib-row">
       <div class="lib-search">
-        <input id="lib-search" type="search" placeholder="Search title, artist, box, genre…  ( / )" autocomplete="off" spellcheck="false">
+        <input id="lib-search" type="search" placeholder="Search title, artist, alias, album, romaji, pinyin…" autocomplete="off" spellcheck="false">
         <select id="lib-scope" title="Where to search">
           <option value="all">Everywhere</option>
           <option value="box">This box</option>
@@ -126,7 +126,7 @@
   </header>
   <section id="cat-bar">
     <div class="lib-row">
-      <input id="cat-search" type="search" placeholder="Search title, artist, charter, anime…" autocomplete="off" spellcheck="false">
+      <input id="cat-search" type="search" placeholder="Search title, artist, alias, album, romaji, pinyin…" autocomplete="off" spellcheck="false">
       <select id="cat-source" title="Source"><option value="">All sources</option></select>
       <select id="cat-charter" title="Charter"><option value="">All charters</option></select>
     </div>
@@ -145,6 +145,7 @@
       </select>
       <label>Sort <select id="cat-sort">
         <option value="newest">Newest</option>
+        <option value="relevance">Relevance</option>
         <option value="title">Title</option>
         <option value="artist">Artist</option>
         <option value="charter">Charter</option>
