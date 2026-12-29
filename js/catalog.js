@@ -13,8 +13,9 @@
 //   folder (song folder name as listed, else the file name without extension)
 // }
 
-import { normalizeForSearch, searchTerms, matchTerms, normLevel } from './library.js';
+import { normalizeForSearch, normLevel } from './library.js';
 import { parseMegaUrl } from './mega.js';
+import { createSearchEngine } from './search.js';
 import {
   MAX_FOLDER_FILES, FOLDER_MAX_DEPTH, throwIfAborted, tooManyFilesError, downloadFolderFiles,
 } from './folderdl.js';
@@ -674,6 +675,12 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
   const norm = Object.values(levels).map(normLevel);
   const key = dl.fileId ? 'gd:' + dl.fileId : url || `${f.title}|${f.artist || ''}`;
   const size = parseNumber(f.size);
+  let youtube = youtubeId(f.youtube);
+  let previewUrl = f.previewUrl ? String(f.previewUrl).trim() || null : null;
+  if (previewUrl && youtubeId(previewUrl)) { // a YouTube link in a Preview column: <audio> can't play it
+    youtube ||= youtubeId(previewUrl);
+    previewUrl = null;
+  }
   return {
     uid: `${source.id}:${f.id != null && f.id !== '' ? f.id : hashStr(key)}`,
     sourceId: source.id,
@@ -685,6 +692,7 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
     levels,
     level: norm.length ? Math.max(...norm) : null,
     genre: String(f.genre ?? '').trim(),
+    album: String(f.album ?? '').trim(),
     comment: String(f.comment ?? '').trim(),
     url: url || null,
     downloadUrl: dl.url,
@@ -694,9 +702,9 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
     format: dl.format || null,
     reason: dl.reason || null,
     needsRelay: Boolean(dl.needsRelay),
-    youtube: youtubeId(f.youtube),
+    youtube,
     bannerUrl: f.bannerUrl || null,
-    previewUrl: f.previewUrl || null,
+    previewUrl,
     homepage: f.homepage || source.homepage || null,
     addedAt: parseDate(f.addedAt),
     order,
@@ -960,6 +968,7 @@ function jsonSong(s, defaults = {}) {
     bpm: s.bpm,
     levels: jsonLevels(s.levels ?? s.level ?? s.dlevel),
     genre: s.genre,
+    album: s.album,
     comment: s.comment ?? s.note ?? s.description,
     url: s.url || s.download || s.downloadUrl || s.dl,
     filename: s.filename || s.file,
@@ -1177,16 +1186,6 @@ export function isEntryInstalled(entry, matcher) {
   return matcher.titlesNoArtist.has(t);
 }
 
-const haystacks = new WeakMap();
-function entryHaystack(e) {
-  let h = haystacks.get(e);
-  if (h == null) {
-    h = normalizeForSearch([e.title, e.artist, e.charter, e.genre, e.comment, e.sourceName].filter(Boolean).join('\n'));
-    haystacks.set(e, h);
-  }
-  return h;
-}
-
 const optNum = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 
 const CATALOG_SORTS = {
@@ -1197,13 +1196,117 @@ const CATALOG_SORTS = {
   level: (a, b) => (b.level ?? -1) - (a.level ?? -1) || coll.compare(a.title, b.title),
 };
 
+// Backfill album / artist / genre from catalog/search-index.json (keyed by entry uid).
+// Never overwrites a value the source itself listed.
+export function applySearchIndex(entries, searchIndex) {
+  const songs = searchIndex?.songs;
+  if (!songs) return entries;
+  for (const e of entries || []) {
+    const si = songs[e.uid];
+    if (!si) continue;
+    if (!e.album && si.ab) e.album = String(si.ab).trim();
+    if (!e.artist && si.ar) { e.artist = String(si.ar).trim(); e.artistInferred = true; }
+    if (!e.genre && si.gn) { e.genre = String(si.gn).trim(); e.genreInferred = true; }
+    if (!e.previewUrl && si.pv) e.previewUrl = si.pv; // iTunes 30 s .m4a found by enrich.py
+  }
+  return entries;
+}
+
+// ---- on-demand iTunes preview (30 s AAC .m4a; the Search API sends ACAO: *) ----
+
+const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+const stripBrackets = (s) => s.replace(/[(\[（【「『][^)\]）】」』]*[)\]）】」』]/g, ' ');
+const matchKey = (s) => normalizeForSearch(String(s || '')).replace(/[\s\p{P}\p{S}]+/gu, ' ').trim();
+const tokens = (s) => s.split(' ').filter((t) => t.length > 1 || CJK_RE.test(t));
+
+function overlap(a, b) {
+  const ta = new Set(tokens(a)), tb = new Set(tokens(b));
+  if (!ta.size || !tb.size) return 0;
+  let n = 0;
+  for (const t of ta) if (tb.has(t)) n++;
+  return n / Math.max(ta.size, tb.size);
+}
+
+// 4 equal, 3 equal without (…) / […] parts, 2 substring, 1 strong token overlap, 0 unrelated.
+function nameScore(want, got) {
+  const pairs = [[matchKey(want), matchKey(got)], [matchKey(stripBrackets(want)), matchKey(stripBrackets(got))]];
+  let best = 0;
+  for (const [i, [a, b]] of pairs.entries()) {
+    if (!a || !b) continue;
+    if (a === b || a.replace(/ /g, '') === b.replace(/ /g, '')) return i ? 3 : 4;
+    const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+    const minLen = CJK_RE.test(short) ? 2 : 3;
+    if (short.length >= minLen && long.includes(short) && short.length / long.length >= 0.3) best = Math.max(best, 2);
+    else if (overlap(a, b) >= 0.6) best = Math.max(best, 1);
+  }
+  return best;
+}
+
+// The best iTunes result for the entry, or null. With a listed artist, a
+// non-matching artist needs an exact title ("Gurenge (Cover)" by someone else is out).
+function pickItunesResult(entry, results) {
+  let best = null, bestScore = 0;
+  for (const r of results || []) {
+    const pv = r?.previewUrl;
+    if (typeof pv !== 'string' || !/^https:\/\//i.test(pv)) continue;
+    const t = nameScore(entry.title, r.trackName || '');
+    if (!t) continue;
+    let a = 0;
+    if (entry.artist) {
+      a = nameScore(entry.artist, r.artistName || '');
+      if (!a && t < 4) continue;
+    }
+    const score = t * 4 + a;
+    if (score > bestScore) { best = pv; bestScore = score; }
+  }
+  return best;
+}
+
+export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = null } = {}) {
+  const title = String(entry?.title || '').trim();
+  if (!title) return null;
+  const artist = String(entry?.artist || '').trim();
+  const term = artist ? `${artist} ${title}` : title;
+  const countries = CJK_RE.test(term) ? ['jp', 'us'] : ['us'];
+  for (const country of countries) {
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=5&country=${country}`;
+    let data;
+    try {
+      const res = await fetchFn(url, { signal });
+      if (!res.ok) continue;
+      data = await res.json();
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      continue;
+    }
+    const pv = pickItunesResult({ title, artist }, data?.results);
+    if (pv) return pv;
+  }
+  return null;
+}
+
+let defaultSearchEngine = null;
+
 // opts: { query, sourceId, charter, levelMin, levelMax (0–10 scale),
-//         status: '' | 'new' | 'installed', directOnly, sort }
-export function filterCatalog(entries, opts = {}, matcher = null) {
-  const terms = searchTerms(opts.query || '');
+//         status: '' | 'new' | 'installed', directOnly,
+//         sort: 'newest' | 'title' | 'artist' | 'charter' | 'level' | 'relevance',
+//         autoRelevance (default true: a query ranks by score unless an explicit non-newest sort),
+//         hints: Map<uid, matchHint> filled for hits matched on a non-visible field }
+// engine: a createSearchEngine() instance (aliases / readings / search index loaded); a bare
+// module-level engine is used when omitted.
+export function filterCatalog(entries, opts = {}, matcher = null, engine = null) {
+  const query = String(opts.query ?? '').trim();
+  let eng = null, pq = null;
+  if (query) {
+    eng = engine || (defaultSearchEngine ||= createSearchEngine());
+    pq = eng.parseQuery(query);
+    if (!pq.terms.length) pq = null;
+  }
+  const hints = opts.hints instanceof Map ? opts.hints : null;
   const charter = opts.charter ? charterKey(opts.charter) : null;
   const lo = optNum(opts.levelMin), hi = optNum(opts.levelMax);
   const out = [];
+  const scores = new Map();
   for (const e of entries || []) {
     if (opts.sourceId && e.sourceId !== opts.sourceId) continue;
     if (charter && charterKey(e.charter) !== charter) continue;
@@ -1212,12 +1315,21 @@ export function filterCatalog(entries, opts = {}, matcher = null) {
       const lv = Object.values(e.levels || {}).map(normLevel);
       if (!lv.some((l) => l >= (lo ?? -Infinity) && l <= (hi ?? Infinity))) continue;
     }
-    if (terms.length && !matchTerms(entryHaystack(e), terms)) continue;
     if (opts.status === 'new' && isEntryInstalled(e, matcher)) continue;
     if (opts.status === 'installed' && !isEntryInstalled(e, matcher)) continue;
+    if (pq) {
+      const { score, matchHint } = eng.scoreEntry(e, pq, 'catalog');
+      if (!(score > 0)) continue;
+      scores.set(e, score);
+      if (hints && matchHint) hints.set(e.uid, matchHint);
+    }
     out.push(e);
   }
-  return out.sort(CATALOG_SORTS[opts.sort] || CATALOG_SORTS.newest);
+  const base = opts.sort === 'relevance' ? CATALOG_SORTS.newest : (CATALOG_SORTS[opts.sort] || CATALOG_SORTS.newest);
+  const byScore = pq && (opts.sort === 'relevance'
+    || (opts.autoRelevance !== false && (!opts.sort || opts.sort === 'newest')));
+  if (byScore) return out.sort((a, b) => scores.get(b) - scores.get(a) || base(a, b));
+  return out.sort(base);
 }
 
 // ---- download queue ----

@@ -6,8 +6,10 @@ import {
   parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
   isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
-  downloadOneDriveFolder, downloadGoogleDriveFolder,
+  downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, lookupItunesPreview,
 } from '../js/catalog.js';
+import fs from 'node:fs';
+import { createSearchEngine } from '../js/search.js';
 
 // A gviz response as Google Sheets sends it. Cells: plain values, null, or { v, f }.
 const gviz = (labels, rows) => '/*O_o*/\ngoogle.visualization.Query.setResponse(' + JSON.stringify({
@@ -678,6 +680,118 @@ test('filterCatalog: query folds width and kana; charter, source and direct filt
   assert.deepEqual(distinctCharters(entries), [{ name: 'Alice', count: 1 }, { name: 'bob', count: 2 }, { name: 'Carol', count: 1 }]);
 });
 
+// ---- multilingual search (search.js engine + search-index.json) ----
+
+const readData = (rel) => JSON.parse(fs.readFileSync(new URL(rel, import.meta.url), 'utf8'));
+
+const SEARCH_INDEX = {
+  artists: { '高橋洋子': { al: ['Yoko Takahashi'], rm: ['takahashi', 'youko'] } },
+  songs: {
+    's:kaiju': { ab: 'strobo', al: ['Kaijuu no Hanauta'], rm: ['kaijuu', 'no', 'hanauta'] },
+    's:odoriko': { ar: 'Vaundy', gn: 'J-Rock', ab: 'replica' },
+    's:keep': { ar: 'Wrong Artist', gn: 'Wrong Genre', ab: 'Wrong Album' },
+  },
+};
+
+function searchCatalog() {
+  const entries = parseJsonCatalog({ songs: [
+    { id: 'kaiju', title: '怪獣の花唄', artist: 'Vaundy', charter: 'someone', addedAt: 1000e9 },
+    { id: 'eva', title: '残酷な天使のテーゼ', artist: '高橋洋子', addedAt: 2000e9 },
+    { id: 'jay', title: '晴天', artist: '周杰倫', addedAt: 3000e9 },
+    { id: 'beyond', title: '海闊天空', artist: 'Beyond', addedAt: 4000e9 },
+    { id: 'eason', title: '十年', artist: '陳奕迅', addedAt: 5000e9 },
+    { id: 'bts', title: 'Dynamite', artist: '방탄소년단', addedAt: 6000e9 },
+    { id: 'higedan', title: 'Pretender', artist: 'Official髭男dism', addedAt: 7000e9 },
+    { id: 'rad', title: '前前前世', artist: 'RADWIMPS', addedAt: 8000e9 },
+    { id: 'gurenge', title: '紅蓮華', artist: 'LiSA', addedAt: 9000e9 },
+    { id: 'odoriko', title: '踊り子', addedAt: 10000e9 },
+    { id: 'keep', title: 'Kept', artist: 'Real Artist', genre: 'Real Genre', album: 'Real Album', addedAt: 11000e9 },
+    { id: 'sora', title: 'Sora', artist: 'X', addedAt: 12000e9 },
+    { id: 'sore', title: 'Sore', artist: 'Y', addedAt: 13000e9 },
+  ] }, src('s')).entries;
+  applySearchIndex(entries, SEARCH_INDEX);
+  const engine = createSearchEngine({
+    aliases: readData('../js/data/aliases.json'),
+    cjkReadings: readData('../js/data/cjk-readings.json'),
+    searchIndex: SEARCH_INDEX,
+  });
+  return { entries, engine };
+}
+
+test('applySearchIndex fills missing album / artist / genre without overwriting', () => {
+  const { entries } = searchCatalog();
+  const by = (id) => entries.find((e) => e.uid === `s:${id}`);
+  assert.equal(by('kaiju').album, 'strobo');
+  assert.equal(by('kaiju').artist, 'Vaundy');
+  assert.equal(by('kaiju').artistInferred, undefined);
+  const o = by('odoriko');
+  assert.deepEqual([o.artist, o.genre, o.album, o.artistInferred, o.genreInferred], ['Vaundy', 'J-Rock', 'replica', true, true]);
+  const k = by('keep');
+  assert.deepEqual([k.artist, k.genre, k.album, k.artistInferred, k.genreInferred], ['Real Artist', 'Real Genre', 'Real Album', undefined, undefined]);
+  assert.equal(by('eva').album, ''); // no record: album stays empty
+  assert.equal(applySearchIndex(entries, null), entries); // no index: no-op
+});
+
+test('catalog entries keep the album from JSON sources', () => {
+  const [e] = parseJsonCatalog({ songs: [{ title: 'T', album: '  Strobo ' }] }, src('j')).entries;
+  assert.equal(e.album, 'Strobo');
+});
+
+test('filterCatalog + search engine: aliases, album, romaji, pinyin, zhuyin, Wade-Giles, Cantonese, Korean, initials, typos', () => {
+  const { entries, engine } = searchCatalog();
+  const ids = (query, opts = {}) => filterCatalog(entries, { query, ...opts }, null, engine).map((e) => e.uid.slice(2));
+  const has = (query, id) => assert.ok(ids(query).includes(id), `"${query}" should find ${id}; got ${ids(query)}`);
+  has('kaiju no hanauta', 'kaiju');       // search-index alias
+  has('strobo', 'kaiju');                 // album
+  has('kaijuu', 'kaiju');                 // romaji
+  has('zankoku', 'eva');                  // runtime romaji from kanji readings
+  has('yoko takahashi', 'eva');           // artist alias from the index
+  has('zhou jie lun', 'jay');             // pinyin
+  has('ㄓㄡㄐㄧㄝㄌㄨㄣ', 'jay');           // bopomofo
+  has('chou chieh lun', 'jay');           // Wade-Giles
+  has('zjl', 'jay');                      // initials
+  has('hoi fut tin hung', 'beyond');      // Cantonese (Jyutping)
+  has('chan yik sun', 'eason');           // Cantonese (Yale/HK)
+  has('eason chan', 'eason');             // aliases.json
+  has('bangtan', 'bts');                  // Korean romanization
+  has('ㅂㅌㅅㄴㄷ', 'bts');                 // Choseong
+  has('higedan', 'higedan');              // aliases.json
+  has('radwips', 'rad');                  // fuzzy typo
+  has('gurnege', 'gurenge');              // fuzzy typo
+  has('vaundy', 'odoriko');               // backfilled artist
+  has('replica', 'odoriko');              // backfilled album
+  assert.deepEqual(ids('kaiju xylophone'), []);
+  // Non-query filters still apply alongside the engine.
+  assert.deepEqual(ids('zjl', { sourceId: 'other' }), []);
+});
+
+test('filterCatalog + search engine: match hints and relevance ranking', () => {
+  const { entries, engine } = searchCatalog();
+  const hints = new Map();
+  filterCatalog(entries, { query: 'strobo', hints }, null, engine);
+  assert.equal(hints.get('s:kaiju'), 'album: strobo');
+  hints.clear();
+  filterCatalog(entries, { query: 'zjl', hints }, null, engine);
+  assert.equal(hints.get('s:jay'), 'zhou jie lun');
+  hints.clear();
+  filterCatalog(entries, { query: 'pretender', hints }, null, engine);
+  assert.equal(hints.has('s:higedan'), false, 'visible-title matches carry no hint');
+
+  const ids = (opts) => filterCatalog(entries, opts, null, engine).map((e) => e.uid.slice(2));
+  // Exact beats fuzzy under relevance (and under the default newest sort, which auto-ranks)…
+  assert.deepEqual(ids({ query: 'sora', sort: 'relevance' }), ['sora', 'sore']); // exact, then fuzzy
+  assert.equal(ids({ query: 'sora' })[0], 'sora');
+  assert.equal(ids({ query: 'sora', sort: 'newest' })[0], 'sora');
+  // … but an explicit sort, or autoRelevance: false, keeps the user's order.
+  const title = ids({ query: 'sora', sort: 'title' });
+  assert.deepEqual(title, [...title].sort());
+  const newest = ids({ query: 'sora', autoRelevance: false });
+  assert.ok(newest.indexOf('sore') < newest.indexOf('sora'), 'newest first when auto-relevance is off');
+  // Without a query, relevance falls back to newest.
+  assert.deepEqual(ids({ sort: 'relevance' }), ids({}));
+  assert.equal(ids({})[0], 'sore');
+});
+
 test('filterCatalog: level range on the 0–10 scale', () => {
   const entries = sampleEntries();
   const titles = (opts) => filterCatalog(entries, { sort: 'title', ...opts }).map((e) => e.title);
@@ -1016,4 +1130,77 @@ test('downloadGoogleDriveFolder: key required, error mapping, abort', async () =
   await assert.rejects(downloadGoogleDriveFolder('ROOT', 'KEY', { fetchFn: err(200, { files: [] }), signal: ac.signal }), (e) => e.name === 'AbortError');
   const empty = await downloadGoogleDriveFolder('ROOT', 'KEY', { fetchFn: err(200, { files: [] }) });
   assert.deepEqual([empty.length, empty.skipped, empty.stats], [0, [], { downloadedBytes: 0, fullBytes: 0, usedRange: false }]);
+});
+
+// ---- previews ----
+
+test('a YouTube link in a Preview column moves to youtube, never previewUrl', () => {
+  const r = parseGvizResponse(gviz(['Title', 'Artist', 'Preview', 'Download'], [
+    ['Yuunagi Song', 'Band', 'https://youtu.be/abcdefghijk', 'https://example.com/a.zip'],
+    ['Audio Song', 'Band', 'https://example.com/pre.mp3', 'https://example.com/b.zip'],
+  ]), src('yuunagi'));
+  assert.equal(r[0].youtube, 'abcdefghijk');
+  assert.equal(r[0].previewUrl, null);
+  assert.equal(r[1].previewUrl, 'https://example.com/pre.mp3');
+  assert.equal(r[1].youtube, null);
+  const { entries } = parseJsonCatalog([
+    { title: 'A', previewUrl: 'https://www.youtube.com/watch?v=zyxwvutsrqp' },
+    { title: 'B', previewUrl: 'https://youtu.be/zyxwvutsrqp', youtube: 'abcdefghijk' },
+  ], src('j'));
+  assert.deepEqual(entries.map((e) => [e.youtube, e.previewUrl]), [['zyxwvutsrqp', null], ['abcdefghijk', null]]);
+});
+
+test('applySearchIndex hydrates an iTunes preview (pv) without overwriting', () => {
+  const { entries } = parseJsonCatalog([
+    { id: '1', title: 'A' }, { id: '2', title: 'B', previewUrl: 'https://example.com/own.ogg' },
+  ], src('p'));
+  const pv = 'https://audio-ssl.itunes.apple.com/a.m4a';
+  applySearchIndex(entries, { songs: { 'p:1': { pv }, 'p:2': { pv } } });
+  assert.equal(entries[0].previewUrl, pv);
+  assert.equal(entries[1].previewUrl, 'https://example.com/own.ogg');
+});
+
+function itunesFetch(byCountry) {
+  const urls = [];
+  const fn = async (url) => {
+    urls.push(url);
+    const c = new URL(url).searchParams.get('country');
+    return { ok: true, json: async () => ({ results: byCountry[c] || [] }) };
+  };
+  return { fn, urls };
+}
+const tr = (trackName, artistName, previewUrl = `https://audio.itunes.apple.com/${encodeURIComponent(trackName)}.m4a`) =>
+  ({ trackName, artistName, previewUrl });
+
+test('lookupItunesPreview picks the matching track', async () => {
+  const { fn, urls } = itunesFetch({ us: [tr('Other Song', 'Band'), tr('Hikaru Nara (TV Size)', 'Goose house')] });
+  const url = await lookupItunesPreview({ title: 'Hikaru Nara', artist: 'Goose house' }, { fetchFn: fn });
+  assert.equal(url, 'https://audio.itunes.apple.com/Hikaru%20Nara%20(TV%20Size).m4a');
+  assert.equal(urls.length, 1);
+  const q = new URL(urls[0]).searchParams;
+  assert.equal(q.get('term'), 'Goose house Hikaru Nara');
+  assert.equal(q.get('entity'), 'song');
+  assert.equal(q.get('country'), 'us');
+});
+
+test('lookupItunesPreview rejects unrelated tracks and wrong artists', async () => {
+  const { fn } = itunesFetch({ us: [tr('Totally Different', 'Somebody'), tr('Lemonade', 'Cover Band')] });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: fn }), null);
+  // Same title, other artist: substring titles aren't enough...
+  const f2 = itunesFetch({ us: [tr('Gurenge (Cover)', 'Cover Girl')] });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: f2.fn }), null);
+  // ...and a result without a preview is skipped.
+  const f3 = itunesFetch({ us: [{ trackName: 'Gurenge', artistName: 'LiSA' }] });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: f3.fn }), null);
+});
+
+test('lookupItunesPreview asks the JP store for CJK titles, then falls back to US', async () => {
+  const { fn, urls } = itunesFetch({ jp: [tr('別の曲', '誰か')], us: [tr('怪獣の花唄', 'Vaundy')] });
+  const url = await lookupItunesPreview({ title: '怪獣の花唄', artist: 'Vaundy' }, { fetchFn: fn });
+  assert.match(url, /\.m4a$/);
+  assert.deepEqual(urls.map((u) => new URL(u).searchParams.get('country')), ['jp', 'us']);
+  const ac = new AbortController();
+  ac.abort();
+  const abortFetch = async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); };
+  await assert.rejects(lookupItunesPreview({ title: 'X Song' }, { fetchFn: abortFetch, signal: ac.signal }), { name: 'AbortError' });
 });

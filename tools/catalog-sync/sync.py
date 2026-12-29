@@ -391,6 +391,11 @@ def make_song(f, source):
     size = parse_number(f.get('size'))
     filename = f.get('filename') or None
     folder = str(f.get('folder') or '').strip() or (ARCHIVE_EXT_RE.sub('', filename).strip() if filename else '')
+    youtube = youtube_id(f.get('youtube'))
+    preview = f.get('previewUrl') or None
+    if preview and youtube_id(preview):  # a YouTube link in a Preview column: <audio> can't play it
+        youtube = youtube or youtube_id(preview)
+        preview = None
     s = {
         'uid': uid,
         'id': uid,  # parseJsonCatalog builds its uid from `id`
@@ -405,8 +410,8 @@ def make_song(f, source):
         'comment': str(f.get('comment') or '').strip(),
         'url': str(f.get('url') or '').strip() or None,
         'bannerUrl': f.get('bannerUrl') or None,
-        'previewUrl': f.get('previewUrl') or None,
-        'youtube': youtube_id(f.get('youtube')),
+        'previewUrl': preview,
+        'youtube': youtube,
         'folder': folder or None,
         'filename': filename,
         'size': size if size and size > 0 else None,

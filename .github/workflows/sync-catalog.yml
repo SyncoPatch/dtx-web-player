@@ -46,6 +46,48 @@ jobs:
               print(f"  {'ok  ' if s['ok'] else 'FAIL'} {s['id']:<20} {s['count']:>6}  {s.get('error') or ''}")
           EOF
 
+      # Optional NLP packages give better romaji / pinyin; enrich.py falls back
+      # to js/data/cjk-readings.json without them, so a failed install is fine.
+      - name: Install search enrichment packages
+        continue-on-error: true
+        run: pip install --quiet fugashi unidic-lite pykakasi pypinyin
+
+      # Reusing last week's lookups keeps the MusicBrainz / iTunes request count low.
+      - name: Download the previous enrichment cache
+        run: curl -fsSL https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json -o build-catalog/enrich-cache.json || true
+
+      # A search-index failure must not block publishing the catalog itself.
+      - name: Build the search index
+        id: enrich
+        continue-on-error: true
+        run: |
+          python3 tools/catalog-sync/enrich.py \
+            --catalog build-catalog/community.json \
+            --out build-catalog/search-index.json \
+            --cache build-catalog/enrich-cache.json \
+            --prev-catalog prev-community.json \
+            --max-lookups 150
+
+      # Not under build-catalog/, so never published; removed once enrich.py has run.
+      - name: Remove the previous catalog
+        run: rm -f prev-community.json
+
+      - name: Validate the search index
+        if: steps.enrich.outcome == 'success'
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          path = 'build-catalog/search-index.json'
+          data = json.load(open(path, encoding='utf-8'))
+          assert data.get('version') == 1, 'search index needs version 1'
+          assert isinstance(data.get('artists'), dict), 'search index needs an artists object'
+          assert isinstance(data.get('songs'), dict), 'search index needs a songs object'
+          cache = json.load(open('build-catalog/enrich-cache.json', encoding='utf-8'))
+          print(f"search index OK: {len(data['songs'])} songs, {len(data['artists'])} artists, "
+                f"{os.path.getsize(path)} bytes; cache {len(cache.get('artists', {}))} artists / "
+                f"{len(cache.get('tracks', {}))} tracks")
+          EOF
+
       - name: Publish to gh-pages
         id: publish
         continue-on-error: true
