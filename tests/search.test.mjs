@@ -36,6 +36,9 @@ const ITEMS = {
   rad: { uid: 'c:rad', title: '前前前世', artist: 'RADWIMPS' },
   yoasobi: { uid: 'c:yoasobi', title: '夜に駆ける', artist: 'YOASOBI' },
   odoriko: { uid: 'c:odoriko', title: '踊り子', artist: '' },
+  ztmy: { uid: 'c:ztmy', title: '秒針を噛む', artist: 'ずっと真夜中でいいのに。' },
+  chMgh: { uid: 'c:chmgh', title: 'x', artist: 'y', charter: '문근호' },
+  chIshiinu: { uid: 'c:chishiinu', title: 'x', artist: 'y', charter: 'いしいぬ' },
 };
 
 const engine = createSearchEngine({ aliases: ALIASES, cjkReadings: CJK, searchIndex: SEARCH_INDEX });
@@ -105,6 +108,16 @@ test('aliases expand bidirectionally from any sibling name', () => {
   const it = { title: 'x', artist: 'Jay Chou' };
   assert.ok(engine.scoreEntry(it, engine.parseQuery('周杰倫')).score > 0);
   assert.ok(engine.scoreEntry(it, engine.parseQuery('zjl')).score > 0);
+});
+
+test('artist acronym aliases: ZTMY → ずっと真夜中でいいのに。', () => {
+  assertHits('ztmy', ['ztmy', 'ZTMY', 'zutomayo']);
+});
+
+test('charter field gets phonetic indexing (Korean / kana romanization)', () => {
+  assertHits('chMgh', ['ㅁㄱㅎ', 'mgh', 'mungeunho']);
+  assertHits('chIshiinu', ['ishiinu', 'いしいぬ']);
+  assert.equal(hint('chIshiinu', 'ishiinu'), 'charter: ishiinu');
 });
 
 test('searchIndex backfills missing artist / genre / album and artist readings', () => {
