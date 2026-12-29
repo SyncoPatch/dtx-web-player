@@ -23,6 +23,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Write runtime catalog config
+        env:
+          GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
+          CATALOG_RELAY_URL: ${{ secrets.CATALOG_RELAY_URL }}
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          cfg = {}
+          if os.environ.get("GDRIVE_API_KEY"):
+              cfg["gdriveApiKey"] = os.environ["GDRIVE_API_KEY"]
+          if os.environ.get("CATALOG_RELAY_URL"):
+              cfg["relayUrl"] = os.environ["CATALOG_RELAY_URL"]
+          if cfg:
+              open("catalog-config.json", "w", encoding="utf-8").write(json.dumps(cfg))
+          EOF
+
       - name: Publish to gh-pages
         id: publish
         continue-on-error: true
@@ -33,7 +49,7 @@ jobs:
           publish_branch: gh-pages
           # Preserve pr-preview/ subfolders created by open PRs
           keep_files: true
-          exclude_assets: '.github,serve.py,tests'
+          exclude_assets: '.github,.gitignore,serve.py,tests,.agents,.claudeignore,CLAUDE.md,GEMINI.md,docs,tools'
 
       # A preview update can push to gh-pages at the same moment; the push is
       # then rejected. Wait and publish again (it re-fetches gh-pages).
@@ -49,4 +65,4 @@ jobs:
           publish_dir: .
           publish_branch: gh-pages
           keep_files: true
-          exclude_assets: '.github,serve.py,tests'
+          exclude_assets: '.github,.gitignore,serve.py,tests,.agents,.claudeignore,CLAUDE.md,GEMINI.md,docs,tools'
