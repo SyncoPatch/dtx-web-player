@@ -355,6 +355,25 @@ class TestDrive(unittest.TestCase):
         self.assertEqual(sync.parse_drive_folder_title(''), '')
 
 
+class TestPreviewColumn(unittest.TestCase):
+    def test_youtube_link_in_preview_moves_to_youtube(self):
+        cols = ['Title', 'Artist', 'Preview', 'Download']
+        rows = [['Yuunagi Song', 'Band', 'https://youtu.be/abcdefghijk', DRIVE_A],
+                ['Audio Song', 'Band', 'https://example.com/pre.mp3', DRIVE_B]]
+        songs = finish(sync.parse_gviz(gviz(cols, rows), src('yuunagi')), src('yuunagi'))
+        by = {s['title']: s for s in songs}
+        self.assertEqual(by['Yuunagi Song']['youtube'], 'abcdefghijk')
+        self.assertNotIn('previewUrl', by['Yuunagi Song'])
+        self.assertEqual(by['Audio Song']['previewUrl'], 'https://example.com/pre.mp3')
+        self.assertNotIn('youtube', by['Audio Song'])
+
+    def test_make_song_keeps_an_existing_youtube(self):
+        s = sync.make_song({'title': 'T', 'youtube': 'abcdefghijk',
+                            'previewUrl': 'https://www.youtube.com/watch?v=zyxwvutsrqp'}, src('yuunagi'))
+        self.assertEqual(s['youtube'], 'abcdefghijk')
+        self.assertNotIn('previewUrl', s)
+
+
 class TestArchiveOrg(unittest.TestCase):
     def test_metadata(self):
         meta = {'metadata': {'identifier': 'raredtxgda', 'creator': 'djlain'},

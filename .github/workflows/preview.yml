@@ -39,13 +39,14 @@ jobs:
                 "https://syncopatch.github.io/dtx-web-player/catalog/community.json"; then
             echo "Reused live gh-pages catalog/community.json"
           else
-            curl -fsSL --max-time 20 -o prev-community.json \
+            # Outside the published tree; enrich.py reads it later (--prev-catalog).
+            PREV="$RUNNER_TEMP/prev-community.json"
+            curl -fsSL --max-time 20 -o "$PREV" \
               "https://syncopatch.github.io/dtx-web-player/pr-preview/pr-${{ github.event.pull_request.number }}/catalog/community.json" \
-              || curl -fsSL --max-time 20 -o prev-community.json \
+              || curl -fsSL --max-time 20 -o "$PREV" \
                 "https://syncopatch.github.io/dtx-web-player/catalog/community.json" \
               || true
-            python3 tools/catalog-sync/sync.py --out catalog/community.json --prev prev-community.json || rm -f catalog/community.json
-            rm -f prev-community.json
+            python3 tools/catalog-sync/sync.py --out catalog/community.json --prev "$PREV" || rm -f catalog/community.json
           fi
           if [ -s catalog/community.json ]; then
             python3 - <<'EOF'
@@ -80,6 +81,7 @@ jobs:
             --catalog catalog/community.json \
             --out catalog/search-index.json \
             --cache catalog/enrich-cache.json \
+            --prev-catalog "$RUNNER_TEMP/prev-community.json" \
             --max-lookups 40 || rm -f catalog/search-index.json
           # The cache lives on gh-pages/catalog/ (sync-catalog.yml); previews stay lean.
           rm -f catalog/enrich-cache.json

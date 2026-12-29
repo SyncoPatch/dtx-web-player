@@ -365,6 +365,61 @@ class TestCacheAndLookups(unittest.TestCase):
         self.assertEqual(en.cache['tracks'], {})
         self.assertLessEqual(len(http.urls), 2 * enrich.MAX_FAILS)   # each service gives up after 3 errors
 
+    def test_itunes_preview_is_cached_and_emitted(self):
+        pv = 'https://audio-ssl.itunes.apple.com/itunes-assets/a.m4a'
+        hit = dict(itunes('Hikaru Nara', 'Goose house', 'Hikaru Nara - Single', 'Anime'), previewUrl=pv)
+        songs = [song('a:2', 'Hikaru Nara'), song('a:9', 'Hikaru Nara', previewUrl='https://example.com/own.mp3')]
+        en = enricher(aliases={}, fetch=FakeHTTP({'country=us': {'results': [hit]}}))
+        idx = en.run({'songs': songs}, max_lookups=10)
+        self.assertEqual(en.cache['tracks'][enrich.track_key('Hikaru Nara', '')]['pv'], pv)
+        self.assertEqual(idx['songs']['a:2']['pv'], pv)
+        self.assertNotIn('pv', idx['songs']['a:9'])      # it has its own audio preview
+        # From the cache alone, too; a non-https preview is never kept.
+        idx2 = enricher(aliases={}, cache=en.cache, fetch=FakeHTTP()).run({'songs': songs})
+        self.assertEqual(idx2['songs']['a:2']['pv'], pv)
+        rec = enrich.parse_itunes([dict(hit, previewUrl='http://x/a.m4a')], 'Hikaru Nara', 'Goose house')
+        self.assertNotIn('pv', rec)
+
+    def test_new_songs_jump_the_lookup_queue(self):
+        old = [song(f'a:{i}', f'Song Number {i}', f'Artist {i}') for i in range(10)]
+        new = song('a:new', 'Brand New Song', 'Fresh Artist')
+        self.assertEqual(enrich.new_song_uids({'songs': old + [new]}, {'songs': old}), {'a:new'})
+        http = FakeHTTP()
+        enricher(aliases={}, fetch=http).run({'songs': old + [new]}, max_lookups=4, new_uids={'a:new'})
+        mb = [u for u in http.urls if 'musicbrainz' in u]
+        it = [u for u in http.urls if 'itunes' in u]
+        self.assertIn('Fresh+Artist', mb[0])
+        self.assertIn('Brand+New+Song', it[0])
+        # Without --prev-catalog the newest song is just more backlog.
+        http2 = FakeHTTP()
+        enricher(aliases={}, fetch=http2).run({'songs': old + [new]}, max_lookups=4)
+        self.assertNotIn('Brand+New+Song', ' '.join(http2.urls))
+
+    def test_cli_prev_catalog(self):
+        old = [song(f'a:{i}', f'Song Number {i}', f'Artist {i}') for i in range(10)]
+        new = song('a:new', 'Brand New Song', 'Fresh Artist')
+        seen = []
+        real = enrich.Enricher.run
+
+        def spy(self_, catalog, max_lookups=0, new_uids=None):
+            seen.append(new_uids)
+            return real(self_, catalog, 0, new_uids)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / 'c.json').write_text(json.dumps({'songs': old + [new]}), encoding='utf-8')
+            (d / 'p.json').write_text(json.dumps({'songs': old}), encoding='utf-8')
+            enrich.Enricher.run = spy
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = enrich.main(['--catalog', str(d / 'c.json'), '--out', str(d / 'si.json'),
+                                      '--prev-catalog', str(d / 'p.json'), '--no-libs'])
+                    rc2 = enrich.main(['--catalog', str(d / 'c.json'), '--out', str(d / 'si.json'),
+                                       '--prev-catalog', str(d / 'missing.json'), '--no-libs'])
+            finally:
+                enrich.Enricher.run = real
+        self.assertEqual((rc, rc2), (0, 0))
+        self.assertEqual(seen, [{'a:new'}, None])       # a missing previous catalog: no priority
+
     def test_cli_round_trip(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

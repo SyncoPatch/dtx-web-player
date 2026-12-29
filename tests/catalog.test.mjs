@@ -6,7 +6,7 @@ import {
   parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
   isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
-  downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex,
+  downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, lookupItunesPreview,
 } from '../js/catalog.js';
 import fs from 'node:fs';
 import { createSearchEngine } from '../js/search.js';
@@ -1130,4 +1130,77 @@ test('downloadGoogleDriveFolder: key required, error mapping, abort', async () =
   await assert.rejects(downloadGoogleDriveFolder('ROOT', 'KEY', { fetchFn: err(200, { files: [] }), signal: ac.signal }), (e) => e.name === 'AbortError');
   const empty = await downloadGoogleDriveFolder('ROOT', 'KEY', { fetchFn: err(200, { files: [] }) });
   assert.deepEqual([empty.length, empty.skipped, empty.stats], [0, [], { downloadedBytes: 0, fullBytes: 0, usedRange: false }]);
+});
+
+// ---- previews ----
+
+test('a YouTube link in a Preview column moves to youtube, never previewUrl', () => {
+  const r = parseGvizResponse(gviz(['Title', 'Artist', 'Preview', 'Download'], [
+    ['Yuunagi Song', 'Band', 'https://youtu.be/abcdefghijk', 'https://example.com/a.zip'],
+    ['Audio Song', 'Band', 'https://example.com/pre.mp3', 'https://example.com/b.zip'],
+  ]), src('yuunagi'));
+  assert.equal(r[0].youtube, 'abcdefghijk');
+  assert.equal(r[0].previewUrl, null);
+  assert.equal(r[1].previewUrl, 'https://example.com/pre.mp3');
+  assert.equal(r[1].youtube, null);
+  const { entries } = parseJsonCatalog([
+    { title: 'A', previewUrl: 'https://www.youtube.com/watch?v=zyxwvutsrqp' },
+    { title: 'B', previewUrl: 'https://youtu.be/zyxwvutsrqp', youtube: 'abcdefghijk' },
+  ], src('j'));
+  assert.deepEqual(entries.map((e) => [e.youtube, e.previewUrl]), [['zyxwvutsrqp', null], ['abcdefghijk', null]]);
+});
+
+test('applySearchIndex hydrates an iTunes preview (pv) without overwriting', () => {
+  const { entries } = parseJsonCatalog([
+    { id: '1', title: 'A' }, { id: '2', title: 'B', previewUrl: 'https://example.com/own.ogg' },
+  ], src('p'));
+  const pv = 'https://audio-ssl.itunes.apple.com/a.m4a';
+  applySearchIndex(entries, { songs: { 'p:1': { pv }, 'p:2': { pv } } });
+  assert.equal(entries[0].previewUrl, pv);
+  assert.equal(entries[1].previewUrl, 'https://example.com/own.ogg');
+});
+
+function itunesFetch(byCountry) {
+  const urls = [];
+  const fn = async (url) => {
+    urls.push(url);
+    const c = new URL(url).searchParams.get('country');
+    return { ok: true, json: async () => ({ results: byCountry[c] || [] }) };
+  };
+  return { fn, urls };
+}
+const tr = (trackName, artistName, previewUrl = `https://audio.itunes.apple.com/${encodeURIComponent(trackName)}.m4a`) =>
+  ({ trackName, artistName, previewUrl });
+
+test('lookupItunesPreview picks the matching track', async () => {
+  const { fn, urls } = itunesFetch({ us: [tr('Other Song', 'Band'), tr('Hikaru Nara (TV Size)', 'Goose house')] });
+  const url = await lookupItunesPreview({ title: 'Hikaru Nara', artist: 'Goose house' }, { fetchFn: fn });
+  assert.equal(url, 'https://audio.itunes.apple.com/Hikaru%20Nara%20(TV%20Size).m4a');
+  assert.equal(urls.length, 1);
+  const q = new URL(urls[0]).searchParams;
+  assert.equal(q.get('term'), 'Goose house Hikaru Nara');
+  assert.equal(q.get('entity'), 'song');
+  assert.equal(q.get('country'), 'us');
+});
+
+test('lookupItunesPreview rejects unrelated tracks and wrong artists', async () => {
+  const { fn } = itunesFetch({ us: [tr('Totally Different', 'Somebody'), tr('Lemonade', 'Cover Band')] });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: fn }), null);
+  // Same title, other artist: substring titles aren't enough...
+  const f2 = itunesFetch({ us: [tr('Gurenge (Cover)', 'Cover Girl')] });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: f2.fn }), null);
+  // ...and a result without a preview is skipped.
+  const f3 = itunesFetch({ us: [{ trackName: 'Gurenge', artistName: 'LiSA' }] });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: f3.fn }), null);
+});
+
+test('lookupItunesPreview asks the JP store for CJK titles, then falls back to US', async () => {
+  const { fn, urls } = itunesFetch({ jp: [tr('別の曲', '誰か')], us: [tr('怪獣の花唄', 'Vaundy')] });
+  const url = await lookupItunesPreview({ title: '怪獣の花唄', artist: 'Vaundy' }, { fetchFn: fn });
+  assert.match(url, /\.m4a$/);
+  assert.deepEqual(urls.map((u) => new URL(u).searchParams.get('country')), ['jp', 'us']);
+  const ac = new AbortController();
+  ac.abort();
+  const abortFetch = async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); };
+  await assert.rejects(lookupItunesPreview({ title: 'X Song' }, { fetchFn: abortFetch, signal: ac.signal }), { name: 'AbortError' });
 });

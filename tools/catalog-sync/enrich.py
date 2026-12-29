@@ -493,7 +493,7 @@ def parse_musicbrainz(data, artist, t2s=None):
 
 
 def parse_itunes(results, title, artist='', t2s=None, known_artists=()):
-    """iTunes Search results -> {ar, ab, gn, al, aal} or None.
+    """iTunes Search results -> {ar, ab, gn, al, aal, pv} or None (pv: the 30 s .m4a preview).
 
     With an artist: only results whose title AND artist match.
     Without: the title must be long enough, and >= 75 % of title-matching
@@ -522,6 +522,9 @@ def parse_itunes(results, title, artist='', t2s=None, known_artists=()):
         rec['ab'] = ab
     if _s(best.get('primaryGenreName')):
         rec['gn'] = _s(best['primaryGenreName'])
+    pv = next((_s(r.get('previewUrl')) for r in matches if _s(r.get('previewUrl')).startswith('https://')), '')
+    if pv:
+        rec['pv'] = pv
     al = uniq_by_key([r['trackName'] for r in matches] + [_PAREN.sub(' ', r['trackName']).strip() for r in matches],
                      t2s, exclude=[title])
     if al:
@@ -580,6 +583,12 @@ def write_json_atomic(path, data, pretty=False):
         raise
 
 
+def k_rank(kn, new_keys):
+    """Sort key for (key, count): keys in new_keys first, then by count."""
+    k, n = kn
+    return (0 if k in new_keys else 1, -n)
+
+
 def empty_cache():
     return {'version': 1, 'artists': {}, 'tracks': {}}
 
@@ -626,7 +635,7 @@ class Enricher:
         if not isinstance(entry, dict):
             return False
         age = self.now() - float(entry.get('ts') or 0)
-        positive = any(entry.get(f) for f in ('al', 'ab', 'ar', 'gn', 'aal'))
+        positive = any(entry.get(f) for f in ('al', 'ab', 'ar', 'gn', 'aal', 'pv'))
         return age < (POS_TTL if positive else NEG_TTL)
 
     def _get(self, service, url):
@@ -637,7 +646,8 @@ class Enricher:
 
     # ---- main ----
 
-    def run(self, catalog, max_lookups=0):
+    def run(self, catalog, max_lookups=0, new_uids=None):
+        """new_uids: songs added since the previous catalog; looked up first."""
         songs = [s for s in (catalog or {}).get('songs') or [] if isinstance(s, dict) and _s(s.get('title'))]
         t2s = self.t2s
         recs = {}       # uid -> song record being built
@@ -668,6 +678,8 @@ class Enricher:
             if hit.get('gn') and not is_real_genre(s.get('genre'), s) and not r.get('gn'):
                 r['gn'] = hit['gn']
                 self.stats['cache_gn'] += 1
+            if hit.get('pv') and not _s(s.get('previewUrl')) and not r.get('pv'):
+                r['pv'] = hit['pv']
             if hit.get('al'):
                 r.setdefault('al', []).extend(hit['al'])
             if hit.get('aal'):
@@ -686,7 +698,8 @@ class Enricher:
 
         # Pass 4b: network lookups
         if max_lookups > 0:
-            self._lookups(songs, recs, by_uid, artist_of, apply_track, track_cache_key, max_lookups)
+            self._lookups(songs, recs, by_uid, artist_of, apply_track, track_cache_key, max_lookups,
+                          new_uids=new_uids)
 
         # Artist table
         artist_songs = defaultdict(list)
@@ -742,6 +755,7 @@ class Enricher:
                 'ab': r.get('ab'),
                 'ar': r.get('ar'),
                 'gn': r.get('gn'),
+                'pv': r.get('pv') if not _s(s.get('previewUrl')) else None,
                 'al': uniq_by_key(al, t2s, exclude=[title])[:MAX_AL],
             }
             rec.update(self._readings_for(title, self._japanese_hint(s, r)))
@@ -780,17 +794,21 @@ class Enricher:
 
     # ---- external lookups ----
 
-    def _lookups(self, songs, recs, by_uid, artist_of, apply_track, track_cache_key, max_lookups):
+    def _lookups(self, songs, recs, by_uid, artist_of, apply_track, track_cache_key, max_lookups, new_uids=None):
         t2s = self.t2s
-        # Artist candidates by song count.
-        counts, raw = Counter(), {}
+        new_uids = set(new_uids or ())
+        # Artist candidates: those of newly added songs first, then by song count.
+        counts, raw, new_art = Counter(), {}, set()
         for uid, s in by_uid.items():
             a = artist_of(s, recs[uid])
             k = self.key(a)
             if k and k not in SKIP_ARTISTS and len(k) >= 2:
                 counts[k] += 1
                 raw.setdefault(k, a)
-        art_q = [k for k, _n in counts.most_common() if not self._fresh(self.cache['artists'].get(k))]
+                if uid in new_uids:
+                    new_art.add(k)
+        art_q = [k for k, _n in sorted(counts.most_common(), key=lambda kn: k_rank(kn, new_art))
+                 if not self._fresh(self.cache['artists'].get(k))]
 
         # Track candidates: missing artist, then missing genre, then album only.
         groups = {}
@@ -803,11 +821,14 @@ class Enricher:
             if no_artist and not eligible_title(self.key(s.get('title'))):
                 continue        # never guess an artist for a short title
             prio = 0 if no_artist else 1 if not (is_real_genre(s.get('genre'), s) or r.get('gn')) else 2
-            g = groups.setdefault(ck, {'prio': prio, 'n': 0, 'uids': [], 'song': s})
+            g = groups.setdefault(ck, {'prio': prio, 'n': 0, 'uids': [], 'song': s, 'existing': 1})
             g['prio'] = min(g['prio'], prio)
             g['n'] += 1
             g['uids'].append(uid)
-        trk_q = sorted(groups.values(), key=lambda g: (g['prio'], -g['n']))
+            if uid in new_uids:
+                g['existing'] = 0
+        # Songs new since the previous sync jump the backlog, so they're enriched the run they appear.
+        trk_q = sorted(groups.values(), key=lambda g: (g['existing'], g['prio'], -g['n']))
 
         art_budget = max_lookups - min(max_lookups // 2, len(trk_q))
         fails = Counter()
@@ -878,6 +899,15 @@ class Enricher:
 # ---------------------------------------------------------------------------
 # CLI
 
+def _uids(catalog):
+    return {_s(s.get('uid') or s.get('id')) for s in (catalog or {}).get('songs') or [] if isinstance(s, dict)} - {''}
+
+
+def new_song_uids(catalog, prev_catalog):
+    """UIDs in catalog that prev_catalog doesn't list."""
+    return _uids(catalog) - _uids(prev_catalog)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--catalog', default='catalog/community.json')
@@ -887,6 +917,8 @@ def main(argv=None):
     ap.add_argument('--cjk', default=str(REPO / 'js/data/cjk-readings.json'))
     ap.add_argument('--max-lookups', type=int, default=0, help='network requests allowed this run (0 = cache only)')
     ap.add_argument('--timeout', type=float, default=15)
+    ap.add_argument('--prev-catalog', default=None,
+                    help='the previous community.json: songs not in it are looked up first')
     ap.add_argument('--no-libs', action='store_true', help='ignore pykakasi / fugashi / pypinyin even if installed')
     a = ap.parse_args(argv)
 
@@ -900,11 +932,17 @@ def main(argv=None):
     aliases = load_json(a.aliases, {}) or {}
     cache = load_json(a.cache, None) if a.cache else None
 
+    new_uids = None
+    prev = load_json(a.prev_catalog, None) if a.prev_catalog else None
+    if isinstance(prev, dict) and isinstance(prev.get('songs'), list):
+        new_uids = new_song_uids(catalog, prev)
+        print(f'enrich: {len(new_uids)} songs new since {a.prev_catalog}', file=sys.stderr)
+
     t0 = time.time()
     en = Enricher(cjk=cjk, aliases=aliases, cache=cache, use_libs=not a.no_libs, timeout=a.timeout)
     libs = ', '.join(sorted(en.readings.libs)) or 'none (cjk-readings.json fallback)'
     print(f'enrich: optional libs: {libs}', file=sys.stderr)
-    index = en.run(catalog, max_lookups=max(0, a.max_lookups))
+    index = en.run(catalog, max_lookups=max(0, a.max_lookups), new_uids=new_uids)
     write_json_atomic(a.out, index)
     if a.cache:
         write_json_atomic(a.cache, en.cache)

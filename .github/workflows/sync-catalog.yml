@@ -65,7 +65,12 @@ jobs:
             --catalog build-catalog/community.json \
             --out build-catalog/search-index.json \
             --cache build-catalog/enrich-cache.json \
+            --prev-catalog prev-community.json \
             --max-lookups 150
+
+      # Not under build-catalog/, so never published; removed once enrich.py has run.
+      - name: Remove the previous catalog
+        run: rm -f prev-community.json
 
       - name: Validate the search index
         if: steps.enrich.outcome == 'success'

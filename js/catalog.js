@@ -675,6 +675,12 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
   const norm = Object.values(levels).map(normLevel);
   const key = dl.fileId ? 'gd:' + dl.fileId : url || `${f.title}|${f.artist || ''}`;
   const size = parseNumber(f.size);
+  let youtube = youtubeId(f.youtube);
+  let previewUrl = f.previewUrl ? String(f.previewUrl).trim() || null : null;
+  if (previewUrl && youtubeId(previewUrl)) { // a YouTube link in a Preview column: <audio> can't play it
+    youtube ||= youtubeId(previewUrl);
+    previewUrl = null;
+  }
   return {
     uid: `${source.id}:${f.id != null && f.id !== '' ? f.id : hashStr(key)}`,
     sourceId: source.id,
@@ -696,9 +702,9 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
     format: dl.format || null,
     reason: dl.reason || null,
     needsRelay: Boolean(dl.needsRelay),
-    youtube: youtubeId(f.youtube),
+    youtube,
     bannerUrl: f.bannerUrl || null,
-    previewUrl: f.previewUrl || null,
+    previewUrl,
     homepage: f.homepage || source.homepage || null,
     addedAt: parseDate(f.addedAt),
     order,
@@ -1201,8 +1207,82 @@ export function applySearchIndex(entries, searchIndex) {
     if (!e.album && si.ab) e.album = String(si.ab).trim();
     if (!e.artist && si.ar) { e.artist = String(si.ar).trim(); e.artistInferred = true; }
     if (!e.genre && si.gn) { e.genre = String(si.gn).trim(); e.genreInferred = true; }
+    if (!e.previewUrl && si.pv) e.previewUrl = si.pv; // iTunes 30 s .m4a found by enrich.py
   }
   return entries;
+}
+
+// ---- on-demand iTunes preview (30 s AAC .m4a; the Search API sends ACAO: *) ----
+
+const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+const stripBrackets = (s) => s.replace(/[(\[（【「『][^)\]）】」』]*[)\]）】」』]/g, ' ');
+const matchKey = (s) => normalizeForSearch(String(s || '')).replace(/[\s\p{P}\p{S}]+/gu, ' ').trim();
+const tokens = (s) => s.split(' ').filter((t) => t.length > 1 || CJK_RE.test(t));
+
+function overlap(a, b) {
+  const ta = new Set(tokens(a)), tb = new Set(tokens(b));
+  if (!ta.size || !tb.size) return 0;
+  let n = 0;
+  for (const t of ta) if (tb.has(t)) n++;
+  return n / Math.max(ta.size, tb.size);
+}
+
+// 4 equal, 3 equal without (…) / […] parts, 2 substring, 1 strong token overlap, 0 unrelated.
+function nameScore(want, got) {
+  const pairs = [[matchKey(want), matchKey(got)], [matchKey(stripBrackets(want)), matchKey(stripBrackets(got))]];
+  let best = 0;
+  for (const [i, [a, b]] of pairs.entries()) {
+    if (!a || !b) continue;
+    if (a === b || a.replace(/ /g, '') === b.replace(/ /g, '')) return i ? 3 : 4;
+    const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+    const minLen = CJK_RE.test(short) ? 2 : 3;
+    if (short.length >= minLen && long.includes(short) && short.length / long.length >= 0.3) best = Math.max(best, 2);
+    else if (overlap(a, b) >= 0.6) best = Math.max(best, 1);
+  }
+  return best;
+}
+
+// The best iTunes result for the entry, or null. With a listed artist, a
+// non-matching artist needs an exact title ("Gurenge (Cover)" by someone else is out).
+function pickItunesResult(entry, results) {
+  let best = null, bestScore = 0;
+  for (const r of results || []) {
+    const pv = r?.previewUrl;
+    if (typeof pv !== 'string' || !/^https:\/\//i.test(pv)) continue;
+    const t = nameScore(entry.title, r.trackName || '');
+    if (!t) continue;
+    let a = 0;
+    if (entry.artist) {
+      a = nameScore(entry.artist, r.artistName || '');
+      if (!a && t < 4) continue;
+    }
+    const score = t * 4 + a;
+    if (score > bestScore) { best = pv; bestScore = score; }
+  }
+  return best;
+}
+
+export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = null } = {}) {
+  const title = String(entry?.title || '').trim();
+  if (!title) return null;
+  const artist = String(entry?.artist || '').trim();
+  const term = artist ? `${artist} ${title}` : title;
+  const countries = CJK_RE.test(term) ? ['jp', 'us'] : ['us'];
+  for (const country of countries) {
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=5&country=${country}`;
+    let data;
+    try {
+      const res = await fetchFn(url, { signal });
+      if (!res.ok) continue;
+      data = await res.json();
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      continue;
+    }
+    const pv = pickItunesResult({ title, artist }, data?.results);
+    if (pv) return pv;
+  }
+  return null;
 }
 
 let defaultSearchEngine = null;
