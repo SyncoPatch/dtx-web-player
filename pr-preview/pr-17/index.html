@@ -227,6 +227,15 @@
         <p id="cats-add-msg" class="panel-note" hidden></p>
         <div class="panel-foot"><button id="cats-add-btn" class="btn primary">Add &amp; Load</button></div>
       </form>
+      <form id="cats-gdrive">
+        <h3>Google Drive API key</h3>
+        <div class="cats-gdrive-row">
+          <input id="cats-gdrive-key" type="password" placeholder="Optional: override with your own Drive API key" autocomplete="off" spellcheck="false" aria-label="Google Drive API key">
+          <button id="cats-gdrive-save" class="btn small primary">Save</button>
+          <button id="cats-gdrive-clear" type="button" class="btn small">Clear</button>
+        </div>
+        <p id="cats-gdrive-stat" class="panel-note"></p>
+      </form>
     </div>
     <div id="cats-directory" role="tabpanel" hidden>
       <input id="catd-search" type="search" placeholder="Filter charters, packs, hosts…" autocomplete="off" spellcheck="false">

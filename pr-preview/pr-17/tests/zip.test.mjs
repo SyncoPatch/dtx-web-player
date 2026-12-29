@@ -257,6 +257,29 @@ test('extractRemoteZip: HEAD 405 or a failing HEAD falls back to one plain GET',
   }
 });
 
+test('extractRemoteZip: a known size skips HEAD and goes straight to 206 Range', async () => {
+  const raw = readFileSync(join(dir, 'remote.zip'));
+  const srv = mockServer(raw, { head: 'throw' });
+  const entries = await extractRemoteZip('https://example.test/remote.zip', { skip: isVideo, fetchFn: srv.fetchFn, size: raw.length });
+  await checkRemoteContents(entries);
+  assert.ok(srv.log.every((l) => l.method === 'GET' && l.range));
+  assert.deepEqual(srv.ranges()[0], [raw.length - (22 + 65535 + 20), raw.length]);
+  assert.equal(entries.stats.usedRange, true);
+  assert.equal(entries.stats.fullBytes, raw.length);
+});
+
+test('extractRemoteZip: a refused Range request falls back to a plain GET', async () => {
+  const raw = readFileSync(join(dir, 'remote.zip'));
+  const srv = mockServer(raw);
+  const fetchFn = async (url, opts = {}) => {
+    if (opts.headers?.Range) throw new TypeError('Failed to fetch');
+    return srv.fetchFn(url, opts);
+  };
+  const entries = await extractRemoteZip('https://example.test/remote.zip', { skip: isVideo, fetchFn, size: raw.length });
+  await checkRemoteContents(entries);
+  assert.deepEqual(entries.stats, { downloadedBytes: raw.length, fullBytes: raw.length, usedRange: false });
+});
+
 test('extractRemoteZip: small files and no skip use a plain GET', async () => {
   const srv = mockServer(readFileSync(join(dir, 'basic.zip'))); // under 2 MiB
   const entries = await extractRemoteZip('https://example.test/basic.zip', { skip: isVideo, fetchFn: srv.fetchFn });
