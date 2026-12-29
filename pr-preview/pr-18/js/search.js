@@ -471,13 +471,13 @@ export function createSearchEngine({ aliases = null, cjkReadings = null, searchI
     if (genre) addText(b, genre, W.album, RAW, `genre: ${genre}`, 'genre', true);
 
     // meta
-    const meta = (v, name) => { const s = str(v); if (s) addText(b, s, W.meta, RAW, `${name}: ${s}`, name, false); };
+    const meta = (v, name, withPhonetics = false) => { const s = str(v); if (s) addText(b, s, W.meta, RAW, `${name}: ${s}`, name, withPhonetics); };
     if (kind === 'library') {
       meta(item.folder, 'folder');
       for (const d of item.dtxs || []) { meta(d?.title, 'chart'); meta(d?.label, 'chart'); }
       for (const bx of item.boxPath || []) { meta(bx?.title, 'box'); meta(bx?.genre, 'box'); }
     } else {
-      meta(item.charter, 'charter');
+      meta(item.charter, 'charter', true);
       meta(item.comment, 'comment');
       meta(item.folder, 'folder');
       meta(item.sourceName, 'source');
