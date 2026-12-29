@@ -245,6 +245,27 @@ class TestBlogger(unittest.TestCase):
         self.assertEqual(s['youtube'], 'abcdefghijk')
         self.assertEqual(s['uid'], 'bvg:1BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB')
 
+    def test_bvg_bare_rating(self):
+        body = f'<a href="{DRIVE_B}">Google Drive</a>'
+        (s,) = finish(sync.parse_blog_feed(feed(post('Rush - YYZ [71]', body)), src('bvg'))[0], src('bvg'))
+        self.assertEqual((s['title'], s['artist'], s['levels']), ('YYZ', 'Rush', {'ext': 71}))
+        # a labelled tag wins; other sources keep "[71]" in the title
+        (t,) = finish(sync.parse_blog_feed(feed(post('Rush - YYZ [M80] [71]', body)), src('bvg'))[0], src('bvg'))
+        self.assertEqual((t['title'], t['levels']), ('YYZ', {'mas': 80}))
+        (f,) = finish(sync.parse_blog_feed(feed(post('Rush - YYZ [71]', body)), src('favor'))[0], src('favor'))
+        self.assertEqual((f['title'], f.get('levels')), ('YYZ [71]', None))
+
+    def test_approved_numbered_post_title(self):
+        body = ('<div>Bloom Again /Artist Z</div><div>180BPM : 3.00/5.00/7.00/8.50</div>'
+                f'<a href="{DRIVE_A}">Download</a>')
+        (s,) = finish(sync.parse_blog_feed(feed(post('#1322. Bloom Again', body)), src('approved'))[0], src('approved'))
+        self.assertEqual((s['title'], s['artist'], s['bpm']), ('Bloom Again', 'Artist Z', 180))
+        self.assertEqual(s['levels'], {'bsc': 3, 'adv': 5, 'ext': 7, 'mas': 8.5})
+        # no "Title / Artist" anywhere: the post title minus its number
+        (t,) = finish(sync.parse_blog_feed(feed(post('#1323. Lonely', f'<a href="{DRIVE_B}">DL</a>')),
+                                           src('approved'))[0], src('approved'))
+        self.assertEqual((t['title'], t.get('artist')), ('Lonely', None))
+
 
 DRIVE_HTML = '''<html><head><title>Charter</title></head><body><div class="flip-entries">
 <div class="flip-entry" id="entry-1FILEAAAAAAAAAAAAAAAAAAAAAAAAAAAA"><div class="flip-entry-info">
@@ -360,12 +381,167 @@ class TestAssembly(unittest.TestCase):
         self.assertEqual(extra[0]['folderId'], '1NEWFOLDERxxxxxxxxxxxxxxxxxxxxxxx')
         self.assertEqual(extra[2]['item'], 'somedtxitem')
 
-    def test_hapadona_soft(self):
-        data = {'data': {'songs': [{'id': 7, 'title': 'H', 'artist': 'A', 'downloadUrl': 'https://dtx.hapadona.com/d/7.zip',
-                                    'levels': {'Master': 8.2}}, {'name': 'no link'}]}}
-        (s,) = finish(sync.parse_hapadona(data, src('hapadona')), src('hapadona'))
-        self.assertEqual((s['uid'], s['levels']), ('hapadona:7', {'mas': 8.2}))
-        self.assertEqual(sync.parse_hapadona({'unexpected': True}, src('hapadona')), [])
+    def test_sources(self):
+        ids = [s['id'] for s in sync.SOURCES]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertNotIn('chadimacoy-grst', ids)
+        for s in sync.SOURCES:
+            self.assertIn(s['type'], sync.FETCHERS, s['id'])
+        self.assertEqual(src('approved-official-od')['type'], 'onedrive-page')
+        self.assertEqual(src('rb-fnf')['charter'], '00010002 (RB/FnF)')
+
+
+HAPA_PAGE1 = {'data': {'simfiles': {'count': 3, 'data': [
+    {'id': '400', 'title': '約束の園', 'artist': 'Dragon Guardian', 'bpm': 160, 'displayId': 413,
+     'googleDriveFileId': None, 'downloadUrl': DRIVE_A, 'previewUrl': 'https://chart.hapadona.com/400/preview.mp3',
+     'videoPreviewUrl': '', 'publishDate': '2026-12-22',
+     'dtxFiles': [{'label': 'ADVANCED', 'level': 60}, {'label': 'BASIC', 'level': 36}, {'label': 'EXTREME', 'level': 74},
+                  {'label': 'FULL', 'level': 86}, {'label': 'MASTER', 'level': 84}]},
+    {'id': '12', 'title': 'Drive Only', 'artist': 'X', 'bpm': 120, 'googleDriveFileId': '1BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+     'downloadUrl': None, 'previewUrl': None, 'videoPreviewUrl': 'https://youtu.be/abcdefghijk', 'publishDate': None,
+     'dtxFiles': [{'label': 'MASTER', 'level': 85}]},
+]}}}
+HAPA_PAGE2 = {'data': {'simfiles': {'count': 3, 'data': [
+    {'id': '1', 'title': 'Last', 'artist': 'Y', 'downloadUrl': 'https://example.com/l.zip', 'dtxFiles': []}]}}}
+
+
+class TestHapadona(unittest.TestCase):
+    def test_parse_graphql(self):
+        raw, count = sync.parse_hapadona_graphql(HAPA_PAGE1, src('hapadona'))
+        self.assertEqual(count, 3)
+        a, b = finish(raw, src('hapadona'))
+        self.assertEqual(a['uid'], 'hapadona:400')
+        self.assertEqual((a['title'], a['artist'], a['bpm'], a['charter']), ('約束の園', 'Dragon Guardian', 160, 'Hapadona'))
+        self.assertEqual(a['levels'], {'bsc': 36, 'adv': 60, 'ext': 74, 'mas': 84, 'real': 86})
+        self.assertEqual(a['url'], DRIVE_A)
+        self.assertEqual(a['previewUrl'], 'https://chart.hapadona.com/400/preview.mp3')
+        self.assertEqual(a['bannerUrl'], 'https://chart.hapadona.com/400/preview.jpg')
+        self.assertEqual(a['addedAt'], 1797897600000)
+        self.assertNotIn('youtube', a)
+        self.assertEqual(b['url'], 'https://drive.google.com/file/d/1BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/view')
+        self.assertEqual(b['previewUrl'], 'https://chart.hapadona.com/12/preview.mp3')
+        self.assertEqual(b['youtube'], 'abcdefghijk')
+
+    def test_paginates(self):
+        bodies = []
+
+        def post(body):
+            bodies.append(body)
+            return HAPA_PAGE1 if body['variables']['page'] == 1 else HAPA_PAGE2
+        songs = sync.fetch_hapadona(src('hapadona'), 5, post=post)
+        self.assertEqual([s['title'] for s in songs], ['約束の園', 'Drive Only', 'Last'])
+        self.assertEqual([b['variables'] for b in bodies],
+                         [{'scope': 'PUBLISHED', 'page': 1, 'pageSize': 100}, {'scope': 'PUBLISHED', 'page': 2, 'pageSize': 100}])
+        self.assertIn('simfiles(scope: $scope', bodies[0]['query'])
+
+    def test_errors(self):
+        with self.assertRaises(RuntimeError):
+            sync.parse_hapadona_graphql({'errors': [{'message': 'bad scope'}]}, src('hapadona'))
+
+
+JUMPROCKS = {'Version': 1, 'Maps': {
+    'doradora-busters.bjson': {
+        'Id': '9623459e-43f7-43c3-881e-737367afd4d5', 'Title': 'ドラドラバスターズ', 'Artist': 'LADYBABY',
+        'Mapper': 'Jumprocks', 'Difficulty': 4, 'DifficultyString': '8.00', 'Tags': 'n.i.c.k nick dtx-level-80',
+        'RomanTitle': 'Doradora Busters', 'ImageUrl': 'https://i.scdn.co/image/abc',
+        'DownloadUrl': 'https://f005.backblazeb2.com/file/DrumGameDTX/LADYBABY%20-%20Doradora%20Busters.zip',
+        'YouTubeId': 'w2osuiNKte0', 'Date': '2026-12-24', 'MedianBPM': 190},
+    'no-mapper.bjson': {'Title': 'Plain', 'Artist': 'B', 'DifficultyString': '', 'DownloadUrl': 'https://x/p.zip'},
+    'broken.bjson': {'Artist': 'no title'},
+}}
+
+
+class TestJumprocks(unittest.TestCase):
+    def test_parse(self):
+        a, b = finish(sync.parse_jumprocks(JUMPROCKS, src('jumprocks')), src('jumprocks'))
+        self.assertEqual(a['uid'], 'jumprocks:9623459e-43f7-43c3-881e-737367afd4d5')
+        self.assertEqual((a['title'], a['artist'], a['charter'], a['folder']),
+                         ('ドラドラバスターズ', 'LADYBABY', 'Jumprocks', 'Doradora Busters'))
+        self.assertEqual((a['bpm'], a['levels'], a['genre']), (190, {'ext': 8}, 'n.i.c.k nick dtx-level-80'))
+        self.assertEqual((a['youtube'], a['bannerUrl']), ('w2osuiNKte0', 'https://i.scdn.co/image/abc'))
+        self.assertEqual(a['addedAt'], 1798070400000)
+        self.assertTrue(a['url'].startswith('https://f005.backblazeb2.com/'))
+        self.assertEqual((b['uid'], b['charter'], b.get('levels')), ('jumprocks:no-mapper.bjson', 'Jumprocks', None))
+
+
+SID = 'u!aHR0cHM6Ly8xZHJ2Lm1zL2Yvcy9hYmM'
+
+
+class TestOneDrive(unittest.TestCase):
+    def test_share_id(self):
+        self.assertEqual(sync.onedrive_share_id('https://1drv.ms/f/s/abc'), SID)
+        self.assertNotIn('=', sync.onedrive_share_id('https://1drv.ms/u/s!AsWxl5wJ5LnQhw8ZamX1rT6zKzj3?e=ADpaBB'))
+
+    def test_walk(self):
+        drive = 'abcd1234'
+        ref = {'driveId': drive}
+        root = {'id': 'ABCD1234!100', 'name': 'Root', 'folder': {'childCount': 2}, 'parentReference': ref}
+        tree = {
+            'ABCD1234!100': [
+                {'id': 'ABCD1234!1', 'name': '.508. Queen - Bohemian Rhapsody.zip', 'size': 1000, 'file': {}, 'parentReference': ref},
+                {'id': 'ABCD1234!2', 'name': 'readme.txt', 'file': {}, 'parentReference': ref},
+                {'id': 'ABCD1234!200', 'name': 'DTXFiles.GITADORA', 'folder': {}, 'parentReference': ref},
+            ],
+            'ABCD1234!200': [
+                {'id': 'ABCD1234!3', 'name': '001. 緑茶 - 曲名.rar', 'size': 55, 'file': {}, 'parentReference': ref},
+                {'id': 'ABCD1234!300', 'name': 'deeper', 'folder': {}, 'parentReference': ref},
+            ],
+            'ABCD1234!300': [{'id': 'ABCD1234!4', 'name': 'Deep.7z', 'file': {}, 'parentReference': ref}],
+        }
+        calls = []
+
+        def children(drive_id, item_id):
+            calls.append((drive_id, item_id))
+            return tree[item_id]
+        source = {'id': 'od', 'name': 'OD', 'type': 'onedrive-folder', 'url': 'https://1drv.ms/f/s/abc', 'charter': 'C'}
+        songs = finish(sync.walk_onedrive(root, SID, source, children, max_depth=1, delay=0), source)
+        self.assertNotIn((drive, 'ABCD1234!300'), calls)  # max_depth
+        self.assertEqual(len(songs), 2)
+        q, r = songs
+        self.assertEqual((q['title'], q['artist'], q['size']), ('Bohemian Rhapsody', 'Queen', 1000))
+        self.assertEqual(q['url'], f'https://onedrive.live.com/?cid={drive}&id=ABCD1234!1#odshare={SID}')
+        self.assertEqual(q['uid'], 'od:ABCD1234!1')
+        self.assertNotIn('genre', q)
+        self.assertEqual((r['title'], r['artist'], r['genre'], r['filename']), ('曲名', '緑茶', 'GITADORA', '001. 緑茶 - 曲名.rar'))
+        self.assertEqual(r['homepage'], 'https://1drv.ms/f/s/abc')
+
+        genre_src = dict(source, genre='GFDM Classic')
+        (g, *_rest) = sync.walk_onedrive(root, SID, genre_src, children, max_depth=0, delay=0)
+        self.assertEqual(g['genre'], 'GFDM Classic')
+
+    def test_single_file_share(self):
+        root = {'id': 'X!1', 'name': 'Pack.zip', 'size': 9, 'file': {}}
+        source = sync._onedrive('od-single', 'https://1drv.ms/u/s!SingleFileExample', 'Charter', 'OneDrive Pack')
+        (s,) = finish(sync.walk_onedrive(root, 'u!x', source, lambda *_: self.fail('no listing')), source)
+        self.assertEqual((s['url'], s['genre'], s['title']), (source['url'], 'OneDrive Pack', 'Pack'))
+
+    def test_page_links(self):
+        page = ('<a href="https://1drv.ms/f/s!AAA">DrumMania V6</a> <a href="https://1drv.ms/f/s!BBB"><b>GITADORA</b> '
+                'HIGH-VOLTAGE</a> <a href="https://1drv.ms/u/s!CCC">DTX Template</a> '
+                '<a href="https://1drv.ms/f/s!AAA">DrumMania V6 (again)</a> <a href="https://drive.google.com/x">Drive</a>')
+        self.assertEqual(sync.parse_onedrive_page(page),
+                         [('https://1drv.ms/f/s!AAA', 'DrumMania V6'), ('https://1drv.ms/f/s!BBB', 'GITADORA HIGH-VOLTAGE')])
+
+    def test_api_retries_once_on_401(self):
+        tokens, gets = [], []
+        orig = sync.http_request
+
+        def fake(url, timeout=None, retries=2, data=None, headers=None, method=None):
+            if url == sync.OD_BADGER_URL:
+                tokens.append(1)
+                return json.dumps({'token': f't{len(tokens)}'}).encode()
+            gets.append(headers['Authorization'])
+            if len(gets) == 1:
+                raise sync.HTTPStatusError('401', 401)
+            return b'{"ok": true}'
+        sync.http_request = fake
+        sync._od_token['token'] = None
+        try:
+            self.assertEqual(sync.onedrive_api('https://api.onedrive.com/v1.0/x', redeem=True), {'ok': True})
+        finally:
+            sync.http_request = orig
+            sync._od_token['token'] = None
+        self.assertEqual(gets, ['Badger t1', 'Badger t2'])
 
 
 @unittest.skipUnless(shutil.which('node'), 'node not installed')
@@ -380,6 +556,16 @@ class TestBrowserParser(unittest.TestCase):
                             'addedAt': '2025-01-02T00:00:00Z', 'size': 123}, src('furukon')),
             sync.make_song({'title': 'Rar', 'url': DRIVE_B, 'filename': 'Rar.rar'}, src('ryokucha')),
         ]
+        od_url = f'https://onedrive.live.com/?cid=abcd1234&id=ABCD1234!1#odshare={SID}'
+        songs += [
+            sync.make_song({'id': 'ABCD1234!1', 'title': 'OD Zip', 'url': od_url, 'filename': 'A - OD Zip.zip'}, src('rb-fnf')),
+            sync.make_song({'id': 'ABCD1234!2', 'title': 'OD Rar', 'url': od_url.replace('!1#', '!2#'),
+                            'filename': 'A - OD Rar.rar'}, src('rb-fnf')),
+            sync.make_song({'title': 'OD Pack', 'url': 'https://1drv.ms/u/s!SingleFileExample'},
+                           sync._onedrive('od-single', 'https://1drv.ms/u/s!SingleFileExample', 'Charter', 'OneDrive Pack')),
+            *[sync.make_song(f, src('hapadona')) for f in sync.parse_hapadona_graphql(HAPA_PAGE1, src('hapadona'))[0]],
+            *[sync.make_song(f, src('jumprocks')) for f in sync.parse_jumprocks(JUMPROCKS, src('jumprocks'))],
+        ]
         cat = {'version': 1, 'name': 'x', 'generatedAt': 'now', 'sourceStatus': [{'id': 'furukon', 'ok': True}],
                'songs': songs}
         js = ("import(process.argv[1]).then((m) => { let s = ''; process.stdin.on('data', (d) => s += d);"
@@ -390,7 +576,19 @@ class TestBrowserParser(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         r = json.loads(res.stdout)
         self.assertEqual(r['kind'], 'songs')
-        z, rar = r['entries']
+        z, rar, od_zip, od_rar, od_pack, hapa_a, hapa_b, jr_a, jr_b = r['entries']
+        for e in (od_zip, od_pack):
+            self.assertEqual((e['direct'], e['host']), (True, 'onedrive'), e['title'])
+            self.assertEqual(e['downloadUrl'], e['url'])  # resolved at download time
+        self.assertEqual(od_zip['uid'], 'community:rb-fnf:ABCD1234!1')
+        self.assertEqual((od_rar['direct'], od_rar['host'], od_rar['format']), (False, 'onedrive', 'rar'))
+        for e in (hapa_a, hapa_b):
+            self.assertEqual((e['direct'], e['host']), (True, 'gdrive'), e['title'])
+        self.assertEqual(hapa_a['levels'], {'bsc': 36, 'adv': 60, 'ext': 74, 'mas': 84, 'real': 86})
+        self.assertEqual(hapa_b['downloadUrl'], 'https://drive.usercontent.google.com/download?id=1BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&export=download&confirm=t')
+        self.assertEqual((jr_a['direct'], jr_a['host'], jr_a['folder'], jr_a['level']), (False, 'backblaze', 'Doradora Busters', 8))
+        self.assertTrue(jr_a['reason'])
+        self.assertEqual(jr_b['host'], 'direct')
         self.assertEqual(z['uid'], 'community:furukon:1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')
         self.assertEqual((z['title'], z['artist'], z['charter'], z['bpm']), ('Zip', 'A', 'Furukon', 180))
         self.assertEqual(z['levels'], {'bsc': 2.3, 'mas': 9.1})

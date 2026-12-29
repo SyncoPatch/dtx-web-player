@@ -189,8 +189,7 @@ function parseDate(v) {
 // ---- download links ----
 
 const NON_CORS_HOSTS = [
-  ['1drv.ms', 'onedrive', 'OneDrive'],
-  ['onedrive.live.com', 'onedrive', 'OneDrive'],
+  ['backblazeb2.com', 'backblaze', 'Backblaze B2'],
   ['mega.nz', 'mega', 'MEGA'],
   ['mega.co.nz', 'mega', 'MEGA'],
   ['mediafire.com', 'mediafire', 'MediaFire'],
@@ -247,6 +246,19 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '') {
     }
   }
 
+  // OneDrive: single files download through the anonymous Badger API
+  // (resolveOneDriveDownloadUrl, at download time); folders can't.
+  if (hostIs(host, '1drv.ms') || hostIs(host, 'onedrive.live.com')) {
+    const isChild = host === 'onedrive.live.com' && oneDriveChild(u);
+    const isFolder = !isChild && (hostIs(host, '1drv.ms')
+      ? /^\/f\//.test(path)
+      : /^folder/i.test(u.searchParams.get('ithint') || ''));
+    if (isFolder) return { url: raw, direct: false, host: 'onedrive-folder', reason: 'OneDrive folder — open in browser to pick files' };
+    const format = archiveFormat(filenameHint);
+    if (format) return { url: raw, direct: false, host: 'onedrive', format, reason: ARCHIVE_REASON };
+    return { url: raw, direct: true, host: 'onedrive', needsAsyncResolve: true };
+  }
+
   for (const [domain, id, label] of NON_CORS_HOSTS) {
     if (hostIs(host, domain)) {
       return { url: raw, direct: false, host: id, reason: `${label} doesn't allow in-browser downloads — download it, then import the file` };
@@ -256,6 +268,88 @@ export function resolveDownloadUrl(rawUrl, filenameHint = '') {
   const format = archiveFormat(filenameHint) || archiveFormat(lastSegment(path));
   if (format) return { url: raw, direct: false, host: 'direct', format, reason: ARCHIVE_REASON };
   return { url: raw, direct: true, host: 'direct' };
+}
+
+// ---- OneDrive (anonymous Badger token flow; CORS + Range enabled) ----
+
+const OD_BADGER_URL = 'https://api-badgerp.svc.ms/v1.0/token';
+const OD_APP_ID = '5cbed6ac-a083-4e14-b191-b4ba07653de2';
+const OD_API = 'https://api.onedrive.com/v1.0';
+const OD_TOKEN_TTL = 25 * 60 * 1000;
+let odAuth = { token: null, expiresAt: 0 };
+const redeemedShares = new Set();
+
+export function resetOneDriveAuthCache() {
+  odAuth = { token: null, expiresAt: 0 };
+  redeemedShares.clear();
+}
+
+// A file inside a shared folder, as written by tools/catalog-sync:
+// https://onedrive.live.com/?cid=<driveId>&id=<itemId>#odshare=<shareId>
+function oneDriveChild(u) {
+  const driveId = u.searchParams.get('cid');
+  const itemId = u.searchParams.get('id');
+  const share = /(?:^#?|[#&])odshare=([^&]+)/.exec(u.hash)?.[1];
+  if (!driveId || !itemId || !share) return null;
+  let shareId = share;
+  try { shareId = decodeURIComponent(share); } catch { /* keep */ }
+  return { driveId, itemId, shareId };
+}
+
+// 'u!' + unpadded base64url of the UTF-8 share URL (Graph "shares" encoding).
+function oneDriveShareId(url) {
+  let bin = '';
+  for (const b of new TextEncoder().encode(url)) bin += String.fromCharCode(b);
+  return 'u!' + btoa(bin).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+async function badgerToken(fetchFn, signal) {
+  if (odAuth.token && Date.now() < odAuth.expiresAt) return odAuth.token;
+  const resp = await fetchFn(OD_BADGER_URL, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ appId: OD_APP_ID }), signal,
+  });
+  if (!resp.ok) throw new Error(`OneDrive sign-in failed: HTTP ${resp.status}`);
+  const token = (await resp.json())?.token;
+  if (!token) throw new Error('OneDrive sign-in failed: no token');
+  redeemedShares.clear();
+  odAuth = { token, expiresAt: Date.now() + OD_TOKEN_TTL };
+  return token;
+}
+
+// A OneDrive file link (a share link, or a folder-child link) ->
+// { url (short-lived pre-authenticated download URL), name, size }.
+export async function resolveOneDriveDownloadUrl(rawUrl, { fetchFn = fetch, signal = null } = {}) {
+  const raw = String(rawUrl ?? '').trim();
+  let u;
+  try { u = new URL(raw); } catch { throw new Error('Not a OneDrive link'); }
+  const child = u.hostname.toLowerCase() === 'onedrive.live.com' ? oneDriveChild(u) : null;
+
+  const attempt = async (token) => {
+    const api = (url, redeem) => fetchFn(url, {
+      headers: redeem ? { Authorization: 'Badger ' + token, Prefer: 'autoredeem' } : { Authorization: 'Badger ' + token },
+      signal,
+    });
+    if (!child) return api(`${OD_API}/shares/${oneDriveShareId(raw)}/driveItem`, true);
+    if (!redeemedShares.has(child.shareId)) {
+      const r = await api(`${OD_API}/shares/${child.shareId}/driveItem?$select=id`, true);
+      if (!r.ok) return r;
+      redeemedShares.add(child.shareId);
+    }
+    return api(`${OD_API}/drives/${encodeURIComponent(child.driveId)}/items/${encodeURIComponent(child.itemId)}`, false);
+  };
+
+  let resp = await attempt(await badgerToken(fetchFn, signal));
+  if (resp.status === 401 || resp.status === 403) {
+    resetOneDriveAuthCache();
+    resp = await attempt(await badgerToken(fetchFn, signal));
+  }
+  if (!resp.ok) throw new Error(`OneDrive: HTTP ${resp.status}`);
+  const data = await resp.json();
+  const downloadUrl = data?.['@content.downloadUrl'];
+  if (data?.folder && !downloadUrl) throw new Error('This OneDrive link is a folder, not a single ZIP file');
+  if (!downloadUrl) throw new Error('OneDrive did not return a download URL for this file');
+  if (archiveFormat(data.name)) throw new Error(ARCHIVE_REASON);
+  return { url: downloadUrl, name: data.name || '', size: Number(data.size) || 0 };
 }
 
 // ---- source input ----

@@ -2,7 +2,8 @@
 """Build the DTX Web Player community catalog (catalog/community.json).
 
 Zero-mirror static indexer: reads public community sources (Google Sheets,
-Blogger feeds, public Google Drive folders, archive.org items, Hapadona) and
+Blogger feeds, public Google Drive / OneDrive folders, archive.org items,
+Hapadona, Jumprocks) and
 writes one compact JSON index that js/catalog.js `parseJsonCatalog` reads.
 Nothing is downloaded or re-hosted; every song keeps its original link.
 
@@ -18,6 +19,7 @@ file as a meta-index and ignore "songs".
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import html
 import io
@@ -47,6 +49,11 @@ def _drive(id_, folder, charter, genre='', name=None):
             'charter': charter, 'genre': genre}
 
 
+def _onedrive(id_, url, charter, genre='', name=None):
+    return {'id': id_, 'name': name or charter, 'type': 'onedrive-folder', 'url': url, 'charter': charter,
+            'genre': genre}
+
+
 SOURCES = [
     {'id': 'furukon', 'name': 'Furukon Simfiles', 'type': 'google-sheet',
      'spreadsheetId': '1YVuBrIXrRFgKbXQ1uz95bMiQCka-sbmuVNcudELhC3A', 'homepage': 'https://dtx.furukon.com/',
@@ -65,7 +72,7 @@ SOURCES = [
     {'id': 'dulcedemamon', 'name': 'Dulce de Mamon.', 'type': 'blogspot', 'host': 'dulcedemamon.blogspot.com',
      'charter': 'Dulce de Mamon.', 'titleFormat': 'artist-title'},
     {'id': 'bvg', 'name': 'BlindedVanguard573', 'type': 'blogspot', 'host': 'bvgdtxshowcase.blogspot.com',
-     'charter': 'BlindedVanguard573', 'titleFormat': 'artist-title'},
+     'charter': 'BlindedVanguard573', 'titleFormat': 'artist-title', 'bareLevel': 'ext'},
     {'id': 'favor', 'name': 'Favor', 'type': 'blogspot', 'host': 'favordtx.blogspot.com',
      'charter': 'Favor', 'titleFormat': 'artist-title'},
 
@@ -87,7 +94,6 @@ SOURCES = [
     _drive('ryokucha', '1slDn9ThvEJfNpnFCAHkZYyu4U3S-jqDu', '緑茶シンドローム'),
     _drive('itsxosm', '1jkxxWprEr0hwMPsSJ04rVSTV63hDBFkw', 'itsxosm', 'Rock Band / C3'),
     _drive('theawkwardtofu', '1etGXzcNoS_IohjMlep9I59fvPnR4x3ve', 'TheAwkwardTofu'),
-    _drive('chadimacoy-grst', '1oi8q3or8e2H3sp08F2BITMW09nCr10q8', 'chadimacoy', 'GRST Synced', 'chadimacoy — GRST Synced'),
     _drive('dsct', '11GhiD-lzDWRYE3Okya4EgcgnEZBzv0jy', 'DSCT'),
     _drive('johnsmith', '1e7v_6y3unMYXa3kUVHVUow_BxFj4jBgO', 'John Smith'),
     _drive('kenny01', '1Ju1zFSZ_mlreSJ3Dv7uFy1Kqg5yyIwyw', 'kenny01'),
@@ -105,18 +111,39 @@ SOURCES = [
 
     {'id': 'hapadona', 'name': 'Hapadona', 'type': 'hapadona', 'apiBase': 'https://api.dtx.hapadona.com',
      'homepage': 'https://dtx.hapadona.com/', 'charter': 'Hapadona'},
+    {'id': 'jumprocks', 'name': 'Jumprocks (Drum Game DTX)', 'type': 'jumprocks',
+     'url': 'https://jumprocks1.github.io/drum-game/dtx-maps.json',
+     'homepage': 'https://jumprocks1.github.io/drum-game/dtx/', 'charter': 'Jumprocks'},
+
+    _onedrive('rb-fnf', 'https://1drv.ms/f/c/d1ad294828a88a5e/IgBeiqgoSCmtIIDRSgEAAAAAAbP7mzy3PcsbUEEHqjIkZ9A?e=Je5tVK',
+              '00010002 (RB/FnF)', name='Rock Band & Fortnite Festival (00010002)'),
+    {'id': 'approved-official-od', 'name': 'APPROVED — GITADORA / DrumMania Official (OneDrive)', 'type': 'onedrive-page',
+     'url': 'https://approvedtx.blogspot.com/p/gitadora-drummania.html', 'charter': 'APPROVED'},
+    _onedrive('approved-classic-od', 'https://1drv.ms/f/s!AkFLx6UquiX2hjqz4g7U9429wHAD', 'APPROVED', 'GFDM Classic',
+              'APPROVED — GFDM Classic (OneDrive)'),
+    _onedrive('ishiinu-od', 'https://1drv.ms/f/c/262467b6adb423c9/IgDJI7SttmckIIAmagAAAAAAARc2EzQP7vZeLrNjLd3ZRxM?e=P6MLcM',
+              'いしいぬ', name='いしいぬ (OneDrive)'),
 ]
 
 # Which source kinds carry the richest metadata (dedupe keeps the best).
-TYPE_RANK = {'google-sheet': 3, 'blogspot': 3, 'hapadona': 2, 'archive-org': 2, 'gdrive-folder': 1}
+TYPE_RANK = {'google-sheet': 3, 'blogspot': 3, 'hapadona': 2, 'jumprocks': 2, 'archive-org': 2, 'gdrive-folder': 1,
+             'onedrive-folder': 1, 'onedrive-page': 1}
 
 # ---- HTTP ----
 
-def http_get(url, timeout=DEFAULT_TIMEOUT, retries=2):
+class HTTPStatusError(RuntimeError):
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
+
+
+def http_request(url, timeout=DEFAULT_TIMEOUT, retries=2, data=None, headers=None, method=None):
+    """Bytes of a GET (or a POST with `data`); HTTPStatusError carries the HTTP code."""
     last = None
+    hdrs = {'User-Agent': UA, 'Accept-Language': 'en', **(headers or {})}
     for attempt in range(retries + 1):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept-Language': 'en'})
+            req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as e:
@@ -127,7 +154,12 @@ def http_get(url, timeout=DEFAULT_TIMEOUT, retries=2):
             last = e
         if attempt < retries:
             time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f'GET {url}: {last}')
+    raise HTTPStatusError(f"{method or ('POST' if data is not None else 'GET')} {url}: {last}",
+                          getattr(last, 'code', None))
+
+
+def http_get(url, timeout=DEFAULT_TIMEOUT, retries=2):
+    return http_request(url, timeout, retries)
 
 
 def http_text(url, timeout=DEFAULT_TIMEOUT):
@@ -203,6 +235,9 @@ def parse_level(v):
             return None
         n = float(m.group(1))
     return _num(n) if 0 < n <= 100 else None
+
+
+norm_level = parse_level  # level as written (1–100 or 1.00–9.99), or None
 
 
 def parse_date(v):
@@ -787,6 +822,23 @@ FIELD_RE = {
     'genre': re.compile(r'^(?:G[ée]nero|Genre|ジャンル)\s*[:：]\s*(.+)$', re.I),
 }
 DASH_RE = re.compile(r'\s+[-–—]\s+')
+BARE_LEVEL_RE = re.compile(r'\[\s*(\d{1,3}(?:\.\d+)?)\s*\]')
+POST_NUM_RE = re.compile(r'^#\s*\d+\s*[.:)]\s*')
+TA_STRICT_RE = re.compile(r'^(.+?)\s+/\s+(.+)$')
+TA_LOOSE_RE = re.compile(r'^(.+?)(?:\s+[/／]\s*|\s*[/／]\s+|\s*／\s*)(.+)$')
+
+
+def split_title_artist(s, loose=True):
+    """'Title / Artist' -> (title, artist), or None (links, BPM / level lines)."""
+    if not s or 'http' in s or BPM_RE.search(s) or len(s) >= 200:
+        return None
+    m = (TA_LOOSE_RE if loose else TA_STRICT_RE).match(s.strip())
+    if not m:
+        return None
+    t, a = m.group(1).strip(), m.group(2).strip()
+    if not t or not a or not re.search(r'[^\d\s./\-]', t) or not re.search(r'[^\d\s./\-]', a):
+        return None
+    return t, a
 
 
 def parse_blog_post(entry, source):
@@ -803,6 +855,12 @@ def parse_blog_post(entry, source):
     for k, v in tags:
         levels.setdefault(BVG_KEYS[k.lower()], v)
     title_text = BVG_TAG_RE.sub('', post_title).strip()
+    bare_level = None
+    if source.get('bareLevel'):  # "Artist - Title [71]": one unlabeled rating
+        m = BARE_LEVEL_RE.search(title_text)
+        if m:
+            bare_level = norm_level(m.group(1))
+            title_text = BARE_LEVEL_RE.sub('', title_text).strip()
 
     for ln in lines:
         if levels:
@@ -825,6 +883,8 @@ def parse_blog_post(entry, source):
             if m:
                 bpm = m.group(1) or m.group(2)
                 break
+    if not levels and bare_level is not None:
+        levels[source['bareLevel']] = bare_level
 
     fields = {}
     for ln in lines:
@@ -835,12 +895,17 @@ def parse_blog_post(entry, source):
 
     title = artist = ''
     if source.get('titleFormat') == 'title/artist':
-        for cand in [title_text] + lines:
-            if ' / ' in cand and 'http' not in cand and not BPM_RE.search(cand) and len(cand) < 200:
-                title, artist = (p.strip() for p in cand.split(' / ', 1))
-                break
+        # Post title "Title / Artist", or "#1322. Title" with "Title / Artist" in the body.
+        title = POST_NUM_RE.sub('', title_text).strip()
+        pair = split_title_artist(title, loose=False)
+        if pair:
+            title, artist = pair
         else:
-            title = title_text
+            for ln in lines[:8]:
+                pair = split_title_artist(ln)
+                if pair:
+                    title, artist = pair
+                    break
     else:
         parts = DASH_RE.split(title_text, 1)
         if len(parts) == 2:
@@ -917,7 +982,7 @@ def title_from_filename(name, order='artist-title'):
     base = ARCHIVE_EXT_RE.sub('', name).strip()
     if ' ' not in base and '_' in base:
         base = base.replace('_', ' ')
-    base = re.sub(r'^\d{1,4}[.)]\s+', '', base)
+    base = re.sub(r'^\.?\d{1,4}[.)]\s+', '', base)  # "001. " / ".508. " track numbers
     parts = DASH_RE.split(base, 1)
     if len(parts) == 2 and parts[0].strip() and parts[1].strip():
         a, t = parts[0].strip(), parts[1].strip()
@@ -1001,72 +1066,248 @@ def parse_archive_metadata(meta, source):
 def fetch_archive(source, timeout):
     return parse_archive_metadata(http_json(f"https://archive.org/metadata/{encode_component(source['item'])}", timeout), source)
 
-# ---- Hapadona (soft probe; the API schema is undocumented) ----
+# ---- Hapadona (GraphQL API) ----
 
-HAPADONA_PATHS = ['/songs', '/api/songs', '/v1/songs', '/charts', '/']
-
-
-def _song_list(data):
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for k in ('songs', 'charts', 'data', 'items', 'results'):
-            v = data.get(k)
-            if isinstance(v, list):
-                return v
-            if isinstance(v, dict):
-                inner = _song_list(v)
-                if inner:
-                    return inner
-    return []
+HAPADONA_QUERY = '''query ListSimfiles($scope: SimfileScope!, $page: Int, $pageSize: Int) {
+  simfiles(scope: $scope, page: $page, pageSize: $pageSize) {
+    count
+    data {
+      id title artist bpm displayId googleDriveFileId downloadUrl previewUrl videoPreviewUrl publishDate
+      dtxFiles { label level }
+    }
+  }
+}'''
+HAPADONA_PAGE = 100
+# Cloudflare answers urllib's default UA with 403.
+BROWSER_UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) '
+              'Chrome/131.0.0.0 Safari/537.36')
+HAPADONA_LEVELS = {'BASIC': 'bsc', 'ADVANCED': 'adv', 'EXTREME': 'ext', 'MASTER': 'mas', 'FULL': 'real'}
 
 
-def parse_hapadona(data, source):
+def parse_hapadona_graphql(data, source):
+    """One GraphQL page -> (raw songs, total count)."""
+    if data.get('errors'):
+        raise RuntimeError('Hapadona API: ' + '; '.join(str(e.get('message')) for e in data['errors'])[:300])
+    page = ((data.get('data') or {}).get('simfiles')) or {}
     out = []
-    for s in _song_list(data):
-        if not isinstance(s, dict):
+    for s in page.get('data') or []:
+        if not isinstance(s, dict) or not s.get('title'):
             continue
-        title = s.get('title') or s.get('name')
-        url = s.get('url') or s.get('download') or s.get('downloadUrl') or s.get('download_url') or s.get('link')
-        if not title or not isinstance(title, str) or not url:
-            continue
-        lv = s.get('levels') or s.get('level') or {}
+        sid = s.get('id')
         levels = {}
-        if isinstance(lv, dict):
-            for k, v in lv.items():
-                key = label_key(k) or ('lv' if norm_text(k) in ('lv', 'level') else None)
-                if key:
-                    levels.setdefault(key, v)
-        elif lv:
-            levels['lv'] = lv
+        for f in s.get('dtxFiles') or []:
+            key = HAPADONA_LEVELS.get(str(f.get('label') or '').upper())
+            n = norm_level(f.get('level'))
+            if key and n is not None:
+                levels.setdefault(key, n)
+        gid = s.get('googleDriveFileId')
         out.append({
-            'id': str(s.get('id') or '') or None,
-            'title': title,
+            'id': str(sid) if sid not in (None, '') else None,
+            'title': s.get('title'),
             'artist': s.get('artist') or '',
-            'charter': s.get('charter') or s.get('creator') or s.get('author') or '',
+            'charter': 'Hapadona',
             'bpm': s.get('bpm'),
             'levels': levels,
-            'genre': s.get('genre') or '',
-            'url': url,
-            'youtube': s.get('youtube') or s.get('video'),
-            'bannerUrl': s.get('banner') or s.get('bannerUrl') or s.get('image'),
-            'addedAt': s.get('createdAt') or s.get('created_at') or s.get('date'),
+            'url': s.get('downloadUrl') or (f'https://drive.google.com/file/d/{gid}/view' if gid else None),
+            'previewUrl': s.get('previewUrl') or (f'https://chart.hapadona.com/{sid}/preview.mp3' if sid else None),
+            'bannerUrl': f'https://chart.hapadona.com/{sid}/preview.jpg' if sid else None,
+            'youtube': s.get('videoPreviewUrl') or None,
+            'addedAt': s.get('publishDate'),
+        })
+    return out, int(page.get('count') or 0)
+
+
+def fetch_hapadona(source, timeout, post=None):
+    endpoint = source['apiBase'].rstrip('/') + '/graphql'
+    post = post or (lambda body: json.loads(http_request(
+        endpoint, timeout, data=json.dumps(body).encode('utf-8'),
+        headers={'User-Agent': BROWSER_UA, 'Content-Type': 'application/json', 'Origin': 'https://dtx.hapadona.com'},
+    ).decode('utf-8')))
+    out, page = [], 1
+    while page <= 200:
+        songs, count = parse_hapadona_graphql(post({'query': HAPADONA_QUERY, 'variables': {
+            'scope': 'PUBLISHED', 'page': page, 'pageSize': HAPADONA_PAGE}}), source)
+        out += songs
+        if not songs or len(out) >= count:
+            break
+        page += 1
+    return out
+
+# ---- Jumprocks (Drum Game dtx-maps.json) ----
+
+def parse_jumprocks(data, source):
+    out = []
+    for key, m in (data.get('Maps') or {}).items():
+        if not isinstance(m, dict) or not m.get('Title'):
+            continue
+        n = norm_level(m.get('DifficultyString'))
+        tags = m.get('Tags') or ''
+        out.append({
+            'id': str(m.get('Id') or key),
+            'title': m.get('Title'),
+            'artist': m.get('Artist') or '',
+            'charter': m.get('Mapper') or source.get('charter') or 'Jumprocks',
+            'folder': m.get('RomanTitle') or '',
+            'bpm': m.get('MedianBPM'),
+            'levels': {'ext': n} if n is not None else {},
+            'addedAt': m.get('Date'),
+            'bannerUrl': m.get('ImageUrl'),
+            'youtube': f"https://www.youtube.com/watch?v={m['YouTubeId']}" if m.get('YouTubeId') else None,
+            'url': m.get('DownloadUrl'),
+            'genre': ' '.join(tags) if isinstance(tags, list) else tags,
         })
     return out
 
 
-def fetch_hapadona(source, timeout):
-    errors = []
-    for path in HAPADONA_PATHS:
+def fetch_jumprocks(source, timeout):
+    return parse_jumprocks(http_json(source['url'], timeout), source)
+
+# ---- OneDrive (anonymous Badger token; public share links) ----
+
+OD_BADGER_URL = 'https://api-badgerp.svc.ms/v1.0/token'
+OD_APP_ID = '5cbed6ac-a083-4e14-b191-b4ba07653de2'
+OD_API = 'https://api.onedrive.com/v1.0'
+OD_DELAY = 0.05
+_od_token = {'token': None}
+
+
+def onedrive_share_id(url):
+    return 'u!' + base64.urlsafe_b64encode(str(url).encode('utf-8')).decode('ascii').rstrip('=')
+
+
+def _badger_token(timeout, force=False):
+    if force or not _od_token['token']:
+        data = json.loads(http_request(OD_BADGER_URL, timeout, data=json.dumps({'appId': OD_APP_ID}).encode('utf-8'),
+                                       headers={'Content-Type': 'application/json'}).decode('utf-8'))
+        if not data.get('token'):
+            raise RuntimeError('OneDrive: no Badger token')
+        _od_token['token'] = data['token']
+    return _od_token['token']
+
+
+def onedrive_api(url, timeout=DEFAULT_TIMEOUT, redeem=False):
+    """GET an api.onedrive.com URL as JSON; one token refresh on 401/403."""
+    for attempt in (0, 1):
+        headers = {'Authorization': 'Badger ' + _badger_token(timeout, force=attempt == 1)}
+        if redeem:
+            headers['Prefer'] = 'autoredeem'
         try:
-            songs = parse_hapadona(http_json(source['apiBase'].rstrip('/') + path, timeout), source)
-        except Exception as e:  # noqa: BLE001 — soft probe
-            errors.append(f'{path}: {e}')
+            return json.loads(http_request(url, timeout, headers=headers).decode('utf-8'))
+        except HTTPStatusError as e:
+            if attempt == 0 and e.code in (401, 403):
+                continue
+            raise
+    raise RuntimeError('unreachable')
+
+
+def onedrive_child_url(drive_id, item_id, sid):
+    return f'https://onedrive.live.com/?cid={drive_id}&id={item_id}#odshare={sid}'
+
+
+def clean_od_genre(name):
+    return re.sub(r'^DTXFiles\.\s*', '', str(name or '')).strip()
+
+
+def onedrive_file_song(item, path, source, url):
+    name = item.get('name') or ''
+    title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+    m = ARCHIVE_EXT_RE.search(name)
+    return {
+        'id': item.get('id'),
+        'title': title,
+        'artist': artist,
+        'genre': source.get('genre') or (clean_od_genre(path[0]) if path else ''),
+        'comment': ' / '.join(clean_od_genre(p) for p in path),
+        'url': url,
+        'filename': name,
+        'archive': m.group(1).lower() if m else None,
+        'size': item.get('size'),
+        'homepage': source.get('shareUrl') or source.get('url'),
+    }
+
+
+def walk_onedrive(root, sid, source, list_children, max_depth=DRIVE_MAX_DEPTH, delay=OD_DELAY):
+    """root: the share's driveItem; list_children(drive_id, item_id) -> [items].
+    Every .zip / .rar / .7z becomes a song with a folder-child link."""
+    out, seen = [], set()
+    share_url = source.get('shareUrl') or source.get('url')
+    if 'folder' not in root:
+        if ARCHIVE_EXT_RE.search(root.get('name') or ''):
+            out.append(onedrive_file_song(root, [], source, share_url))
+        return out
+
+    def walk(item, path, depth):
+        drive_id = (item.get('parentReference') or {}).get('driveId') or item['id'].split('!')[0].lower()
+        if item['id'] in seen:
+            return
+        seen.add(item['id'])
+        children = list_children(drive_id, item['id'])
+        for c in children:
+            if 'folder' not in c and ARCHIVE_EXT_RE.search(c.get('name') or ''):
+                cdrive = (c.get('parentReference') or {}).get('driveId') or drive_id
+                out.append(onedrive_file_song(c, path, source, onedrive_child_url(cdrive, c['id'], sid)))
+        for c in children:
+            if 'folder' in c and depth < max_depth:
+                if delay:
+                    time.sleep(delay)
+                walk(c, path + [c.get('name') or ''], depth + 1)
+
+    walk(root, [], 0)
+    return out
+
+
+def _od_children(timeout):
+    def list_children(drive_id, item_id):
+        url = (f'{OD_API}/drives/{urllib.parse.quote(drive_id, safe="")}/items/{urllib.parse.quote(item_id, safe="")}'
+               '/children?$top=1000&$select=id,name,size,folder,file,parentReference')
+        items = []
+        while url:
+            data = onedrive_api(url, timeout)
+            items += data.get('value') or []
+            url = data.get('@odata.nextLink')
+            if url:
+                time.sleep(OD_DELAY)
+        return items
+    return list_children
+
+
+def fetch_onedrive_folder(source, timeout):
+    sid = onedrive_share_id(source['url'])
+    root = onedrive_api(f'{OD_API}/shares/{sid}/driveItem?$select=id,name,folder,file,size,parentReference',
+                        timeout, redeem=True)
+    return walk_onedrive(root, sid, source, _od_children(timeout))
+
+
+OD_PAGE_LINK_RE = re.compile(r'<a\b[^>]*?\bhref\s*=\s*["\'](https?://1drv\.ms/[^"\']+)["\'][^>]*>(.*?)</a>', re.I | re.S)
+OD_PAGE_SKIP_RE = re.compile(r'template', re.I)
+
+
+def parse_onedrive_page(text):
+    """HTML page -> [(1drv.ms url, label)], song folders only, deduplicated."""
+    out, seen = [], set()
+    for m in OD_PAGE_LINK_RE.finditer(text or ''):
+        url = html.unescape(m.group(1)).strip()
+        label = re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', '', m.group(2)))).strip()
+        if not label or OD_PAGE_SKIP_RE.search(label) or url in seen:
             continue
-        if songs:
-            return songs
-        errors.append(f'{path}: no song list')
-    raise RuntimeError('Hapadona API: no song list found (' + '; '.join(errors)[:300] + ')')
+        seen.add(url)
+        out.append((url, label))
+    return out
+
+
+def fetch_onedrive_page(source, timeout):
+    out, errors = [], []
+    links = parse_onedrive_page(http_text(source['url'], timeout))
+    if not links:
+        raise RuntimeError('No OneDrive links found on the page')
+    for url, label in links:
+        try:
+            out += fetch_onedrive_folder({**source, 'url': url, 'shareUrl': url, 'genre': label}, timeout)
+        except Exception as e:  # noqa: BLE001 — one folder never breaks the page
+            errors.append(f'{label}: {e}')
+    if not out and errors:
+        raise RuntimeError('; '.join(errors)[:300])
+    return out
 
 # ---- pasted links ----
 
@@ -1141,6 +1382,9 @@ FETCHERS = {
     'gdrive-folder': fetch_drive,
     'archive-org': fetch_archive,
     'hapadona': fetch_hapadona,
+    'jumprocks': fetch_jumprocks,
+    'onedrive-folder': fetch_onedrive_folder,
+    'onedrive-page': fetch_onedrive_page,
 }
 
 
