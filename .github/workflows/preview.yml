@@ -99,9 +99,9 @@ jobs:
               open("catalog-config.json", "w", encoding="utf-8").write(json.dumps(cfg))
           EOF
 
-      - name: Strip .gitignore before preview publish
+      - name: Strip non-runtime files before preview publish
         if: github.event.action != 'closed'
-        run: rm -f .gitignore
+        run: rm -rf .gitignore tools tests serve.py
 
       - name: Deploy / update / remove PR preview
         id: preview
