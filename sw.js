@@ -1,11 +1,14 @@
 // App-shell service worker: cache-first for the static shell so the app
 // loads offline (songs already live in IndexedDB). Bump VERSION on deploys
 // that change any shell file.
-const VERSION = 'dtx-shell-v25';
+const VERSION = 'dtx-shell-v34';
 // onnxruntime's 25 MB wasm is cached on first use instead of with the shell,
 // in its own cache that survives shell updates (named by the vendored version).
 const ORT_CACHE = 'dtx-ort-1.29.0';
 const ORT_WASM = /\/js\/vendor\/onnxruntime\/[^/]+\.wasm$/;
+// libarchive.js (RAR/7z import) likewise loads lazily into its own cache.
+const ARCHIVE_CACHE = 'dtx-libarchive-2.0.2';
+const ARCHIVE_ASSET = /\/js\/vendor\/libarchive\/.+/;
 
 const SHELL = [
   './',
@@ -41,6 +44,10 @@ const SHELL = [
   './js/separate-worker.js',
   './js/stemslice.js',
   './js/library.js',
+  './js/catalog.js',
+  './js/mega.js',
+  './js/folderdl.js',
+  './js/archive.js',
   './js/countin.js',
   './js/vendor/onnxruntime/ort.webgpu.min.mjs',
   './js/vendor/onnxruntime/ort-wasm-simd-threaded.asyncify.mjs',
@@ -62,7 +69,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== VERSION && k !== ORT_CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== VERSION && k !== ORT_CACHE && k !== ARCHIVE_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
@@ -71,9 +78,10 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== location.origin) return;
-  if (ORT_WASM.test(url.pathname)) {
+  const lazyCache = ORT_WASM.test(url.pathname) ? ORT_CACHE : ARCHIVE_ASSET.test(url.pathname) ? ARCHIVE_CACHE : null;
+  if (lazyCache) {
     e.respondWith(
-      caches.open(ORT_CACHE).then((c) => c.match(req).then((hit) => hit || fetch(req).then((res) => {
+      caches.open(lazyCache).then((c) => c.match(req).then((hit) => hit || fetch(req).then((res) => {
         if (res.ok) c.put(req, res.clone());
         return res;
       }))),

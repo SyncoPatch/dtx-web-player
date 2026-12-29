@@ -7,7 +7,8 @@
 //   plus one library record { songId: '#library', path: 'boxes.json', blob }
 //   holding the box tree as JSON: [{ id, parent, title, genre, color,
 //   comment, artist, folder, def }] (kept here to avoid a DB version bump;
-//   older app versions never read songId '#library')
+//   older app versions never read songId '#library'), and one
+//   'catalog/<sourceId>.json' record per cached song-catalog source
 // Store "skins": { id, name, addedAt, size, fileCount }
 // Store "skinFiles": { skinId, name (lowercased basename), blob }
 
@@ -148,6 +149,37 @@ export async function updateBoxes(change) {
     if (!conflict) return boxes;
   }
   throw new Error('The library was being changed elsewhere; try again.');
+}
+
+// ---- song catalog cache ----
+// One JSON record per catalog source, beside boxes.json under '#library'
+// (no DB version bump; listFileMeta already leaves '#library' out).
+
+const catalogPath = (sourceId) => 'catalog/' + sourceId + '.json';
+
+export async function getCatalogCache(sourceId) {
+  const db = await openDB();
+  const rec = await req(db.transaction('files').objectStore('files').get([LIBRARY_ID, catalogPath(sourceId)]));
+  if (!rec?.blob) return null;
+  try { return JSON.parse(await rec.blob.text()); } catch { return null; }
+}
+
+export async function putCatalogCache(sourceId, data) {
+  const db = await openDB();
+  const path = catalogPath(sourceId);
+  const tx = db.transaction('files', 'readwrite');
+  tx.objectStore('files').put({
+    songId: LIBRARY_ID, path, origPath: path,
+    blob: new Blob([JSON.stringify(data)], { type: 'application/json' }),
+  });
+  await txDone(tx);
+}
+
+export async function deleteCatalogCache(sourceId) {
+  const db = await openDB();
+  const tx = db.transaction('files', 'readwrite');
+  tx.objectStore('files').delete([LIBRARY_ID, catalogPath(sourceId)]);
+  await txDone(tx);
 }
 
 export async function getSongFiles(songId) {
