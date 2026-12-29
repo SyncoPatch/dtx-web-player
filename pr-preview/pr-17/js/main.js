@@ -2,7 +2,7 @@
 
 import { extractZip } from './zip.js';
 import { extractArchive, extractRemoteArchive } from './archive.js';
-import { resolveMegaDownload } from './mega.js';
+import { resolveMegaDownload, downloadMegaFolder } from './mega.js';
 import { createZip } from './zipwrite.js';
 import { parseDTX, decodeText } from './dtx.js';
 import {
@@ -18,7 +18,7 @@ import {
 import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
-  applyRelayAvailability, resolveRelayDownloadUrl,
+  applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder,
 } from './catalog.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
 import { Skin, collectSkinFiles } from './skin.js';
@@ -552,6 +552,14 @@ async function importZipFiles(fileList) {
 // supported host -> { files (extractZip-style array), name (file name, or '') }.
 async function downloadRemoteArchive(dl, { name = '', size = 0, signal = null, onProgress = null } = {}) {
   const opts = { format: dl.format || null, skip: skipVideo(), onProgress, signal };
+  if (dl.format === 'folder') {
+    // A loose song folder (no archive): its files, one by one.
+    const fo = { skip: opts.skip, onProgress, signal };
+    if (dl.host === 'onedrive') return { name, files: await downloadOneDriveFolder(dl.url, fo) };
+    if (dl.host === 'gdrive') return { name, files: await downloadGoogleDriveFolder(dl.fileId || dl.url, await getGDriveApiKey(), fo) };
+    if (dl.host === 'mega') return { name, files: await downloadMegaFolder(dl.url, fo) };
+    throw new Error('Song folders can only be downloaded from OneDrive, Google Drive or MEGA');
+  }
   if (dl.host === 'mega') {
     const m = await resolveMegaDownload(dl.url, { signal });
     const n = m.name || name;
@@ -4849,8 +4857,14 @@ function scheduleLibraryRefresh() {
 
 async function runCatalogDownload(entry, { signal, onProgress }) {
   const dl = { url: entry.downloadUrl, host: entry.host, fileId: entry.fileId, format: entry.format, needsRelay: entry.needsRelay };
-  const { files } = await downloadRemoteArchive(dl, { name: entry.filename || '', size: entry.needsRelay ? entry.size || 0 : 0, signal, onProgress });
+  let { files } = await downloadRemoteArchive(dl, { name: entry.filename || '', size: entry.needsRelay ? entry.size || 0 : 0, signal, onProgress });
   if (signal.aborted) throw new DOMException('The download was cancelled', 'AbortError');
+  if (entry.format === 'folder') {
+    // Loose files arrive relative to the song folder: put them back in it,
+    // so the song keeps its folder name (and re-downloads dedupe).
+    const dir = String(entry.folder || entry.title || 'Download').replace(/[/\\]+/g, '_').trim() || 'Download';
+    files = files.map((f) => ({ name: `${dir}/${f.name}`, blob: f.blob }));
+  }
   onProgress({ phase: 'import', loaded: 0, total: 0 });
   const dest = entry.dest || { mode: 'current', box: null };
   let box = dest.box ?? null;
