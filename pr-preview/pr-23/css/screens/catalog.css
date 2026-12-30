@@ -554,6 +554,67 @@
     #catp-search { font-size: 16px; } /* no iOS focus zoom */
   }
 
+  /* ---- Modern: airy Discover grid -------------------------------------- */
+  [data-style="modern"] #screen-catalog .cat-grid { gap: 14px; }
+  [data-style="modern"] #screen-catalog .cat-card,
+  [data-style="modern"] #screen-catalog .cat-pack-card {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-1);
+    transition: transform var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out),
+      background-color var(--dur-2), border-color var(--dur-2);
+  }
+  [data-style="modern"] #screen-catalog .cat-card:hover,
+  [data-style="modern"] #screen-catalog .cat-pack-card:hover {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+  }
+  @media (hover: hover) {
+    [data-style="modern"] #screen-catalog .cat-card:hover,
+    [data-style="modern"] #screen-catalog .cat-pack-card:hover {
+      transform: translateY(-1px);
+      box-shadow: var(--shadow-1);
+    }
+  }
+  [data-style="modern"] #screen-catalog .cat-card.selected {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 7%, var(--surface-1));
+  }
+  [data-style="modern"] #screen-catalog .cat-banner {
+    width: 64px;
+    height: 64px;
+    object-fit: cover;
+    border-radius: 8px;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 0 0 1px var(--border);
+  }
+  [data-style="modern"] #screen-catalog .cat-title { font-size: 14px; line-height: 1.3; }
+  [data-style="modern"] #screen-catalog .cat-sub { font-size: 12.5px; }
+  /* Softer meta / filter chips */
+  [data-style="modern"] #screen-catalog :is(.cat-charter, .cat-noaudio, .cat-rating, .cat-pack) {
+    min-height: 20px;
+    padding: 0 7px;
+    border-color: transparent;
+    border-radius: 6px;
+    background: var(--surface-2);
+  }
+  [data-style="modern"] #screen-catalog :is(.cat-charter, .cat-pack):hover {
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    background: var(--accent-soft);
+  }
+  [data-style="modern"] #screen-catalog .cat-pack { border-style: dashed; border-color: var(--border); background: transparent; }
+  [data-style="modern"] #screen-catalog .cat-lv { border-radius: 6px; }
+  [data-style="modern"] #screen-catalog #cat-filters :is(select, input) { border-radius: 8px; }
+  /* Batch bar stays quiet so songs are front and centre. */
+  [data-style="modern"] #screen-catalog .cat-batch {
+    padding: 0 0 var(--sp-2);
+    border: 0;
+    border-bottom: 1px solid var(--border);
+    background: transparent;
+    box-shadow: none;
+  }
+  [data-style="modern"] #screen-catalog .cat-actions .btn,
+  [data-style="modern"] #screen-catalog .cat-pack-acts .btn { border-radius: 10px; }
+
   /* ---- Studio: 2-pane DAW sound browser (facets left, results right) -- */
   @media (min-width: 1024px) {
     [data-style="studio"] #screen-catalog .cat-workspace {

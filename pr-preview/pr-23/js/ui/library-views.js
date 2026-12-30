@@ -274,6 +274,9 @@ export function renderSidebarBoxes(container, { boxes = [], counts, curBox = nul
     list.setAttribute('role', 'list');
     container.replaceChildren(list);
   }
+  let head = container.querySelector(':scope > .nav-boxes-head');
+  if (!head) head = el('div', 'nav-boxes-head', 'Boxes');
+  if (head.nextElementSibling !== list) container.insertBefore(head, list);
   list.replaceChildren(...items);
 }
 
@@ -943,7 +946,7 @@ export function renderSongItem(song, aesthetic = 'modern', {
 
   // modern
   li.className = 'song-card';
-  const art = artTile(song, 'art', { jacketUrl });
+  const art = artTile(song, 'art', { jacketUrl, jacket: true });
   const hover = el('button', 'art-play');
   hover.type = 'button';
   const def = hardestChart(song);
@@ -967,8 +970,22 @@ export function renderSongItem(song, aesthetic = 'modern', {
   const meta = el('div', 'song-meta');
   const kind = isGp(song) ? (hasRec(song) ? 'Guitar Pro + recording · ' : 'Guitar Pro · ') : '';
   meta.textContent = `${kind}${plural(song.dtxs?.length || 0, 'chart')}${song.size ? ` · ${fmtSize?.(song.size) || ''}` : ''}`;
-  const charts = el('div', 'charts');
-  tieredCharts(song).forEach(({ d, i }) => charts.append(chartChip(song, d, i, { fmtLevel, onOpenChart })));
+  const charts = el('div', 'charts modern-levels');
+  for (const { d, tier } of tieredCharts(song)) {
+    const name = chartName(d);
+    const lvl = fmtLevel?.(d.level) || '';
+    const chip = el('button', 'modern-lv-chip');
+    chip.type = 'button';
+    chip.dataset.diff = tier;
+    const label = `Play ${name}${lvl ? ` ${lvl}` : ''}`;
+    chip.title = label;
+    chip.setAttribute('aria-label', label);
+    const dot = el('span', 'modern-lv-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    chip.append(dot, el('span', 'modern-lv-val', lvl || TIER_SHORT[tier]));
+    chip.addEventListener('click', (e) => { e.stopPropagation(); onOpenChart?.(song, d); });
+    charts.append(chip);
+  }
   li.append(infoEl, meta, charts);
   return li;
 }

@@ -252,19 +252,27 @@
   .nav-brand {
     display: flex;
     align-items: center;
-    gap: var(--sp-3);
+    gap: 10px;
+    min-width: 0;
     min-height: 40px;
     padding: 0 var(--sp-2) var(--sp-4);
     font-family: var(--font-display);
     font-weight: var(--fw-bold);
-    font-size: var(--fs-lg);
+    font-size: 15.5px;
     letter-spacing: var(--tracking-display);
     white-space: nowrap;
   }
   .nav-brand img {
+    flex: none;
     width: 30px;
     height: 30px;
     border-radius: var(--radius-sm);
+  }
+  /* "DTX Player" must never truncate to "DTX Pla…" in the desktop sidebar. */
+  .nav-brand .nav-label {
+    flex: none;
+    overflow: visible;
+    text-overflow: clip;
   }
   .nav-item {
     position: relative;
@@ -355,6 +363,16 @@
     font-size: var(--fs-sm);
     gap: var(--sp-2);
   }
+  #nav-boxes .nav-boxes-head {
+    padding: var(--sp-1) var(--sp-3);
+    font-size: 11px;
+    font-weight: var(--fw-semibold);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    user-select: none;
+  }
+  .app[data-nav="rail"] .nav-boxes-head { display: none; }
 
   .app-main {
     grid-area: main;
