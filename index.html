@@ -229,9 +229,12 @@
           <button id="cat-sources-btn" class="btn" type="button">
             <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-database"/></svg><span class="btn-label">Sources &amp; Directory</span>
           </button>
-          <button id="cat-refresh" class="btn btn-icon" type="button" title="Reload the song lists" aria-label="Refresh">
-            <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-refresh"/></svg>
-          </button>
+          <div id="cat-refresh-wrap" class="cat-refresh-anchor">
+            <button id="cat-refresh" class="btn btn-icon" type="button" aria-label="Reload the song lists">
+              <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-refresh"/></svg>
+            </button>
+            <span id="cat-status" class="cat-status" role="status" aria-live="polite"></span>
+          </div>
         </div>
         <div id="cat-bar" class="cat-toolbar">
           <div class="lib-toolbar cat-songs-only">
@@ -368,13 +371,13 @@
           </button>
         </div>
         <div class="cat-batch cat-songs-only">
-          <span id="cat-status" class="cat-status"></span>
-          <button id="cat-sel-vis" class="btn btn-sm" type="button">Select visible</button>
+          <button id="cat-sel-mode" class="btn btn-sm cat-sel-mode-btn" type="button" aria-pressed="false">Select</button>
+          <button id="cat-sel-vis"class="btn btn-sm" type="button">Select visible</button>
           <button id="cat-sel-clear" class="btn btn-sm btn-ghost" type="button" hidden disabled>Clear</button>
           <button id="cat-dl-sel" class="btn btn-sm btn-primary" type="button" hidden disabled>Download selected</button>
           <button id="cat-dl-filtered" class="btn btn-sm" type="button" disabled>Download filtered</button>
-          <label class="toolbar-field cat-dest"><span class="toolbar-label">Import into</span>
-            <select id="cat-dest" aria-label="Import into">
+          <label class="toolbar-field cat-dest" title="Import destination"><svg class="icon icon-sm" aria-hidden="true"><use href="icons/sprite.svg#i-folder"/></svg>
+            <select id="cat-dest" aria-label="Import destination">
               <option value="current">Current box</option>
               <option value="charter">Box per charter</option>
               <option value="source">Box per source</option>
