@@ -11,6 +11,7 @@ on:
       - 'docs/**'
       - 'README.md'
       - '.github/workflows/sync-catalog.yml'
+      - '.github/workflows/enrich-index.yml'
       - '.github/workflows/deploy-relay.yml'
   workflow_dispatch:
 

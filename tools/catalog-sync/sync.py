@@ -166,6 +166,9 @@ SOURCES = [
     _mega('mega-chronon', 'https://mega.nz/folder/ntkynI4T#lQqyYxVFap5bs1itkNgvZg', 'chronon'),
     _mega('mega-fung', 'https://mega.co.nz/#F!5x4BiDgQ!EfjomwvurQZMVau2K3OxYg', 'Fung'),
     _mega('mega-maoke', 'https://mega.nz/folder/NZtjERxB#x4RlJvddFMh7_do-aB_zjw', 'Maoke Jackson'),
+    _mega('mega-bluu', 'https://mega.nz/folder/P7RAHBpQ#OLjYz4qOXA9mMWiFPJk9KA', 'bluu'),
+    _mega('mega-superpeephole', 'https://mega.nz/folder/s7E1RQ6Z#cGYF37SB5FR4XWLsaPdbzA', 'superpeephole',
+          genre='Clone Hero'),
 
     _mediafire('mf-gdamania', '6t77lz17wacvl', 'GDAmania Backup', 'GDAmania Backup (MediaFire)'),
     _mediafire('mf-oe', 'lr85jlnnez2mw', 'o-E', 'o-E 6-Lane (MediaFire)'),
@@ -1825,6 +1828,104 @@ def fetch_mega_folder(source, timeout, post=None):
         raise RuntimeError('MEGA: unexpected folder listing')
     return parse_mega_folder_nodes(res['f'], folder_id, key, source)
 
+
+# ---- MEGA single-file link verification ----
+
+# Permanent per-file API errors: ENOENT (-9), EBLOCKED (-16, taken down), EARGS (-2), EACCESS (-11).
+# Anything else (-3 EAGAIN, -17/-18 over quota / temp unavailable, network failures) is transient.
+MEGA_DEAD_CODES = frozenset({-9, -16, -2, -11})
+MEGA_FILE_PATH_RE = re.compile(r'^/file/([\w-]+)/?$')
+MEGA_LEGACY_FILE_RE = re.compile(r'^!([\w-]+)!([\w-]+)')
+
+
+def parse_mega_file_url(url):
+    """mega(.co).nz/file/<id>#<key> or legacy mega(.co).nz/#!<id>!<key> -> (file_id, key_b64), else None
+    (folder links, files inside folders and non-MEGA links included)."""
+    try:
+        u = urllib.parse.urlparse(str(url or '').strip())
+        host = (u.hostname or '').lower()
+    except ValueError:
+        return None
+    if not re.fullmatch(r'(?:www\.)?mega\.(?:nz|co\.nz)', host):
+        return None
+    m = MEGA_FILE_PATH_RE.match(u.path)
+    if m:
+        k = re.match(r'^([\w-]+)', u.fragment)
+        return (m.group(1), k.group(1)) if k else None
+    if u.path in ('', '/'):
+        m = MEGA_LEGACY_FILE_RE.match(u.fragment)
+        if m:
+            return m.group(1), m.group(2)
+    return None
+
+
+def _mega_file_name(at_b64, key_b64):
+    """The decrypted `n` attribute of a MEGA file, or None."""
+    try:
+        k = b64url_decode(key_b64)
+        if len(k) != 32:
+            return None
+        aes_key = bytes(k[i] ^ k[i + 16] for i in range(16))
+        attr = aes128_cbc_decrypt_zero_iv(aes_key, b64url_decode(at_b64)).rstrip(b'\0')
+        if not attr.startswith(b'MEGA{'):
+            return None
+        meta = json.loads(attr[4:].decode('utf-8', 'replace'))
+        return str(meta.get('n') or '').strip() or None if isinstance(meta, dict) else None
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def verify_mega_files(songs, timeout=DEFAULT_TIMEOUT, post=None, batch_size=50, log=print):
+    """Check every single-file MEGA link in one batched API call per `batch_size` files.
+
+    Alive: backfill `size` and the decrypted `filename` (+ `folder`). Confirmed dead
+    (MEGA_DEAD_CODES): drop `url` and set `_deadLink`, so relink_orphan_showcases moves the
+    song's YouTube id / levels onto a surviving archive, or drops it. Transient errors, network
+    failures and malformed responses leave the batch untouched. -> (alive, dead) counts."""
+    if post is None:
+        def post(payload):
+            body = json.dumps(payload).encode('utf-8')
+            return json.loads(http_request(f'{MEGA_API}?id=1', timeout, data=body,
+                                           headers={'Content-Type': 'text/plain'}).decode('utf-8'))
+    by_fid = {}
+    for s in songs:
+        p = parse_mega_file_url(s.get('url'))
+        if p:
+            by_fid.setdefault(p[0], []).append((s, p[1]))
+    fids = list(by_fid)
+    alive = dead = 0
+    for i in range(0, len(fids), batch_size):
+        batch = fids[i:i + batch_size]
+        try:
+            res = post([{'a': 'g', 'p': fid} for fid in batch])
+        except Exception as e:  # noqa: BLE001 — network trouble never drops a link
+            log(f'  mega-verify: batch {i // batch_size + 1} skipped ({str(e)[:120]})')
+            continue
+        if not isinstance(res, list) or len(res) != len(batch):
+            log(f'  mega-verify: batch {i // batch_size + 1} skipped (response {str(res)[:60]})')
+            continue
+        for fid, r in zip(batch, res):
+            if isinstance(r, dict) and 's' in r:
+                alive += 1
+                for s, key in by_fid[fid]:
+                    if not s.get('size') and isinstance(r['s'], (int, float)) and r['s'] > 0:
+                        s['size'] = r['s']
+                    if r.get('at') and not s.get('filename'):
+                        name = _mega_file_name(r['at'], key)
+                        if name:
+                            s['filename'] = name
+                            folder = ARCHIVE_EXT_RE.sub('', name).strip()
+                            if folder and not s.get('folder'):
+                                s['folder'] = folder
+            elif isinstance(r, int) and not isinstance(r, bool) and r in MEGA_DEAD_CODES:
+                dead += 1
+                for s, _key in by_fid[fid]:
+                    s.pop('url', None)
+                    s['_deadLink'] = True
+    if fids:
+        log(f'  mega-verify: {len(fids)} file link(s) checked, {alive} alive, {dead} dead')
+    return alive, dead
+
 # ---- MediaFire public folders ----
 
 MF_API = 'https://www.mediafire.com/api/1.5/folder/get_content.php'
@@ -2866,13 +2967,16 @@ def relink_orphan_showcases(songs_with_type, curated=None, relink_only=(), log=p
     link, and every song of a relinkOnly source) are matched to one downloadable entry anywhere
     in the catalog on (title, artist), else (charter, title); the match gets their YouTube id,
     banner, levels and BPM, and the showcase is dropped. Unmatched showcases are dropped too,
-    except curated videos[] entries. overrides[] are applied first."""
+    except curated videos[] entries. overrides[] are applied first. Songs whose download link
+    verify_mega_files confirmed dead (`_deadLink`) are treated as showcases of any source type."""
     curated = curated or {}
     items = [[s, t] for s, t in songs_with_type]
     apply_overrides(items, curated.get('overrides'))
     relink_only = set(relink_only)
 
     def showcase(s, t):
+        if s.get('_deadLink') and not s.get('url'):
+            return True
         return t in YT_TYPES and (not s.get('url') or s.get('sourceId') in relink_only)
 
     groups, by_ta, by_ct = {}, {}, {}
@@ -2913,6 +3017,7 @@ def relink_orphan_showcases(songs_with_type, curated=None, relink_only=(), log=p
                 _relink_into(target, s)
             matched += 1
         elif s.get('sourceId') == CURATED_VIDEOS_ID and youtube_id(s.get('youtube')) not in kept_yt:
+            s.pop('_deadLink', None)
             out.append((s, t))
         else:
             dropped += 1
@@ -3054,7 +3159,7 @@ def load_prev(path):
 
 
 def build_catalog(sources, fetchers=FETCHERS, timeout=DEFAULT_TIMEOUT, prev_songs=(), prev_status=None,
-                  only=None, log=print, curated=None):
+                  only=None, log=print, curated=None, verify_mega=True, mega_post=None):
     prev_by = {}
     for s in prev_songs:
         prev_by.setdefault(s['sourceId'], []).append(s)
@@ -3092,6 +3197,14 @@ def build_catalog(sources, fetchers=FETCHERS, timeout=DEFAULT_TIMEOUT, prev_song
                 st['stale'] = True
             status.append(st)
             log(f"  FAIL  {src['id']:<20} {msg}" + (f'  (kept {len(kept)} previous)' if kept else ''))
+    curated = curated or {}
+    if verify_mega:
+        # Overrides first, so an overridden link is the one checked; relink then skips re-applying them.
+        items = [[s, t] for s, t in collected]
+        apply_overrides(items, curated.get('overrides'))
+        collected = [(s, t) for s, t in items]
+        curated = {**curated, 'overrides': []}
+        verify_mega_files([s for s, _ in collected], timeout=timeout, post=mega_post, log=log)
     collected = relink_orphan_showcases(collected, curated, relink_only={s['id'] for s in sources if s.get('relinkOnly')},
                                         log=log)
     songs = dedupe(collected)
@@ -3122,6 +3235,8 @@ def main(argv=None):
                     help=f'FC2 blogs: fetch every post not in --prev (default: at most {FC2_MAX_POSTS} per run)')
     ap.add_argument('--curated', default=str(CURATED_PATH),
                     help='curated-charts.json: YouTube channels / playlists / videos and link overrides')
+    ap.add_argument('--no-verify-mega', action='store_true',
+                    help='skip the batched MEGA single-file link check (dead links are kept)')
     args = ap.parse_args(argv)
 
     curated = load_curated(args.curated)
@@ -3149,7 +3264,7 @@ def main(argv=None):
     print('YouTube: ' + ('Data API v3' if os.environ.get('YOUTUBE_API_KEY', '').strip()
                          else 'RSS feeds + watch pages (no YOUTUBE_API_KEY)'))
     cat = build_catalog(sources, timeout=args.timeout, prev_songs=prev_songs, prev_status=prev_status, only=only,
-                        curated=curated)
+                        curated=curated, verify_mega=not args.no_verify_mega)
     failed = [s for s in cat['sourceStatus'] if not s['ok']]
     print(f"\n{len(cat['songs'])} songs from {len(cat['sourceStatus'])} source(s); {len(failed)} failed"
           + (': ' + ', '.join(s['id'] for s in failed) if failed else ''))

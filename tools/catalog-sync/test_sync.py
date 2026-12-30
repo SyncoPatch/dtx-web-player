@@ -908,7 +908,8 @@ class TestFc2(unittest.TestCase):
         self.assertTrue(sync.fetch_fc2_blog.uses_prev)
         fetcher = lambda s, t, prev_songs=(): sync.fetch_fc2_blog(s, t, prev_songs, get=get, delay=0)  # noqa: E731
         fetcher.uses_prev = True
-        cat =sync.build_catalog(sources, fetchers={'fc2-blog': fetcher}, prev_songs=prev, log=lambda *_: None)
+        cat = sync.build_catalog(sources, fetchers={'fc2-blog': fetcher}, prev_songs=prev, log=lambda *_: None,
+                                 verify_mega=False)
         self.assertNotIn(cached_url, got)  # 0 requests for a post already in --prev
         self.assertEqual(got[0], f'{FC2_BASE}/archives.html')
         by_uid = {s['uid']: s for s in cat['songs']}
@@ -1663,6 +1664,118 @@ class TestRelinker(unittest.TestCase):
         self.assertEqual(cat['songs'][0]['youtube'], vid(1))
         st = {s['id']: s['count'] for s in cat['sourceStatus']}
         self.assertEqual(st, {'djlain-1': 1, 'yt-metaldrum': 0})
+
+
+MEGA_FILE_KEY = bytes((i * 11 + 3) % 256 for i in range(32))
+
+
+def mega_file_at(name, k32=MEGA_FILE_KEY):
+    aes = bytes(k32[i] ^ k32[i + 16] for i in range(16))
+    return b64u(cbc_encrypt(aes, b'MEGA' + json.dumps({'n': name}, ensure_ascii=False).encode()))
+
+
+class TestMegaVerify(unittest.TestCase):
+    def setUp(self):
+        self.key = b64u(MEGA_FILE_KEY)
+
+    def test_parse_file_url(self):
+        self.assertEqual(sync.parse_mega_file_url(f'https://mega.nz/file/AbCdEfGh#{self.key}'), ('AbCdEfGh', self.key))
+        self.assertEqual(sync.parse_mega_file_url('https://mega.co.nz/#!AbCdEfGh!key2'), ('AbCdEfGh', 'key2'))
+        self.assertEqual(sync.parse_mega_file_url('https://www.mega.nz/#!AbCdEfGh!key2'), ('AbCdEfGh', 'key2'))
+        for u in ('https://mega.nz/folder/ntkynI4T#lQqyYxVFap5bs1itkNgvZg', 'https://mega.co.nz/#F!5x4BiDgQ!Efjo',
+                  'https://mega.nz/folder/ntkynI4T#lQqy/file/FILE0001', 'https://mega.nz/file/AbCdEfGh',
+                  'https://example.com/file/AbCdEfGh#k', DRIVE_A, '', None):
+            self.assertIsNone(sync.parse_mega_file_url(u), u)
+
+    def song(self, title, fid, source='approved', **kw):
+        return sync.make_song({'title': title, 'artist': 'Band', 'url': f'https://mega.nz/file/{fid}#{self.key}', **kw},
+                              src(source))
+
+    def test_alive_backfills_size_and_filename(self):
+        s = self.song('Alive', 'ALIVE001')
+        keep = self.song('Named', 'ALIVE002', filename='Mine.zip', size=5)
+        calls = []
+
+        def post(payload):
+            calls.append(payload)
+            return [{'s': 12345, 'at': mega_file_at('Band - Alive.rar')}, {'s': 99, 'at': mega_file_at('Other.zip')}]
+        self.assertEqual(sync.verify_mega_files([s, keep], post=post, log=lambda *_: None), (2, 0))
+        self.assertEqual(calls, [[{'a': 'g', 'p': 'ALIVE001'}, {'a': 'g', 'p': 'ALIVE002'}]])
+        self.assertEqual((s['size'], s['filename'], s['folder'], s['url'][:22]),
+                         (12345, 'Band - Alive.rar', 'Band - Alive', 'https://mega.nz/file/A'))
+        self.assertEqual((keep['size'], keep['filename']), (5, 'Mine.zip'))  # already listed: untouched
+        self.assertNotIn('_deadLink', s)
+
+    def test_batches(self):
+        songs = [self.song(f'S{i}', f'FILE{i:04d}') for i in range(5)]
+        sizes = []
+
+        def post(payload):
+            sizes.append(len(payload))
+            return [{'s': 1}] * len(payload)
+        sync.verify_mega_files(songs, post=post, batch_size=2, log=lambda *_: None)
+        self.assertEqual(sizes, [2, 2, 1])
+
+    def test_dead_strips_url(self):
+        a, b, c = self.song('Gone', 'DEAD0001'), self.song('Blocked', 'DEAD0002'), self.song('Fine', 'OK000001')
+        self.assertEqual(sync.verify_mega_files([a, b, c], post=lambda p: [-9, -16, {'s': 1}], log=lambda *_: None),
+                         (1, 2))
+        self.assertTrue(a['_deadLink'] and b['_deadLink'])
+        self.assertNotIn('url', a)
+        self.assertNotIn('url', b)
+        self.assertIn('url', c)
+
+    def test_transient_keeps_links(self):
+        songs = [self.song('One', 'TRAN0001'), self.song('Two', 'TRAN0002')]
+        for post in (lambda p: [-3, -17], lambda p: -3, lambda p: [-9], lambda p: {'err': 1}):
+            sync.verify_mega_files(songs, post=post, log=lambda *_: None)
+
+        def boom(_):
+            raise sync.HTTPStatusError('timeout')
+        sync.verify_mega_files(songs, post=boom, log=lambda *_: None)
+        self.assertTrue(all(s.get('url') and '_deadLink' not in s for s in songs))
+
+    def test_dead_relinked_or_dropped(self):
+        metal = {'id': 'yt-metaldrum', 'name': 'Metal Drum', 'charter': 'Metal Drum'}
+        show = sync.make_song({'id': vid(1), 'title': 'Raining Blood', 'artist': 'Slayer', 'youtube': vid(1),
+                               'url': f'https://mega.nz/file/DEADYT01#{self.key}', 'levels': {'ext': 8}}, metal)
+        archive = sync.make_song({'title': 'Raining Blood', 'artist': 'Slayer',
+                                  'url': 'https://archive.org/download/raredtxgda/rb.zip'},
+                                 {'id': 'djlain-1', 'name': 'djlain', 'charter': 'djlain Archive'})
+        blog_dead = self.song('Lonely Song', 'DEADBLG1', youtube=vid(2))
+        blog_live = self.song('Living Song', 'LIVEBLG1')
+        items = [(show, 'youtube-channel'), (archive, 'archive-org'), (blog_dead, 'blogspot'), (blog_live, 'blogspot')]
+        res = {'DEADYT01': -9, 'DEADBLG1': -16, 'LIVEBLG1': {'s': 7}}
+        sync.verify_mega_files([s for s, _ in items], post=lambda p: [res[x['p']] for x in p], log=lambda *_: None)
+        out = sync.relink_orphan_showcases(items, {}, log=lambda *_: None)
+        titles = sorted(s['title'] for s, _ in out)
+        self.assertEqual(titles, ['Living Song', 'Raining Blood'])
+        rb = next(s for s, _ in out if s['title'] == 'Raining Blood')
+        self.assertEqual((rb['sourceId'], rb['youtube'], rb['levels']), ('djlain-1', vid(1), {'ext': 8}))
+
+    def test_build_catalog_verifies_mega(self):
+        key = self.key
+
+        def fake(source, timeout):
+            return [{'title': 'Dead Song', 'url': f'https://mega.nz/file/DEADBC01#{key}'},
+                    {'title': 'Live Song', 'url': f'https://mega.nz/file/LIVEBC01#{key}'}]
+        sources = [{'id': 'b', 'name': 'B', 'type': 'fake'}]
+        res = {'DEADBC01': -9, 'LIVEBC01': {'s': 42, 'at': mega_file_at('Live Song.zip')}}
+        cat = sync.build_catalog(sources, fetchers={'fake': fake}, log=lambda *_: None, curated={},
+                                 mega_post=lambda p: [res[x['p']] for x in p])
+        self.assertEqual([(s['title'], s['size'], s['filename']) for s in cat['songs']],
+                         [('Live Song', 42, 'Live Song.zip')])
+        self.assertNotIn('_deadLink', cat['songs'][0])
+        off = sync.build_catalog(sources, fetchers={'fake': fake}, log=lambda *_: None, curated={}, verify_mega=False)
+        self.assertEqual(len(off['songs']), 2)
+
+    def test_new_mega_sources(self):
+        by = {s['id']: s for s in sync.SOURCES}
+        self.assertEqual((by['mega-bluu']['charter'], by['mega-bluu']['type']), ('bluu', 'mega-folder'))
+        self.assertEqual(sync.parse_mega_folder_url(by['mega-bluu']['url']), ('P7RAHBpQ', 'OLjYz4qOXA9mMWiFPJk9KA'))
+        sp = by['mega-superpeephole']
+        self.assertEqual((sp['charter'], sp['genre']), ('superpeephole', 'Clone Hero'))
+        self.assertEqual(sync.parse_mega_folder_url(sp['url']), ('s7E1RQ6Z', 'cGYF37SB5FR4XWLsaPdbzA'))
 
 
 class TestCuratedManifest(unittest.TestCase):

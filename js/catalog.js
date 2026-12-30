@@ -19,6 +19,7 @@
 import { normalizeForSearch, normLevel } from './library.js';
 import { parseMegaUrl } from './mega.js';
 import { createSearchEngine } from './search.js';
+import { damerauDistance, foldText } from './phonetics.js';
 import {
   MAX_FOLDER_FILES, FOLDER_MAX_DEPTH, throwIfAborted, tooManyFilesError, downloadFolderFiles,
 } from './folderdl.js';
@@ -1516,46 +1517,137 @@ function overlap(a, b) {
   return n / Math.max(ta.size, tb.size);
 }
 
-// 4 equal, 3 equal without (…) / […] parts, 2 substring, 1 strong token overlap, 0 unrelated.
+// Query / match cleaners. Mirrored by clean_title / clean_artist in tools/catalog-sync/enrich.py:
+// keep the patterns identical.
+const EDITION_WORDS = String.raw`full(?:\s*(?:ver(?:sion)?\.?|size))?|tv\s*(?:size|ver(?:sion)?\.?)|short(?:\s*(?:ver(?:sion)?\.?|size))?`
+  + String.raw`|game\s*(?:size|ver(?:sion)?\.?)|original(?:\s*ver(?:sion)?\.?)?|dtx(?:mania)?|drum\s*chart|ext|mas|bsc|adv`
+  + String.raw`|tvサイズ|フル(?:サイズ|ver\.?)?|ゲームサイズ`;
+const TITLE_PREFIX_RE = /^(?:0[0-9]{1,2}\s+|[0-9]{1,3}[.)]\s+)/;
+const TITLE_NOISE_RE = new RegExp(String.raw`[(（]\s*(?:${EDITION_WORDS})\s*[)）]|[\[［]\s*(?:${EDITION_WORDS})\s*[\]］]`
+  + String.raw`|【\s*(?:${EDITION_WORDS})\s*】|[~～〜]\s*(?:${EDITION_WORDS})\s*[~～〜]`, 'giu');
+const TITLE_SUFFIX_RES = [
+  /\s*[-–—~～]\s*(?:full|short|tv|game|original)\s*(?:ver(?:sion)?\.?|size)?\s*$/iu,
+  /\s+(?:full|short|tv|game)\s+(?:ver(?:sion)?\.?|size)\s*$/iu,
+];
+const ARTIST_NOISE_RES = [
+  /\s*[(（\[［]\s*(?:feat\.|feat\s|ft\.|featuring\s|with\s|cv[.:：]?\s*)[^)）\]］]*[)）\]］]/giu,
+  /\s+(?:feat\.|feat\s|ft\.|featuring\s|with\s).*$/iu,
+];
+const squash = (s) => s.replace(/\s+/g, ' ').trim();
+
+/** An iTunes-friendly title: no track-number prefix, no "(Full Version)" / "[EXT]" / "～TVサイズ～" noise. */
+export function cleanItunesTitle(title) {
+  const orig = squash(String(title ?? ''));
+  let s = orig.replace(TITLE_PREFIX_RE, '').replace(TITLE_NOISE_RE, ' ');
+  s = squash(s);
+  for (const re of TITLE_SUFFIX_RES) s = s.replace(re, '');
+  s = squash(s);
+  return s || orig;
+}
+
+/** An iTunes-friendly artist: no "feat. …" / "with …" / "(CV. …)" credits. */
+export function cleanItunesArtist(artist) {
+  const orig = squash(String(artist ?? ''));
+  let s = orig;
+  for (const re of ARTIST_NOISE_RES) s = s.replace(re, '');
+  s = squash(s);
+  return s || orig;
+}
+
+// Versions a chart is almost never of: rejected unless the entry itself names the family.
+// Mirrored by VARIANT_REJECT in enrich.py.
+const VARIANT_REJECT = [
+  /karaoke|カラオケ/iu,
+  /instrumental|off[\s-]?vocal|minus[\s-]?one|backing[\s-]?track/iu,
+  /\bpiano\b|ピアノ/iu,
+  /music[\s-]?box|\borgel\b|オルゴール/iu,
+  /\b8[\s-]?bit\b|chiptune/iu,
+  /\blo[\s-]?fi\b/iu,
+  /\btribute\b/iu,
+  /\blullaby\b/iu,
+  /sped[\s-]?up|\bslowed\b|nightcore/iu,
+  /\bcover\b|カバー|歌ってみた/iu,
+];
+const COVER_RE = VARIANT_REJECT[VARIANT_REJECT.length - 1];
+// Real but secondary versions: kept, ranked after the studio original.
+const VARIANT_PENALIZE = [/\blive\b/iu, /\bacoustic\b/iu, /\bremix\b/iu, /\borchestra\b/iu, /アレンジ/u];
+const VARIANT_PENALTY = 4;
+const GENERIC_ARTISTS = new Set(['variousartists', 'various', 'unknown', 'unknownartist', 'va', 'na', 'none']);
+const variantText = (parts) => parts.map((x) => String(x ?? '')).join(' ').normalize('NFKC');
+
+function isGenericArtist(artist) {
+  const k = matchKey(artist).replace(/ /g, '');
+  return !k || GENERIC_ARTISTS.has(k);
+}
+
+// Bounded typo tolerance for names of >= 5 letters: Damerau distance <= 2 and <= 20 % of the length.
+function editClose(a, b) {
+  if (a.length < 5 || b.length < 5) return false;
+  const d = damerauDistance(a, b, 2);
+  return d <= 2 && d / Math.max(a.length, b.length) <= 0.2;
+}
+
+// 4 equal, 3 equal once cleaned / without (…) / […] parts, 2 substring or a near-typo,
+// 1 strong token overlap, 0 unrelated.
 function nameScore(want, got) {
-  const pairs = [[matchKey(want), matchKey(got)], [matchKey(stripBrackets(want)), matchKey(stripBrackets(got))]];
+  const pairs = [
+    [matchKey(want), matchKey(got)],
+    [matchKey(cleanItunesTitle(want)), matchKey(cleanItunesTitle(got))],
+    [matchKey(stripBrackets(want)), matchKey(stripBrackets(got))],
+  ];
   let best = 0;
   for (const [i, [a, b]] of pairs.entries()) {
     if (!a || !b) continue;
-    if (a === b || a.replace(/ /g, '') === b.replace(/ /g, '')) return i ? 3 : 4;
+    const a0 = a.replace(/ /g, ''), b0 = b.replace(/ /g, '');
+    if (a === b || a0 === b0) return i ? 3 : 4;
     const [short, long] = a.length <= b.length ? [a, b] : [b, a];
     const minLen = CJK_RE.test(short) ? 2 : 3;
     if (short.length >= minLen && long.includes(short) && short.length / long.length >= 0.3) best = Math.max(best, 2);
+    else if (editClose(a0, b0)) best = Math.max(best, 2);
     else if (overlap(a, b) >= 0.6) best = Math.max(best, 1);
   }
   return best;
 }
 
-// The best iTunes result for the entry, or null. With a listed artist, a
-// non-matching artist needs an exact title ("Gurenge (Cover)" by someone else is out).
-function pickItunesResult(entry, results) {
-  let best = null, bestScore = 0;
+// The best iTunes result for the entry, or null. With a listed artist the result's artist must
+// match it (or one of artistAliases): an exact title by someone else is a cover. Karaoke / piano /
+// music-box / cover … versions are skipped unless the entry asks for them; live / acoustic /
+// remix ones rank after the studio original.
+function pickItunesResult(entry, results, { artistAliases = [] } = {}) {
+  const artist = String(entry?.artist ?? '').trim();
+  const hasArtist = artist && !isGenericArtist(artist);
+  const entryText = variantText([entry?.title, entry?.artist, entry?.comment, entry?.album]);
+  // A cover chart with no artist: the original artist's clip would be a guess, use the chart's video.
+  if (!hasArtist && COVER_RE.test(entryText)) return null;
+  const artistNames = hasArtist
+    ? [artist, cleanItunesArtist(artist), ...(Array.isArray(artistAliases) ? artistAliases : [])].map((x) => String(x ?? '').trim()).filter(Boolean)
+    : [];
+  let best = null, bestScore = -Infinity;
   for (const r of results || []) {
     const pv = r?.previewUrl;
     if (typeof pv !== 'string' || !/^https:\/\//i.test(pv)) continue;
     const t = nameScore(entry.title, r.trackName || '');
     if (!t) continue;
     let a = 0;
-    if (entry.artist) {
-      a = nameScore(entry.artist, r.artistName || '');
-      if (!a && t < 4) continue;
+    if (hasArtist) {
+      const got = String(r.artistName || '');
+      for (const n of artistNames) a = Math.max(a, nameScore(n, got), nameScore(n, cleanItunesArtist(got)));
+      if (!a) continue;
     }
-    const score = t * 4 + a;
+    const gotText = variantText([r.trackName, r.collectionName, r.artistName]);
+    if (VARIANT_REJECT.some((re) => re.test(gotText) && !re.test(entryText))) continue;
+    const penalty = VARIANT_PENALIZE.filter((re) => re.test(gotText) && !re.test(entryText)).length * VARIANT_PENALTY;
+    const score = a * 5 + t * 4 - penalty;
     if (score > bestScore) { best = pv; bestScore = score; }
   }
   return best;
 }
 
 // One iTunes search term (JP store first for CJK) -> the best matching preview, or null.
-async function searchItunes(term, wants, fetchFn, signal) {
+async function searchItunes(term, wants, fetchFn, signal, pickOpts = {}) {
   const countries = CJK_RE.test(term) ? ['jp', 'us'] : ['us'];
   for (const country of countries) {
-    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=5&country=${country}`;
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=10&country=${country}`;
     let data;
     try {
       const res = await fetchFn(url, { signal });
@@ -1566,27 +1658,67 @@ async function searchItunes(term, wants, fetchFn, signal) {
       continue;
     }
     for (const want of wants) {
-      const pv = pickItunesResult(want, data?.results);
+      const pv = pickItunesResult(want, data?.results, pickOpts);
       if (pv) return pv;
     }
   }
   return null;
 }
 
-// entry -> an iTunes 30 s preview URL, or null. Searches "artist title"; with no match and
-// aliases (alternate titles: romaji, English, search-index aliases …), one more search with
-// the first alias that differs from the title and artist.
-export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = null, aliases = null } = {}) {
+// entry -> an iTunes 30 s preview URL, or null. Searches the cleaned "artist title"; on a miss,
+// with aliases (alternate titles: romaji, English, search-index aliases …), once more with the
+// first alias that differs from the title and artist; then, with artistAliases (other names of
+// the listed artist: "ZUTOMAYO" for ずっと真夜中でいいのに。), once with the first distinct one.
+export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = null, aliases = null, artistAliases = null } = {}) {
   const title = String(entry?.title || '').trim();
   if (!title) return null;
   const artist = String(entry?.artist || '').trim();
-  const pv = await searchItunes(artist ? `${artist} ${title}` : title, [{ title, artist }], fetchFn, signal);
-  if (pv || !Array.isArray(aliases)) return pv;
-  const taken = new Set([title, artist, `${artist} ${title}`].map(matchKey).filter(Boolean));
-  const alias = aliases.map((a) => String(a ?? '').trim()).find((a) => a && !taken.has(matchKey(a)));
-  if (!alias) return null;
-  // Results must still match the listed artist (pickItunesResult), by the alias or the title.
-  return searchItunes(artist ? `${artist} ${alias}` : alias, [{ title: alias, artist }, { title, artist }], fetchFn, signal);
+  const base = { title, artist, comment: entry?.comment, album: entry?.album };
+  const artAl = (Array.isArray(artistAliases) ? artistAliases : []).map((a) => String(a ?? '').trim()).filter(Boolean);
+  const pickOpts = { artistAliases: artAl };
+  const cTitle = cleanItunesTitle(title), cArtist = artist ? cleanItunesArtist(artist) : '';
+  const term = (a, t) => (a ? `${a} ${t}` : t);
+  let pv = await searchItunes(term(cArtist, cTitle), [base], fetchFn, signal, pickOpts);
+  if (pv) return pv;
+  if (Array.isArray(aliases)) {
+    const taken = new Set([title, cTitle, artist, cArtist, `${artist} ${title}`].map(matchKey).filter(Boolean));
+    const alias = aliases.map((a) => String(a ?? '').trim()).find((a) => a && !taken.has(matchKey(a)));
+    if (alias) {
+      // Results must still match the listed artist (pickItunesResult), by the alias or the title.
+      pv = await searchItunes(term(cArtist, cleanItunesTitle(alias)), [{ ...base, title: alias }, base], fetchFn, signal, pickOpts);
+      if (pv) return pv;
+    }
+  }
+  if (artist && artAl.length) {
+    const takenA = new Set([artist, cArtist].map((a) => matchKey(a).replace(/ /g, '')));
+    const altArtist = artAl.find((a) => { const k = matchKey(a).replace(/ /g, ''); return k && !takenA.has(k); });
+    if (altArtist) return searchItunes(term(cleanItunesArtist(altArtist), cTitle), [base], fetchFn, signal, pickOpts);
+  }
+  return null;
+}
+
+/** Other names of `artist`: search-index artist aliases (searchIndex.artists[key].al) + curated
+ *  js/data/aliases.json groups. For the iTunes preview lookup's artist match / fallback query. */
+export function previewArtistAliasesFor(artist, searchIndex = null, aliasesData = null) {
+  const a = String(artist ?? '').trim();
+  if (!a) return [];
+  const key = (s) => foldText(String(s ?? '').replace(/['’`]/g, '')).replace(/ /g, '');
+  const k = key(a);
+  if (!k) return [];
+  const out = [];
+  const al = searchIndex?.artists?.[k]?.al;
+  if (Array.isArray(al)) out.push(...al);
+  for (const g of aliasesData?.artists || []) {
+    const names = [g?.canonical, ...(Array.isArray(g?.aliases) ? g.aliases : [])];
+    if (names.some((n) => key(n) === k)) out.push(...names);
+  }
+  const seen = new Set([k]);
+  const res = [];
+  for (const n of out) {
+    const s = String(n ?? '').trim(), nk = key(s);
+    if (s && nk && !seen.has(nk)) { seen.add(nk); res.push(s); }
+  }
+  return res;
 }
 
 let defaultSearchEngine = null;

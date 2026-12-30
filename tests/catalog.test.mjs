@@ -8,7 +8,7 @@ import {
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
   downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, lookupItunesPreview,
   packKeyOf, buildPacks, groupCatalogEntries, difficultyTier, difficultyHalfStep, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
-  dedupeDownloadList, filterPacks,
+  dedupeDownloadList, filterPacks, cleanItunesTitle, cleanItunesArtist, previewArtistAliasesFor,
 } from '../js/catalog.js';
 import fs from 'node:fs';
 import { createSearchEngine } from '../js/search.js';
@@ -1297,6 +1297,132 @@ test('lookupItunesPreview tries the first distinct alias once when artist + titl
     return { ok: true, json: async () => ({ results: [] }) };
   };
   await assert.rejects(lookupItunesPreview({ title: 'Song', artist: 'Band' }, { fetchFn: abortFn, aliases: ['Alias'] }), { name: 'AbortError' });
+});
+
+// ---- iTunes query cleaning, fuzzy matching, cover / variant guard ----
+
+test('cleanItunesTitle strips track numbers and edition / chart noise', () => {
+  const cases = [
+    ['Idol (Full Version)', 'Idol'], ['01 Gurenge', 'Gurenge'], ['3. Song Name', 'Song Name'], ['12) Track', 'Track'],
+    ['Hikaru Nara (TV Size)', 'Hikaru Nara'], ['Song (Full Ver.)', 'Song'], ['Song (Full)', 'Song'],
+    ['Song (TV Ver.)', 'Song'], ['Song (Short Ver.)', 'Song'], ['Song (Game Size)', 'Song'], ['Song (Original)', 'Song'],
+    ['Song (DTX)', 'Song'], ['Song (DTXMania)', 'Song'], ['Song (Drum Chart)', 'Song'], ['Song [EXT]', 'Song'],
+    ['Song [MAS] [BSC]', 'Song'], ['Song [ADV]', 'Song'], ['紅蓮華【Full】', '紅蓮華'], ['曲【DTXMania】', '曲'],
+    ['Song ~Full Ver.~', 'Song'], ['残酷な天使のテーゼ ～TVサイズ～', '残酷な天使のテーゼ'], ['曲〜フル〜', '曲'],
+    ['Song - Full Version', 'Song'], ['Song – TV Size', 'Song'], ['Song Full Ver.', 'Song'], ['Song short size', 'Song'],
+  ];
+  for (const [raw, want] of cases) assert.equal(cleanItunesTitle(raw), want, raw);
+  // real title words survive; stripping to nothing keeps the original
+  assert.equal(cleanItunesTitle('99 Luftballons'), '99 Luftballons');
+  assert.equal(cleanItunesTitle('Full Moon'), 'Full Moon');
+  assert.equal(cleanItunesTitle('Song (Remastered 2011)'), 'Song (Remastered 2011)');
+  assert.equal(cleanItunesTitle('(Full Version)'), '(Full Version)');
+  assert.equal(cleanItunesTitle('  '), '');
+  assert.equal(cleanItunesTitle(null), '');
+});
+
+test('cleanItunesArtist strips featuring / with / CV credits', () => {
+  assert.equal(cleanItunesArtist('Ado feat. Hatsune Miku'), 'Ado');
+  assert.equal(cleanItunesArtist('LiSA ft. Uru'), 'LiSA');
+  assert.equal(cleanItunesArtist('Mark Ronson featuring Bruno Mars'), 'Mark Ronson');
+  assert.equal(cleanItunesArtist('YOASOBI with Someone'), 'YOASOBI');
+  assert.equal(cleanItunesArtist('Band (feat. Guest)'), 'Band');
+  assert.equal(cleanItunesArtist('放課後ティータイム (CV. 豊崎愛生)'), '放課後ティータイム');
+  assert.equal(cleanItunesArtist('結束バンド（cv. 青山吉能）'), '結束バンド');
+  assert.equal(cleanItunesArtist('feat. Someone'), 'feat. Someone');
+  assert.equal(cleanItunesArtist('Within Temptation'), 'Within Temptation');
+});
+
+test('lookupItunesPreview searches the cleaned title and artist', async () => {
+  const { fn, terms } = itunesByTerm({ 'YOASOBI Idol': [tr('アイドル', 'YOASOBI'), tr('Idol', 'YOASOBI')] });
+  const url = await lookupItunesPreview({ title: '01 Idol (Full Version)', artist: 'YOASOBI feat. Nobody' }, { fetchFn: fn });
+  assert.equal(url, 'https://audio.itunes.apple.com/Idol.m4a');
+  assert.deepEqual(terms, ['YOASOBI Idol']);
+  const { fn: f2, urls } = itunesFetch({ us: [] });
+  await lookupItunesPreview({ title: 'X' }, { fetchFn: f2 });
+  assert.equal(new URL(urls[0]).searchParams.get('limit'), '10');
+});
+
+test('lookupItunesPreview tolerates small typos in long names only', async () => {
+  const { fn } = itunesFetch({ us: [tr('Bohemian Rapsody', 'Queen')] });
+  assert.match(await lookupItunesPreview({ title: 'Bohemian Rhapsody', artist: 'Queen' }, { fetchFn: fn }), /Rapsody/);
+  const art = itunesFetch({ us: [tr('Smells Like Teen Spirit', 'Nirvanna')] });
+  assert.match(await lookupItunesPreview({ title: 'Smells Like Teen Spirit', artist: 'Nirvana' }, { fetchFn: art.fn }), /Spirit/);
+  const short = itunesFetch({ us: [tr('Cat', 'Band')] });
+  assert.equal(await lookupItunesPreview({ title: 'Car', artist: 'Band' }, { fetchFn: short.fn }), null);
+  const far = itunesFetch({ us: [tr('Bohemian Melody', 'Queen')] });
+  assert.equal(await lookupItunesPreview({ title: 'Bohemian Rhapsody', artist: 'Queen' }, { fetchFn: far.fn }), null);
+});
+
+test('lookupItunesPreview never takes an exact title by another artist (a cover)', async () => {
+  const { fn } = itunesFetch({ us: [tr('Gurenge', 'Cover Girl')] });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: fn }), null);
+  const ok = itunesFetch({ us: [tr('Gurenge', 'Cover Girl'), tr('Gurenge', 'LiSA', 'https://audio.itunes.apple.com/lisa.m4a')] });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: ok.fn }), 'https://audio.itunes.apple.com/lisa.m4a');
+  // a generic artist is no artist: the title alone decides
+  const va = itunesFetch({ us: [tr('Gurenge', 'LiSA')] });
+  assert.match(await lookupItunesPreview({ title: 'Gurenge', artist: 'Various Artists' }, { fetchFn: va.fn }), /Gurenge/);
+});
+
+test('lookupItunesPreview rejects karaoke / piano / music box / cover versions', async () => {
+  const pv = (n) => `https://audio.itunes.apple.com/${n}.m4a`;
+  const junk = [
+    { trackName: 'Gurenge (Karaoke Version)', artistName: 'LiSA', previewUrl: pv('k') },
+    { trackName: 'Gurenge', artistName: 'LiSA', collectionName: 'Anime Piano Covers', previewUrl: pv('p') },
+    { trackName: 'Gurenge (Piano Ver.)', artistName: 'LiSA', previewUrl: pv('p2') },
+    { trackName: 'Gurenge', artistName: 'LiSA', collectionName: 'オルゴール作品集', previewUrl: pv('o') },
+    { trackName: 'Gurenge (Music Box)', artistName: 'LiSA', previewUrl: pv('m') },
+    { trackName: 'Gurenge (Cover)', artistName: 'LiSA', previewUrl: pv('c') },
+    { trackName: 'Gurenge (Instrumental)', artistName: 'LiSA', previewUrl: pv('i') },
+    { trackName: 'Gurenge (Sped Up)', artistName: 'LiSA', previewUrl: pv('s') },
+  ];
+  const { fn } = itunesFetch({ us: junk });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: fn }), null);
+  // ...unless the chart itself is of that version
+  const inst = itunesFetch({ us: junk });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge (Instrumental)', artist: 'LiSA' }, { fetchFn: inst.fn }), pv('i'));
+  const piano = itunesFetch({ us: junk.slice(1, 3) });
+  assert.match(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA', comment: 'piano arrange' }, { fetchFn: piano.fn }), /p2?\.m4a$/);
+  // a cover chart without an artist: no iTunes guess (YouTube fallback)
+  const cov = itunesFetch({ us: [tr('Gurenge', 'LiSA')] });
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge (Cover)' }, { fetchFn: cov.fn }), null);
+  assert.equal(await lookupItunesPreview({ title: 'Gurenge', comment: '歌ってみた' }, { fetchFn: cov.fn }), null);
+});
+
+test('lookupItunesPreview prefers the studio original over live / acoustic / remix', async () => {
+  const live = tr('Numb (Live)', 'Linkin Park', 'https://audio.itunes.apple.com/live.m4a');
+  const remix = { trackName: 'Numb', artistName: 'Linkin Park', collectionName: 'Reanimation (Remix)', previewUrl: 'https://audio.itunes.apple.com/remix.m4a' };
+  const studio = tr('Numb', 'Linkin Park', 'https://audio.itunes.apple.com/studio.m4a');
+  const { fn } = itunesFetch({ us: [live, remix, studio] });
+  assert.equal(await lookupItunesPreview({ title: 'Numb', artist: 'Linkin Park' }, { fetchFn: fn }), 'https://audio.itunes.apple.com/studio.m4a');
+  // only a live version: still better than nothing
+  const only = itunesFetch({ us: [live] });
+  assert.equal(await lookupItunesPreview({ title: 'Numb', artist: 'Linkin Park' }, { fetchFn: only.fn }), 'https://audio.itunes.apple.com/live.m4a');
+  // a live chart picks the live recording
+  const both = itunesFetch({ us: [studio, live] });
+  assert.equal(await lookupItunesPreview({ title: 'Numb (Live)', artist: 'Linkin Park' }, { fetchFn: both.fn }), 'https://audio.itunes.apple.com/live.m4a');
+});
+
+test('lookupItunesPreview matches and searches artist aliases', async () => {
+  const zutomayo = tr('秒針を噛む', 'ZUTOMAYO');
+  const { fn } = itunesFetch({ jp: [zutomayo] });
+  const e = { title: '秒針を噛む', artist: 'ずっと真夜中でいいのに。' };
+  assert.equal(await lookupItunesPreview(e, { fetchFn: fn }), null);
+  assert.match(await lookupItunesPreview(e, { fetchFn: fn, artistAliases: ['ZUTOMAYO'] }), /\.m4a$/);
+  // the alias also gets its own query when artist + title miss
+  const { fn: f2, terms } = itunesByTerm({ 'ZUTOMAYO 秒針を噛む': [zutomayo] });
+  assert.match(await lookupItunesPreview(e, { fetchFn: f2, artistAliases: ['ずっと真夜中でいいのに', 'ZUTOMAYO'] }), /\.m4a$/);
+  assert.deepEqual(terms, ['ずっと真夜中でいいのに。 秒針を噛む', 'ずっと真夜中でいいのに。 秒針を噛む', 'ZUTOMAYO 秒針を噛む']);
+});
+
+test('previewArtistAliasesFor merges search-index and curated artist aliases', () => {
+  // search-index keys are enrich.py key_of(): folded, punctuation and spaces dropped
+  const si = { artists: { ずっと真夜中でいいのに: { al: ['ZUTOMAYO', 'Zutto Mayonaka'] }, bandb: { al: ['B&B'] } } };
+  const cur = { artists: [{ canonical: 'ずっと真夜中でいいのに。', aliases: ['ZTMY', 'zutomayo'] }, { canonical: 'Other', aliases: [] }] };
+  assert.deepEqual(previewArtistAliasesFor('ずっと真夜中でいいのに。', si, cur), ['ZUTOMAYO', 'Zutto Mayonaka', 'ZTMY']);
+  assert.deepEqual(previewArtistAliasesFor('Band B', si, null), ['B&B']);
+  assert.deepEqual(previewArtistAliasesFor('', si, cur), []);
+  assert.deepEqual(previewArtistAliasesFor('Nobody', null, null), []);
 });
 
 test('pack and packKind are read from JSON catalogs', () => {

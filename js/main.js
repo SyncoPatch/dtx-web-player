@@ -19,7 +19,7 @@ import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
   applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex,
-  lookupItunesPreview, packKeyOf, buildPacks, groupCatalogEntries, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
+  lookupItunesPreview, previewArtistAliasesFor, packKeyOf, buildPacks, groupCatalogEntries, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
   dedupeDownloadList, filterPacks, songKey as catSongKey, archiveKey,
 } from './catalog.js';
 import { createSearchEngine } from './search.js';
@@ -41,6 +41,7 @@ const $ = (id) => document.getElementById(id);
 // the background; a query that is open when one arrives is repainted.
 const searchEngine = createSearchEngine();
 let catSearchIndex = null;     // catalog/search-index.json, once loaded
+let curatedAliases = null;     // js/data/aliases.json, once loaded
 const searchDataLoads = new Map();
 
 function repaintOpenSearch() {
@@ -66,7 +67,7 @@ function loadSearchData(key, url, apply) {
   return searchDataLoads.get(key);
 }
 
-const loadAliasesData = () => loadSearchData('aliases', './js/data/aliases.json', (d) => searchEngine.setAliases(d));
+const loadAliasesData = () => loadSearchData('aliases', './js/data/aliases.json', (d) => { curatedAliases = d; searchEngine.setAliases(d); });
 const loadCjkReadings = () => loadSearchData('cjk', './js/data/cjk-readings.json', (d) => searchEngine.setCjkReadings(d));
 const loadSearchDictionaries = () => { loadAliasesData(); loadCjkReadings(); };
 
@@ -4950,6 +4951,13 @@ function previewAliases(e) {
   return Array.isArray(al) && al.length ? al : null;
 }
 
+// Other names of the listed artist (search index + curated aliases): they count as an artist
+// match, and the first distinct one gets one more iTunes search.
+function previewArtistAliases(e) {
+  const al = previewArtistAliasesFor(e.artist, catSearchIndex, curatedAliases);
+  return al.length ? al : null;
+}
+
 // Tier 2 (iTunes), else tier 3 (YouTube), else no preview.
 function fallbackPreview(e) {
   if (previewItunesFailed.has(e.uid)) { youtubePreviewOrFail(e); return; }
@@ -4965,7 +4973,7 @@ function fallbackPreview(e) {
   previewAbort = ac;
   previewMode = 'finding';
   repaintCard(e.uid);
-  lookupItunesPreview(e, { signal: ac.signal, aliases: previewAliases(e) }).then((url) => {
+  lookupItunesPreview(e, { signal: ac.signal, aliases: previewAliases(e), artistAliases: previewArtistAliases(e) }).then((url) => {
     if (ac.signal.aborted) return;
     itunesPreviewCache.set(e.uid, url || null);
     previewAbort = null;
