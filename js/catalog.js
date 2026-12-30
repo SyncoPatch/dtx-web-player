@@ -1690,7 +1690,16 @@ function nameScore(want, got) {
 // match it (or one of artistAliases): an exact title by someone else is a cover. Karaoke / piano /
 // music-box / cover … versions are skipped unless the entry asks for them; live / acoustic /
 // remix ones rank after the studio original.
-function pickItunesResult(entry, results, { artistAliases = [] } = {}) {
+// extract(r) -> the value a usable result gives (default: its https previewUrl), or null to skip it.
+const itunesPreviewOf = (r) => (typeof r?.previewUrl === 'string' && /^https:\/\//i.test(r.previewUrl) ? r.previewUrl : null);
+
+// An iTunes result's album artwork, scaled up to 600x600 (the CDN serves any NNNxNNNbb size).
+const itunesArtworkOf = (r) => {
+  const src = [r?.artworkUrl100, r?.artworkUrl60].find((u) => typeof u === 'string' && /^https:\/\//i.test(u));
+  return src ? src.replace(/\d+x\d+bb/i, '600x600bb') : null;
+};
+
+function pickItunesResult(entry, results, { artistAliases = [], extract = itunesPreviewOf } = {}) {
   const artist = String(entry?.artist ?? '').trim();
   const hasArtist = artist && !isGenericArtist(artist);
   const entryText = variantText([entry?.title, entry?.artist, entry?.comment, entry?.album]);
@@ -1701,8 +1710,8 @@ function pickItunesResult(entry, results, { artistAliases = [] } = {}) {
     : [];
   let best = null, bestScore = -Infinity;
   for (const r of results || []) {
-    const pv = r?.previewUrl;
-    if (typeof pv !== 'string' || !/^https:\/\//i.test(pv)) continue;
+    const pv = extract(r);
+    if (!pv) continue;
     const t = nameScore(entry.title, r.trackName || '');
     if (!t) continue;
     let a = 0;
@@ -1746,7 +1755,23 @@ async function searchItunes(term, wants, fetchFn, signal, pickOpts = {}) {
 // with aliases (alternate titles: romaji, English, search-index aliases …), once more with the
 // first alias that differs from the title and artist; then, with artistAliases (other names of
 // the listed artist: "ZUTOMAYO" for ずっと真夜中でいいのに。), once with the first distinct one.
-export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = null, aliases = null, artistAliases = null } = {}) {
+export async function lookupItunesPreview(entry, opts = {}) {
+  return lookupItunes(entry, opts, itunesPreviewOf);
+}
+
+/** entry -> a 600x600 iTunes album cover URL, or null. Same safe matching as lookupItunesPreview
+ *  (the listed artist must match; no title-only guess for game originals), but never throws:
+ *  network / JSON errors and aborts all give null. */
+export async function lookupItunesArtwork(entry, opts = {}) {
+  if (opts?.signal?.aborted) return null;
+  try {
+    return await lookupItunes(entry, opts, itunesArtworkOf);
+  } catch {
+    return null;
+  }
+}
+
+async function lookupItunes(entry, { fetchFn = fetch, signal = null, aliases = null, artistAliases = null } = {}, extract = itunesPreviewOf) {
   const title = String(entry?.title || '').trim();
   if (!title) return null;
   const artist = String(entry?.artist || '').trim();
@@ -1754,7 +1779,7 @@ export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = nul
   if (!hasArtist && isRhythmGameEntry(entry)) return null; // no title-only guess for game originals
   const base = { title, artist, comment: entry?.comment, album: entry?.album };
   const artAl = (Array.isArray(artistAliases) ? artistAliases : []).map((a) => String(a ?? '').trim()).filter(Boolean);
-  const pickOpts = { artistAliases: artAl };
+  const pickOpts = { artistAliases: artAl, extract };
   const cTitle = cleanItunesTitle(title), cArtist = artist ? cleanItunesArtist(artist) : '';
   const term = (a, t) => (a ? `${a} ${t}` : t);
   let pv = await searchItunes(term(cArtist, cTitle), [base], fetchFn, signal, pickOpts);

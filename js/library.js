@@ -201,6 +201,7 @@ const isChart = (n) => n.endsWith('.dtx');
 //     folder: the song folder relative to its box folder (original case)
 //     files: [{ path, origPath, blob }], relative to the box folder
 //     dtxs: [{ path, title, label, level, bpm }] sorted by level
+//     preimagePath: the first chart's #PREIMAGE file (same base as files), or null
 // }
 export async function scanTree(entries, readText) {
   const byNorm = new Map(); // norm path -> { orig, blob }
@@ -269,9 +270,16 @@ export async function scanTree(entries, readText) {
   const makeSong = async (d, boxKey, block, chartNorms, fileSet) => {
     const dtxs = [];
     let artist = '';
+    let preimageNorm = null; // first chart's #PREIMAGE that is in the song's files
     for (const n of chartNorms) {
       const h = await readChart(n);
       addRefs(n, h, fileSet);
+      if (!preimageNorm && h.preimage) {
+        const hit = makeResolver(fileMap, dirname(n), { anywhere: false })(h.preimage);
+        // The resolver may swap in an audio extension (song.png -> song.ogg): not a jacket.
+        const isAudio = hit && AUDIO_EXTS.includes(hit.slice(stripExt(hit).length));
+        if (hit && !isAudio && fileSet.has(hit)) preimageNorm = hit;
+      }
       artist ||= h.artist || '';
       dtxs.push({
         norm: n,
@@ -300,6 +308,7 @@ export async function scanTree(entries, readText) {
       artist,
       genre: block?.genre || dtxs.find((x) => x.genre)?.genre || '',
       dtxs: dtxs.map(({ norm, title, label, level, bpm }) => ({ path: relTo(base, norm), title, label, level, bpm })),
+      preimagePath: preimageNorm ? relTo(base, preimageNorm) : null,
       files: [...fileSet].sort().map((n) => ({
         path: relTo(base, n),
         origPath: relTo(base.length ? dirs.get(boxKey).orig : '', byNorm.get(n).orig),

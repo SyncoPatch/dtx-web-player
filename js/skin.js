@@ -5,8 +5,9 @@
 // in the DTXManiaNX C# source. The tables below are transcribed from
 // CStagePerfDrumsScreen.cs, CActPerfDrumsLaneFlushD.cs and CActPerfDrumsPad.cs.
 //
-// Only the gameplay assets the player renders are stored (whitelist below);
-// full skins ship song-select/result art we never use and can be tens of MB.
+// Only the gameplay assets the player renders plus a few song-select images
+// for the arcade menu are stored (whitelist below); full skins ship result
+// art and videos we never use and can be tens of MB.
 // Every accessor returns null when its image is missing, so partial skins
 // degrade per-element to the procedural renderer (like CSkin.Path()'s
 // fallback to the default skin).
@@ -66,9 +67,41 @@ const FLUSH_NAME = {
 const FIRE_KEYS = ['LC', 'HH', 'SD', 'BD', 'HT', 'LT', 'FT', 'CY', 'LP', 'RD'];
 
 const CHIP_SHEET = '7_chips_drums.png';
+const SHUTTER_FILES = ['7_shutter.png', '7_shutter_top.png', 'screenplaydrums shutter.png'];
+
+// Stage 5 (song select) / stage 2 menu art, kept as Blobs and only turned into
+// object URLs for CSS when the menu skin is applied. Images only: skins also
+// ship 5_background.mp4 etc., which are deliberately never stored.
+export const MENU_SKIN_FILES = new Set([
+  '5_background.jpg', '5_background.png', '2_background.jpg', '2_background.png',
+  '5_header panel.png', '5_header_panel.png',
+  '5_footer panel.png', '5_footer_panel.png',
+  '5_status panel.png', '5_status panel_drums.png', '5_status_panel.png',
+  '5_preimage default.png', '5_preimage default.jpg', '5_preimage_default.png',
+  '5_bar score.png', '5_bar score selected.png', '5_bar box.png', '5_bar box selected.png',
+  '5_difficulty panel.png', '5_play history panel.png', '5_bpm.png',
+  '5_graph panel drums.png', '5_preimage panel.png',
+]);
+
+// getMenuUrls() slots -> candidate files, first present wins.
+const MENU_SLOTS = {
+  bg: ['5_background.jpg', '5_background.png', '2_background.jpg', '2_background.png'],
+  header: ['5_header panel.png', '5_header_panel.png'],
+  footer: ['5_footer panel.png', '5_footer_panel.png'],
+  status: ['5_status panel_drums.png', '5_status panel.png', '5_status_panel.png'],
+  preimage: ['5_preimage default.png', '5_preimage default.jpg', '5_preimage_default.png'],
+  barScore: ['5_bar score.png'],
+  barSelected: ['5_bar score selected.png'],
+  barBox: ['5_bar box.png'],
+  barBoxSelected: ['5_bar box selected.png'],
+  diffPanel: ['5_difficulty panel.png'],
+  historyPanel: ['5_play history panel.png'],
+  bpmPanel: ['5_bpm.png'],
+};
 
 // Whitelist of skin files worth storing (lowercased basenames).
 export const SKIN_FILES = new Set([
+  ...MENU_SKIN_FILES,
   CHIP_SHEET,
   '7_paret.png',
   '7_paret_dark.png',
@@ -78,6 +111,16 @@ export const SKIN_FILES = new Set([
   'screenplaydrums hit-bar.png',
   'screenplaydrums pads flush.png',
   ...FIRE_KEYS.map((k) => `screenplaydrums chip fire_${k.toLowerCase()}.png`),
+  // ApproveDTX-style hit effects: 64x64 wave ring, 32x32 star (+ per-lane).
+  'screenplaydrums chip wave.png',
+  'screenplaydrums chip star.png',
+  ...FIRE_KEYS.map((k) => `screenplaydrums chip star_${k.toLowerCase()}.png`),
+  // Stage HUD: BPM side rails (19x600), gauge/progress strips (32x720),
+  // skill panel (257x439), jacket panel (349x347). Multi-MB fill-in /
+  // stageeffect art and videos are deliberately not stored.
+  '7_bpmbarl.png', '7_bpmbarr.png',
+  '7_gauge.png', '7_gauge_bar.png', '7_gauge_mask.png', '7_drum_progress_bg.png',
+  '7_skillpanel.png', '7_jacketpanel.png',
   ...Object.values(FLUSH_NAME).flatMap((n) => [
     `screenplaydrums lane flush ${n}.png`,
     `screenplaydrums lane flush ${n} reverse.png`,
@@ -85,6 +128,8 @@ export const SKIN_FILES = new Set([
   // The default skin ships both spellings; some skins only have the spaced one.
   'screenplaydrums lane flush left pedal.png',
   'screenplaydrums lane flush left pedal reverse.png',
+  // Optional Sudden/Hidden shutter art (GITADORA-style skins).
+  ...SHUTTER_FILES,
 ]);
 
 // Pick the gameplay files out of extracted archive entries
@@ -121,8 +166,10 @@ export function collectSkinFiles(entries) {
 }
 
 export class Skin {
-  constructor(images) {
+  constructor(images, menuBlobs = new Map()) {
     this.img = images; // Map<lowercased basename, ImageBitmap>
+    this._menuBlobs = menuBlobs; // Map<lowercased basename, Blob> (song-select art, undecoded)
+    this._menuUrls = new Map(); // basename -> object URL, created lazily
     const chips = images.get(CHIP_SHEET);
     // Pattern rows live at y>=128; sheets without them draw the chip row only.
     this.chipFrames = chips && chips.height >= 192
@@ -131,18 +178,47 @@ export class Skin {
   }
 
   // Decode a stored skin into ImageBitmaps. Per-file decode failures just
-  // drop that element (procedural fallback).
+  // drop that element (procedural fallback). Menu art is kept as raw Blobs
+  // (no decode) for getMenuUrls().
   static async load(skinId) {
     const files = await getSkinFiles(skinId);
     const images = new Map();
+    const menuBlobs = new Map();
     await Promise.all(files.map(async (f) => {
+      if (MENU_SKIN_FILES.has(f.name)) {
+        if (f.blob) menuBlobs.set(f.name, f.blob);
+        return;
+      }
       try {
         images.set(f.name, await createImageBitmap(f.blob));
       } catch (err) {
         console.warn(`skin: failed to decode ${f.name}`, err);
       }
     }));
-    return new Skin(images);
+    return new Skin(images, menuBlobs);
+  }
+
+  // True when the skin ships any song-select art worth applying.
+  get hasMenu() { return this._menuBlobs.size > 0; }
+
+  // Song-select art as object URLs for CSS custom properties. Each slot is a
+  // blob: URL string or null. URLs are cached until dispose().
+  getMenuUrls() {
+    const urlOf = (...names) => {
+      for (const n of names) {
+        const cached = this._menuUrls.get(n);
+        if (cached) return cached;
+        const blob = this._menuBlobs.get(n);
+        if (!blob) continue;
+        const url = URL.createObjectURL(blob);
+        this._menuUrls.set(n, url);
+        return url;
+      }
+      return null;
+    };
+    const out = {};
+    for (const [slot, names] of Object.entries(MENU_SLOTS)) out[slot] = urlOf(...names);
+    return out;
   }
 
   _get(...names) {
@@ -171,9 +247,12 @@ export class Skin {
     };
   }
 
-  // Lane background panel column, by lane id.
-  paret(laneId) {
-    const bmp = this._get('7_paret.png');
+  // Lane background panel column, by lane id. preferDark picks the skin's
+  // dark-lane variant first; either file falls back to the other.
+  paret(laneId, preferDark = false) {
+    const bmp = preferDark
+      ? this._get('7_paret_dark.png', '7_paret.png')
+      : this._get('7_paret.png', '7_paret_dark.png');
     const col = PARET_COLS[laneId];
     if (!bmp || !col || col.sx + col.sw > bmp.width) return null;
     return { bmp, sx: col.sx, sw: col.sw };
@@ -197,6 +276,30 @@ export class Skin {
     return this._get(`screenplaydrums chip fire_${k.toLowerCase()}.png`);
   }
 
+  // Hit wave ring (whole image), or null.
+  wave() { return this._get('screenplaydrums chip wave.png'); }
+
+  // Hit star sparkle by note type key (OH -> HH, LBD -> LP); per-lane art
+  // falls back to the generic star.
+  star(key) {
+    const k = key === 'OH' ? 'HH' : key === 'LBD' ? 'LP' : key;
+    const names = FIRE_KEYS.includes(k) ? [`screenplaydrums chip star_${k.toLowerCase()}.png`] : [];
+    return this._get(...names, 'screenplaydrums chip star.png');
+  }
+
+  // BPM side rail, 'L' or 'R'.
+  bpmRail(side) { return side === 'R' ? this._get('7_bpmbarr.png') : this._get('7_bpmbarl.png'); }
+
+  get gaugeFrame() { return this._get('7_gauge.png'); }
+  get gaugeBar() { return this._get('7_gauge_bar.png'); }
+  get gaugeMask() { return this._get('7_gauge_mask.png'); }
+  get progressBg() { return this._get('7_drum_progress_bg.png'); }
+  get skillPanel() { return this._get('7_skillpanel.png'); }
+  get jacketPanel() { return this._get('7_jacketpanel.png'); }
+
+  // Sudden/Hidden shutter image (whole bitmap, stretched by the player), or null.
+  shutter() { return this._get(...SHUTTER_FILES); }
+
   // Drum pad / lit pad 96x96 cell, by lane id.
   pad(laneId) { return this._padCell('7_pads.png', laneId); }
   padFlush(laneId) { return this._padCell('screenplaydrums pads flush.png', laneId); }
@@ -211,5 +314,8 @@ export class Skin {
   dispose() {
     for (const bmp of this.img.values()) bmp.close?.();
     this.img.clear();
+    for (const url of this._menuUrls.values()) URL.revokeObjectURL(url);
+    this._menuUrls.clear();
+    this._menuBlobs.clear();
   }
 }
