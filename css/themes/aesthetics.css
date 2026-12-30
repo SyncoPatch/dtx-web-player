@@ -7,24 +7,24 @@
 @layer themes {
   /* ------------------------------------------------------------------------
      MODERN — Modern Music App (default)
-     Minimal, artwork-forward, frosted glass, generous 14–18px radii.
+     Minimal, artwork-forward, frosted glass, restrained 6–18px radii.
      ------------------------------------------------------------------------ */
   :root,
   :root[data-style="modern"] {
     --font-ui: var(--font-sans);
     --font-display: var(--font-sans);
     --font-readout: var(--font-sans);
-    --radius-xs: 8px;
-    --radius-sm: 10px;
-    --radius-md: 14px;
-    --radius-lg: 18px;
-    --radius-xl: 24px;
-    --radius-art: 14px;
-    --radius-btn: var(--radius-pill);
-    --radius-input: 12px;
-    --radius-chip: var(--radius-pill);
+    --radius-xs: 6px;
+    --radius-sm: 8px;
+    --radius-md: 11px;
+    --radius-lg: 14px;
+    --radius-xl: 18px;
+    --radius-art: 10px;
+    --radius-btn: 10px;
+    --radius-input: 10px;
+    --radius-chip: 6px;
     --border-w: 1px;
-    --blur: 18px;
+    --blur: 20px;
     --tracking-display: -0.02em;
     --tracking-label: 0.005em;
     --label-transform: none;
@@ -34,6 +34,11 @@
     --card-pad: var(--sp-3);
     --chamfer: 0px;
     --glass-filter: blur(var(--blur)) saturate(var(--glass-sat));
+  }
+  /* Sidebar width scoped to Modern so Arcade keeps the tokens.css default. */
+  :root:not([data-style]),
+  :root[data-style="modern"] {
+    --sidebar-w: 244px;
   }
 
   /* ------------------------------------------------------------------------
@@ -651,5 +656,42 @@
       border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
       box-shadow: 0 2px 10px rgba(20, 28, 64, 0.10);
     }
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Look-switching transition (aesthetic / Dark-Light). Unlayered on purpose so
+   these short-lived rules win over layered component transitions. Both are
+   gated on root classes that main.js sets only while a switch is in flight,
+   so screen shutters and normal transitions are untouched.
+   -------------------------------------------------------------------------- */
+:root.is-theme-vt::view-transition-old(root),
+:root.is-theme-vt::view-transition-new(root) {
+  animation-duration: 240ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  :root.is-theme-vt::view-transition-old(root),
+  :root.is-theme-vt::view-transition-new(root) {
+    animation-duration: 1ms;
+  }
+}
+
+/* Fallback when View Transitions are unavailable or skipped. */
+@keyframes theme-switch-settle {
+  from { opacity: 0.92; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root.is-theme-switching :is(body, .app-nav, .screen-header, .card, .song-card, .empty-hero,
+    .theme-option, .empty-style-card, .btn, dialog.modal) {
+    transition:
+      background-color 220ms var(--ease-out),
+      color 220ms var(--ease-out),
+      border-color 220ms var(--ease-out),
+      box-shadow 220ms var(--ease-out);
+  }
+  :root.is-theme-switching .app-main {
+    animation: theme-switch-settle 200ms var(--ease-out);
   }
 }

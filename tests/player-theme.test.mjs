@@ -39,10 +39,12 @@ for (const [aesthetic, mode] of COMBOS) {
     assert.deepEqual(Object.keys(th).sort(), Object.keys(base).sort(), 'same key set as defaultCanvasTheme');
     for (const [k, v] of Object.entries(th)) {
       assert.notEqual(v, undefined, `${k} is undefined`);
-      assert.equal(typeof v === 'string' || typeof v === 'number' || v === null, true, `${k} has a bad type`);
-      if (v !== null) assert.equal(typeof v, typeof base[k] === 'number' ? 'number' : 'string', `${k} type`);
+      assert.ok(['string', 'number', 'boolean'].includes(typeof v) || v === null, `${k} has a bad type`);
+      // null base values are nullable strings; otherwise the type must match the default.
+      if (v !== null) assert.equal(typeof v, base[k] === null ? 'string' : typeof base[k], `${k} type`);
     }
     assert.equal(th.stageStyle, aesthetic === 'arcade' ? 'gitadora' : 'clean');
+    assert.equal(th.ambientArt, aesthetic === 'modern', 'ambient cover-art flanks only in Modern');
     assert.ok(th.laneFillAlpha > 0 && th.laneFillAlpha <= 1);
     // The merge Player.setTheme performs must not drop or invent keys.
     assert.deepEqual(Object.keys({ ...base, ...th }).sort(), Object.keys(base).sort());
@@ -117,9 +119,52 @@ test('arcade:light is refined GALAXY WAVE: ink on pearl, amber hit line, indigo 
   assert.equal(META_THEME_COLORS['arcade:light'], '#f4f6fc');
 });
 
-test('modern and studio palettes are unchanged by the arcade update', () => {
-  assert.equal(canvasThemeFor('modern', 'dark').hitLineCore, '#7fb2ff');
-  assert.equal(canvasThemeFor('modern', 'light').hitLineCore, '#0066eb');
+test('modern:dark is Apple Music / Hi-Fi charcoal with a crimson-coral accent', () => {
+  const dark = canvasThemeFor('modern', 'dark');
+  assert.equal(dark.ambientArt, true);
+  assert.equal(dark.bg, '#0f0f12');
+  assert.equal(dark.bgBottom, '#0a0a0d');
+  assert.equal(dark.laneWellBg, '#000000');
+  assert.equal(dark.laneFillAlpha, 1.0);
+  assert.equal(dark.laneBorder, 'rgba(255,255,255,0.08)');
+  assert.equal(dark.railColor, 'rgba(255,255,255,0.14)');
+  assert.equal(dark.railBg, '#141419');
+  assert.equal(dark.hitLineCore, '#fa4d5c');
+  assert.equal(dark.hitLineGlow, 'rgba(250,77,92,0.22)');
+  assert.equal(dark.tabPlayhead, '#fa4d5c');
+  assert.equal(dark.hudAccent, '#fa4d5c');
+  assert.equal(dark.hudBorder, 'rgba(255,255,255,0.12)');
+  assert.equal(dark.loopEdgeOn, 'rgba(250,77,92,0.65)');
+  assert.equal(dark.loopFillOn, 'rgba(250,77,92,0.12)');
+  assert.equal(META_THEME_COLORS['modern:dark'], '#0f0f12');
+});
+
+test('modern:light is warm pearl paper with a deep crimson accent', () => {
+  const light = canvasThemeFor('modern', 'light');
+  assert.equal(light.ambientArt, true);
+  assert.equal(light.bg, '#f8f7f5');
+  assert.equal(light.tabBg, '#ffffff');
+  assert.equal(light.laneWellBg, '#ffffff');
+  assert.equal(light.labelColor, 'rgb(20,20,24)');
+  assert.equal(light.railColor, 'rgba(20,20,24,0.16)');
+  assert.equal(light.railBg, '#f1efec');
+  assert.equal(light.hitLineCore, '#d92b4b');
+  assert.equal(light.hitLineGlow, 'rgba(217,43,75,0.18)');
+  assert.equal(light.tabPlayhead, '#d92b4b');
+  assert.equal(light.hudAccent, '#d92b4b');
+  assert.equal(light.hudBorder, 'rgba(20,20,24,0.14)');
+  assert.equal(light.loopEdgeOn, 'rgba(217,43,75,0.60)');
+  assert.equal(light.loopFillOn, 'rgba(217,43,75,0.10)');
+  assert.equal(META_THEME_COLORS['modern:light'], '#f8f7f5');
+});
+
+test('studio and arcade palettes are unchanged by the modern update', () => {
+  for (const m of MODES) {
+    assert.equal(canvasThemeFor('studio', m).ambientArt, false);
+    assert.equal(canvasThemeFor('arcade', m).ambientArt, false);
+  }
+  assert.equal(META_THEME_COLORS['studio:dark'], '#0c0e12');
+  assert.equal(META_THEME_COLORS['studio:light'], '#eeede7');
   assert.equal(canvasThemeFor('studio', 'dark').hitLineCore, '#f59e0b');
   assert.equal(canvasThemeFor('studio', 'light').hitLineCore, '#c2410c');
 });

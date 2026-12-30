@@ -38,6 +38,7 @@ export function defaultColors() {
 export function defaultCanvasTheme() {
   return {
     stageStyle: 'clean',              // 'clean' | 'gitadora' (modern GITADORA arcade stage)
+    ambientArt: false,                // true in Modern: subtle off-RAF blurred cover-art flanks
     bg: '#000000',
     bgBottom: null,                   // optional outer stage backdrop gradient stop
     laneWellBg: '#000000',            // pure pitch-black lane well in dark mode
@@ -200,6 +201,18 @@ function lowerBound(arr, t) {
   return lo;
 }
 
+// Zero-allocation rounded-rectangle path helper (Safari/iPadOS safe).
+function roundRectPath(g, x, y, w, h, r) {
+  const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+  g.beginPath();
+  g.moveTo(x + rad, y);
+  g.arcTo(x + w, y, x + w, y + h, rad);
+  g.arcTo(x + w, y + h, x, y + h, rad);
+  g.arcTo(x, y + h, x, y, rad);
+  g.arcTo(x, y, x + w, y, rad);
+  g.closePath();
+}
+
 // Parse '#rrggbb' or '#rgb' to [r, g, b] once when building cached beam gradients.
 function parseHexRgb(hex) {
   if (typeof hex !== 'string') return [255, 255, 255];
@@ -312,6 +325,9 @@ export class Player {
     this._beamCoreGrad = null;
     this._hitBloomSprites = new Map();
     this._beamCacheKey = '';
+    this._ambientCanvas = null;       // reused 64x64 off-RAF blurred cover wash (Modern stage)
+    this._ambientSmall = null;        // reused 16x16 downsample canvas (Safari-safe blur)
+    this._ambientKey = '';
     this.hiddenLanes = new Set();
     this.lanes = [];
     this.chToLane = new Map();
@@ -903,9 +919,63 @@ export class Player {
     this._beamCacheKey = '';
   }
 
-  // Visual-only chart metadata for GITADORA cabinet flank HUD (no audio impact).
+  // Visual-only chart metadata for GITADORA cabinet flank HUD and Modern
+  // "Now Playing" ambient stage flanks (zero audio impact).
   setChartMeta(meta) {
     this._chartMeta = meta ? Object.freeze({ ...meta }) : null;
+    this._bakeAmbientArt(this._chartMeta);
+  }
+
+  // Off-RAF ambient artwork wash for Modern Music stage (AUDIO_CONTRACT §6.1).
+  // Two-pass 16x16 -> 64x64 bilinear softening on reused offscreen canvases
+  // produces an Apple Music ambient glow with zero ctx.filter or RAF allocations.
+  _bakeAmbientArt(meta) {
+    if (typeof document === 'undefined' || !meta) {
+      this._ambientKey = '';
+      return;
+    }
+    const img = meta.coverImg && meta.coverImg.complete && meta.coverImg.naturalWidth > 0 ? meta.coverImg : null;
+    const hue = Number.isFinite(meta.artHue) ? Math.round(meta.artHue) : 350;
+    const key = img ? `img:${img.src}|${img.naturalWidth}x${img.naturalHeight}` : `hue:${hue}`;
+    if (this._ambientKey === key && this._ambientCanvas) return;
+    if (!this._ambientCanvas) {
+      this._ambientCanvas = document.createElement('canvas');
+      this._ambientCanvas.width = 64;
+      this._ambientCanvas.height = 64;
+    }
+    const g = this._ambientCanvas.getContext('2d');
+    if (!g) return;
+    g.clearRect(0, 0, 64, 64);
+    if (img) {
+      if (!this._ambientSmall) {
+        this._ambientSmall = document.createElement('canvas');
+        this._ambientSmall.width = 16;
+        this._ambientSmall.height = 16;
+      }
+      const sg = this._ambientSmall.getContext('2d');
+      if (sg) {
+        sg.imageSmoothingEnabled = true;
+        sg.imageSmoothingQuality = 'high';
+        sg.clearRect(0, 0, 16, 16);
+        sg.drawImage(img, 0, 0, 16, 16);
+        g.imageSmoothingEnabled = true;
+        g.imageSmoothingQuality = 'high';
+        g.drawImage(this._ambientSmall, 0, 0, 64, 64);
+      }
+    } else {
+      const h2 = (hue + 42) % 360;
+      const g1 = g.createRadialGradient(14, 16, 2, 14, 16, 44);
+      g1.addColorStop(0, `hsla(${hue}, 58%, 48%, 0.90)`);
+      g1.addColorStop(1, `hsla(${hue}, 58%, 48%, 0)`);
+      g.fillStyle = g1;
+      g.fillRect(0, 0, 64, 64);
+      const g2 = g.createRadialGradient(50, 46, 2, 50, 46, 42);
+      g2.addColorStop(0, `hsla(${h2}, 48%, 42%, 0.75)`);
+      g2.addColorStop(1, `hsla(${h2}, 48%, 42%, 0)`);
+      g.fillStyle = g2;
+      g.fillRect(0, 0, 64, 64);
+    }
+    this._ambientKey = key;
   }
 
   // Current live BPM at playhead (read by DAW LCD transport and GITADORA HUD).
@@ -947,8 +1017,20 @@ export class Player {
     return TAB_PPS * this.tabZoom;
   }
 
+  _isModernStage() {
+    return !!this.theme.ambientArt && this.theme.stageStyle !== 'gitadora';
+  }
+
   _padBand() {
-    return this.theme.stageStyle === 'gitadora' ? 118 : 78;
+    if (this.theme.stageStyle === 'gitadora') return 118;
+    if (!this._isModernStage()) return 78;
+    // Modern stage runs full-bleed behind floating frosted .player-top and
+    // .transport bars: reserve clearance unless a horizontal Tab strip already
+    // offsets that edge.
+    const narrow = this._cssW > 0 && this._cssW <= 640;
+    const horizBot = this.tabPos === 'bottom' || ((this.tabPos === 'left' || this.tabPos === 'right') && this._cssW < 540);
+    if (this.display.reverse) return this.tabPos === 'top' ? 58 : (narrow ? 114 : 122);
+    return horizBot ? 58 : (narrow ? 156 : 148);
   }
 
   _hitY(y0, y1) {
@@ -1052,7 +1134,12 @@ export class Player {
     }
     if (H < TAB_STRIP_H + 160) return null;
     const side = this.tabPos === 'top' ? 'top' : 'bottom';
-    return { left: 0, top: side === 'top' ? 0 : H - TAB_STRIP_H, w: W, h: TAB_STRIP_H, side, vertical: false };
+    const modern = this._isModernStage();
+    const narrow = W <= 640;
+    const topInset = modern ? (narrow ? 64 : 72) : 0;
+    const botInset = modern ? (narrow ? 104 : 94) : 0;
+    const top = side === 'top' ? topInset : H - botInset - TAB_STRIP_H;
+    return { left: 0, top, w: W, h: TAB_STRIP_H, side, vertical: false };
   }
 
   // Practice loop over whole measures (bar indices, inclusive). A disabled
@@ -1410,13 +1497,25 @@ export class Player {
       // Cover-fit the skin's play background over the canvas.
       const s = Math.max(W / bg.width, H / bg.height);
       g.drawImage(bg, (W - bg.width * s) / 2, (H - bg.height * s) / 2, bg.width * s, bg.height * s);
+    } else if (th.ambientArt && this._ambientCanvas && this._ambientKey) {
+      // Modern Music "Now Playing" ambient cover-art wash (zero RAF allocations).
+      const isLightOuter = !!th.noteOutline;
+      const s = Math.max(W / 64, H / 64) * 1.15;
+      g.save();
+      g.imageSmoothingEnabled = true;
+      g.globalAlpha = isLightOuter ? 0.16 : 0.30;
+      g.drawImage(this._ambientCanvas, (W - 64 * s) / 2, (H - 64 * s) / 2, 64 * s, 64 * s);
+      g.globalAlpha = 1;
+      g.fillStyle = isLightOuter ? 'rgba(248, 247, 245, 0.76)' : 'rgba(12, 12, 16, 0.68)';
+      g.fillRect(0, 0, W, H);
+      g.restore();
     }
 
     // Optional tab strip at top, bottom, left, or right; lanes take the rest.
     const region = this._tabRegion();
     let laneX0 = 0, laneW = W, laneTop = 0, laneBot = H;
     if (region) {
-      if (region.side === 'top') laneTop = region.h;
+      if (region.side === 'top') laneTop = region.top + region.h;
       else if (region.side === 'bottom') laneBot = region.top;
       else if (region.side === 'left') { laneX0 = region.w; laneW = W - region.w; }
       else if (region.side === 'right') { laneW = region.left; }
@@ -1432,7 +1531,7 @@ export class Player {
       this._renderTab(g, region, now);
       g.restore();
       g.fillStyle = th.tabDivider;
-      if (region.side === 'top') g.fillRect(0, region.h - 1, W, 1);
+      if (region.side === 'top') g.fillRect(0, region.top + region.h - 1, W, 1);
       else if (region.side === 'bottom') g.fillRect(0, region.top, W, 1);
       else if (region.side === 'left') g.fillRect(region.w - 1, 0, 1, H);
       else g.fillRect(region.left, 0, 1, H);
@@ -1782,6 +1881,7 @@ export class Player {
     const skin = this.skin;
     const isLight = !!th.noteOutline;
     const darkHighway = !isLight || dark === 'half' || dark === 'full';
+    const modern = !!th.ambientArt && !gitadora;
     const DISP_FONT = '"Barlow Condensed", "DIN Condensed", ui-monospace, Menlo, sans-serif';
     if (lanes.length) {
       const opacity = Math.max(0, Math.min(100, disp.laneOpacity)) / 100;
@@ -1854,16 +1954,30 @@ export class Player {
         g.fillStyle = '#000000';
         g.fillRect(x0, y0, chartW, RH);
       }
+      // Subtle 1px outer frame separating the Modern highway from ambient flanks.
+      if (modern && dark !== 'full') {
+        g.strokeStyle = th.railColor;
+        g.lineWidth = 1;
+        g.beginPath();
+        g.moveTo(Math.round(x0) + 0.5, y0);
+        g.lineTo(Math.round(x0) + 0.5, y1);
+        g.moveTo(Math.round(x0 + chartW) + 0.5, y0);
+        g.lineTo(Math.round(x0 + chartW) + 0.5, y1);
+        g.stroke();
+      }
       // Skin panel art carries its own lane edges; only the procedural
-      // fills need separator lines.
+      // fills need separator lines. In Modern, skip i=0 and i=lanes.length so
+      // outer edges never double-stroke against the single railColor frame.
       if (dark === 'off' && procedural) {
         g.strokeStyle = th.laneBorder;
         g.lineWidth = 1;
         g.beginPath();
         x = x0;
         for (let i = 0; i <= lanes.length; i++) {
-          g.moveTo(Math.round(x) + 0.5, y0);
-          g.lineTo(Math.round(x) + 0.5, y1);
+          if (!modern || (i > 0 && i < lanes.length)) {
+            g.moveTo(Math.round(x) + 0.5, y0);
+            g.lineTo(Math.round(x) + 0.5, y1);
+          }
           if (i < lanes.length) x += laneW[i];
         }
         g.stroke();
@@ -1939,6 +2053,29 @@ export class Player {
           // The skin hit bar is a small tile; stretch it across the lanes.
           const h = Math.max(4, Math.min(12, hb.height));
           g.drawImage(hb, x0 - 6, hitY - h / 2, chartW + 12, h);
+        } else if (modern) {
+          // Modern Apple Music / Hi-Fi hit line: strictly flush inside the
+          // highway [x0+1, x0+chartW-1] with a clean 2px core, soft clipped
+          // vertical halo, and subtle inner edge notches (zero overhang).
+          const hlCore = darkHighway && isLight ? '#fa4d5c' : th.hitLineCore;
+          const hlGlow = darkHighway && isLight ? 'rgba(250,77,92,0.22)' : th.hitLineGlow;
+          const halfH = 6;
+          const gradKey = `m|${hitY}|${halfH}|${hlCore}|${hlGlow}`;
+          if (this._hitGradKey !== gradKey) {
+            const grad = g.createLinearGradient(0, hitY - halfH, 0, hitY + halfH);
+            grad.addColorStop(0, 'rgba(0,0,0,0)');
+            grad.addColorStop(0.5, hlGlow);
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            this._hitGrad = grad;
+            this._hitGradKey = gradKey;
+          }
+          g.fillStyle = this._hitGrad;
+          g.fillRect(x0 + 1, hitY - halfH, chartW - 2, halfH * 2);
+          g.fillStyle = hlCore;
+          g.fillRect(x0 + 1, hitY - 1, chartW - 2, 2);
+          // Crisp inner edge ticks marking the judgement plane cleanly
+          g.fillRect(x0 + 1, hitY - 3, 2.5, 6);
+          g.fillRect(x0 + chartW - 3.5, hitY - 3, 2.5, 6);
         } else {
           const halfH = gitadora ? 5.5 : 3;
           const hlCore = darkHighway && isLight ? (gitadora ? '#38e8ff' : '#ff5252') : th.hitLineCore;
@@ -2029,6 +2166,14 @@ export class Player {
 
       if (fxCount) {
         g.save();
+        if (modern) {
+          // Clip Modern beams cleanly to the approach side of hitY so they
+          // never bleed as pale rectangles over the tactile pad pills.
+          g.beginPath();
+          if (disp.reverse) g.rect(x0 + 1, hitY, chartW - 2, Math.max(0, y1 - hitY));
+          else g.rect(x0 + 1, y0, chartW - 2, Math.max(0, hitY - y0));
+          g.clip();
+        }
         if (darkHighway) g.globalCompositeOperation = 'lighter';
         for (let fi = 0; fi < fxCount; fi++) {
           const fx = this._fx[fi];
@@ -2109,7 +2254,36 @@ export class Player {
         continue;
       }
       const color = this.colors[type] || this.colors[lane.id];
-      if (n.ch === 0x18) {
+      if (modern) {
+        // Modern Apple Music / Hi-Fi rounded-capsule drum chips
+        const ny = y - noteH / 2;
+        if (n.ch === 0x18) {
+          roundRectPath(g, lx + 1.5, ny + 1, lw - 3, noteH - 2, 4.5);
+          if (chipOutline) {
+            g.strokeStyle = 'rgba(20, 18, 16, 0.28)';
+            g.lineWidth = 3.2;
+            g.stroke();
+          }
+          g.strokeStyle = color;
+          g.lineWidth = 2.2;
+          g.stroke();
+        } else {
+          roundRectPath(g, lx + 1, ny, lw - 2, noteH, 4.5);
+          g.fillStyle = color;
+          g.fill();
+          // Soft top specular sheen inside the rounded capsule
+          roundRectPath(g, lx + 3, ny + 1.25, Math.max(2, lw - 6), 2.5, 1.5);
+          g.fillStyle = 'rgba(255, 255, 255, 0.44)';
+          g.fill();
+          // Subtle bottom bevel & refined hairline border in Light mode
+          if (chipOutline) {
+            roundRectPath(g, lx + 1.25, ny + 0.25, lw - 2.5, noteH - 0.5, 4.25);
+            g.strokeStyle = 'rgba(20, 18, 16, 0.22)';
+            g.lineWidth = 1;
+            g.stroke();
+          }
+        }
+      } else if (n.ch === 0x18) {
         if (chipOutline) {
           g.strokeStyle = chipOutline;
           g.lineWidth = 3.5;
@@ -2412,16 +2586,68 @@ export class Player {
       }
     }
 
-    // Lane labels sit just past the hit line (clean mode or fallback).
+    // Lane pads / labels just past the hit line (Modern tactile keycap pills or fallback).
     if (dark === 'off') {
-      g.font = 'bold 12px sans-serif';
-      g.textAlign = 'center';
-      const labelY = disp.reverse ? hitY - 32 : hitY + 32;
-      for (let i = 0; i < lanes.length; i++) {
-        if (padDrawn[i]) continue;
-        const lane = lanes[i];
-        g.fillStyle = th.labelColor || this.colors[lane.id];
-        g.fillText(lane.id, laneX[i] + laneW[i] / 2, labelY);
+      if (modern) {
+        const pillH = 28;
+        const pillYBase = disp.reverse ? hitY - 12 - pillH : hitY + 12;
+        g.font = '600 10.5px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif';
+        g.textAlign = 'center';
+        g.textBaseline = 'middle';
+        for (let i = 0; i < lanes.length; i++) {
+          if (padDrawn[i]) continue;
+          const lane = lanes[i];
+          const lw = laneW[i];
+          const px = laneX[i] + 3.5;
+          const pw = Math.max(12, lw - 7);
+          const col = this.colors[lane.id];
+          const dt = now - this._laneFlash[i];
+          const hit = dt >= 0 && dt < 0.16 ? 1 - dt / 0.16 : 0;
+          const py = pillYBase + (hit ? (disp.reverse ? -1.5 : 1.5) * hit : 0);
+
+          // Frosted tactile pad pill background
+          roundRectPath(g, px, py, pw, pillH, 7);
+          g.fillStyle = darkHighway ? 'rgba(255, 255, 255, 0.055)' : 'rgba(20, 18, 16, 0.042)';
+          g.fill();
+          if (hit > 0.02) {
+            g.fillStyle = col;
+            g.globalAlpha = hit * (darkHighway ? 0.30 : 0.22);
+            g.fill();
+            g.globalAlpha = 1;
+          }
+          g.strokeStyle = darkHighway
+            ? (hit > 0.05 ? col : 'rgba(255, 255, 255, 0.11)')
+            : (hit > 0.05 ? col : 'rgba(20, 18, 16, 0.10)');
+          g.lineWidth = 1;
+          g.stroke();
+
+          // Crisp 3px lane-colored top accent strip inset along the hit-facing edge
+          const barW = Math.max(6, pw - 10);
+          const barX = px + (pw - barW) * 0.5;
+          const barY = disp.reverse ? py + pillH - 4.5 : py + 2.5;
+          roundRectPath(g, barX, barY, barW, 2.5, 1.25);
+          g.fillStyle = col;
+          g.globalAlpha = 0.72 + hit * 0.28;
+          g.fill();
+          g.globalAlpha = 1;
+
+          // Clean centered drum-part label
+          g.fillStyle = darkHighway
+            ? (hit > 0.15 ? '#ffffff' : 'rgba(243, 243, 246, 0.80)')
+            : (hit > 0.15 ? '#141418' : 'rgba(20, 20, 24, 0.76)');
+          g.fillText(lane.id, px + pw * 0.5, py + pillH * 0.5 + (disp.reverse ? -1 : 1.5));
+        }
+        g.textBaseline = 'alphabetic';
+      } else {
+        g.font = 'bold 12px sans-serif';
+        g.textAlign = 'center';
+        const labelY = disp.reverse ? hitY - 32 : hitY + 32;
+        for (let i = 0; i < lanes.length; i++) {
+          if (padDrawn[i]) continue;
+          const lane = lanes[i];
+          g.fillStyle = th.labelColor || this.colors[lane.id];
+          g.fillText(lane.id, laneX[i] + laneW[i] / 2, labelY);
+        }
       }
     }
 

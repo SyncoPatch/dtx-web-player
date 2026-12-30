@@ -822,36 +822,108 @@
      ========================================================================== */
 
   /* ---- Modern: floating glass chrome over a pure stage ------------------ */
-  [data-style="modern"] #screen-player { --stage-bg: #000; }
-  [data-style="modern"][data-mode="light"] #screen-player { --stage-bg: #f7f5f0; }
-  [data-style="modern"] .player-top {
-    margin: calc(var(--sp-2) + var(--safe-top)) var(--sp-3) var(--sp-2);
-    padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-1);
-    min-height: 52px;
-    border: var(--border-w) solid color-mix(in srgb, var(--border-strong) 70%, transparent);
-    border-radius: var(--radius-pill);
-    background: color-mix(in srgb, var(--surface-1) 62%, transparent);
-    box-shadow: var(--shadow-2);
+  /* Full-bleed stage (y=0..100dvh); header + Now Playing bar float above it
+     as matching Apple Music Liquid Glass panels. */
+  [data-style="modern"] #screen-player {
+    position: relative;
+    --stage-bg: #0f0f12;
+    --modern-glass-bg: rgba(26, 26, 32, 0.56);
+    --modern-glass-border: rgba(255, 255, 255, 0.14);
+    --modern-glass-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.13);
+    --modern-glass-shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
+    --modern-glass-blur: blur(26px) saturate(180%);
   }
-  [data-style="modern"] .player-top #btn-back { border-radius: var(--radius-pill); }
-  [data-style="modern"] .player-title { font-size: var(--fs-md); }
+  [data-style="modern"][data-mode="light"] #screen-player {
+    --stage-bg: #f8f7f5;
+    --modern-glass-bg: rgba(255, 255, 255, 0.62);
+    --modern-glass-border: rgba(20, 18, 16, 0.10);
+    --modern-glass-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+    --modern-glass-shadow: 0 10px 30px rgba(20, 18, 16, 0.10);
+    --modern-glass-blur: blur(26px) saturate(180%);
+  }
+  [data-style="modern"] #screen-player > .player-stage-body {
+    flex: 1;
+    height: 100%;
+  }
+  [data-style="modern"] .player-top,
   [data-style="modern"] .transport {
-    width: min(1040px, calc(100% - 2 * var(--sp-3)));
-    margin: 0 auto calc(var(--sp-3) + var(--safe-bottom));
-    padding: var(--sp-2) var(--sp-4);
-    border: var(--border-w) solid color-mix(in srgb, var(--border-strong) 70%, transparent);
-    border-radius: var(--radius-xl);
-    background: color-mix(in srgb, var(--surface-1) 68%, transparent);
-    box-shadow: var(--shadow-3);
+    position: absolute;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    z-index: 20;
+    width: min(960px, calc(100% - 24px));
+    margin: 0;
+    border: 1px solid var(--modern-glass-border);
+    border-radius: 16px;
+    background: var(--modern-glass-bg);
+    -webkit-backdrop-filter: var(--modern-glass-blur);
+    backdrop-filter: var(--modern-glass-blur);
+    box-shadow: var(--modern-glass-sheen), var(--modern-glass-shadow);
   }
-  [data-style="modern"] #player-noaudio-bar {
-    margin: 0 var(--sp-3) var(--sp-2);
+  [data-style="modern"] .player-top {
+    top: calc(12px + var(--safe-top));
+    min-height: 52px;
+    padding: 6px 10px 6px 8px;
+  }
+  [data-style="modern"] .player-title { font-size: var(--fs-md); }
+  /* Now-playing thumbnail (#np-art, between #btn-back and #np-info). */
+  .player-art { display: none; }
+  [data-style="modern"] .player-art:not([hidden]) {
+    display: block;
+    width: 34px;
+    height: 34px;
+    flex: none;
+    border-radius: 8px;
+    object-fit: cover;
+    background: var(--surface-3);
+    box-shadow: 0 0 0 1px var(--border-strong), 0 2px 8px rgba(0, 0, 0, 0.24);
+  }
+  [data-style="modern"] .transport {
+    bottom: calc(14px + var(--safe-bottom));
+    padding: 8px 16px;
+  }
+  /* Tab on: Zoom + dock pill join the right cluster — widen the bar so the
+     scrubber never collides with Scroll; wrap to two rows when still tight. */
+  @media (min-width: 641px) {
+    [data-style="modern"] .transport { transition: width var(--dur-2) var(--ease-out); }
+    [data-style="modern"] .transport:has(#tabzoom-wrap:not([hidden])) {
+      width: min(1220px, calc(100% - 24px));
+    }
+    [data-style="modern"] .transport:has(#tabzoom-wrap:not([hidden])) .seek { min-width: 96px; }
+  }
+  @media (min-width: 641px) and (max-width: 1160px) {
+    [data-style="modern"] .transport:has(#tabzoom-wrap:not([hidden])) {
+      grid-template-columns: auto minmax(0, 1fr);
+      grid-template-areas:
+        "seek seek"
+        "left right";
+    }
+  }
+  [data-style="modern"] .btn-play { border-radius: 50%; }
+  [data-style="modern"] :is(#player-noaudio-bar, #audio-attach-banner):not([hidden]) {
+    position: absolute;
+    top: calc(72px + var(--safe-top));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 19;
+    max-width: min(640px, calc(100% - 24px));
+    margin: 0;
     border: var(--border-w) solid color-mix(in srgb, var(--warn) 35%, transparent);
-    border-radius: var(--radius-lg);
+    border-radius: 12px;
+    background: var(--modern-glass-bg);
+    -webkit-backdrop-filter: var(--modern-glass-blur);
+    backdrop-filter: var(--modern-glass-blur);
+    box-shadow: var(--modern-glass-sheen), var(--modern-glass-shadow);
   }
   [data-style="modern"] .mixer-popover {
-    bottom: calc(var(--transport-h) + var(--safe-bottom) + var(--sp-6));
-    border-radius: var(--radius-xl);
+    bottom: calc(96px + var(--safe-bottom));
+    border: 1px solid var(--modern-glass-border);
+    border-radius: 16px;
+    background: var(--modern-glass-bg);
+    -webkit-backdrop-filter: var(--modern-glass-blur);
+    backdrop-filter: var(--modern-glass-blur);
+    box-shadow: var(--modern-glass-sheen), var(--modern-glass-shadow);
   }
   [data-style="modern"] .mixer-ch {
     border-color: transparent;
@@ -860,25 +932,49 @@
   }
   @media (max-width: 640px) {
     [data-style="modern"] .player-top {
-      margin: calc(var(--sp-1) + var(--safe-top)) var(--sp-2) var(--sp-1);
-      border-radius: var(--radius-lg);
+      top: calc(8px + var(--safe-top));
+      width: calc(100% - 16px);
+      border-radius: 14px;
+      padding: 6px 8px;
     }
     [data-style="modern"] .transport {
-      width: calc(100% - 2 * var(--sp-2));
-      margin-bottom: calc(var(--sp-2) + var(--safe-bottom));
-      padding: var(--sp-2) var(--sp-3);
+      bottom: calc(8px + var(--safe-bottom));
+      width: calc(100% - 16px);
+      border-radius: 14px;
+      padding: 8px 12px;
     }
   }
-  /* Zen: chrome slides in as floating bars (keep the inset look). */
+  /* Zen: keep the centred floating bars; slide them fully offscreen (past
+     their inset) and return to translateX(-50%) on reveal. Base zen rules
+     (.app[data-zen] …) would otherwise reset left/right/top/transform. */
+  [data-style="modern"] .app[data-zen] .player-top,
   [data-style="modern"] .app[data-zen] .transport {
-    left: var(--sp-3);
-    right: var(--sp-3);
-    bottom: var(--safe-bottom);
+    left: 50%;
+    right: auto;
   }
   [data-style="modern"] .app[data-zen] .player-top {
-    left: 0;
-    right: 0;
-    top: 0;
+    top: calc(12px + var(--safe-top));
+    transform: translate(-50%, calc(-100% - 12px - var(--safe-top)));
+  }
+  [data-style="modern"] .app[data-zen] .transport {
+    bottom: calc(14px + var(--safe-bottom));
+    transform: translate(-50%, calc(100% + 14px + var(--safe-bottom)));
+  }
+  @media (max-width: 640px) {
+    [data-style="modern"] .app[data-zen] .player-top {
+      top: calc(8px + var(--safe-top));
+      transform: translate(-50%, calc(-100% - 8px - var(--safe-top)));
+    }
+    [data-style="modern"] .app[data-zen] .transport {
+      bottom: calc(8px + var(--safe-bottom));
+      transform: translate(-50%, calc(100% + 8px + var(--safe-bottom)));
+    }
+  }
+  [data-style="modern"] .app[data-zen][data-chrome] .player-top,
+  [data-style="modern"] .app[data-zen][data-chrome] .transport,
+  [data-style="modern"] .app[data-zen] .player-top:focus-within,
+  [data-style="modern"] .app[data-zen] .transport:focus-within {
+    transform: translateX(-50%);
   }
 
   /* ---- Studio: LCD transport bar + docked right console ---------------- */
