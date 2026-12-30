@@ -150,8 +150,27 @@
         <option value="artist">Artist</option>
         <option value="charter">Charter</option>
         <option value="level">Level</option>
+        <option value="bpm">BPM</option>
+        <option value="pack">Pack / Folder</option>
+      </select></label>
+      <button id="cat-sort-dir" class="btn small" type="button" title="Descending" aria-label="Sort direction: descending">↓</button>
+      <label>Group <select id="cat-group">
+        <option value="">None</option>
+        <option value="pack">Pack / Folder</option>
+        <option value="album">Album</option>
+        <option value="artist">Artist</option>
+        <option value="song">Song (versions)</option>
+        <option value="charter">Charter</option>
+        <option value="genre">Genre / Game</option>
+        <option value="difficulty">Difficulty Tier</option>
       </select></label>
       <button id="cat-clear" class="btn small">Clear</button>
+    </div>
+    <div id="cat-pack-banner" class="lib-row cat-pack-banner" hidden>
+      <span id="cat-pack-label" class="cat-pack-label"></span>
+      <span id="cat-pack-meta" class="cat-pack-meta"></span>
+      <button id="cat-pack-dl" class="btn small primary" type="button">⬇ Download pack</button>
+      <button id="cat-pack-clear" class="btn small" type="button" title="Show all songs again">✕ Clear pack filter</button>
     </div>
     <div class="lib-row cat-batch">
       <button id="cat-sel-vis" class="btn small">Select visible</button>
@@ -162,6 +181,7 @@
         <option value="current">Current box</option>
         <option value="charter">Box per charter</option>
         <option value="source">Box per source</option>
+        <option value="pack">Box per pack / album</option>
       </select></label>
     </div>
   </section>

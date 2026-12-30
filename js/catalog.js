@@ -9,8 +9,11 @@
 //   levels: { bsc?, adv?, ext?, mas?, real?, lv? } (as written, 1–100 or 1.00–9.99),
 //   level (highest, 0–10 scale, or null), genre, comment,
 //   url (download link as listed), downloadUrl (resolved), direct, host, format, reason, needsRelay,
-//   youtube (video id), bannerUrl, previewUrl, homepage, addedAt (ms), order, size, filename,
-//   folder (song folder name as listed, else the file name without extension)
+//   youtube (video id), bannerUrl, previewUrl, itunesPreviewUrl (search-index si.pv), homepage,
+//   addedAt (ms), order, size, filename,
+//   folder (song folder name as listed, else the file name without extension),
+//   pack (game release / album / folder / pack post the song ships in, or null),
+//   packKind ('game' | 'album' | 'folder' | 'pack', or null)
 // }
 
 import { normalizeForSearch, normLevel } from './library.js';
@@ -663,6 +666,7 @@ const LEVEL_WORDS = {
   mas: 'mas', mstr: 'mas', master: 'mas', real: 'real',
 };
 const LX = { 1: 'bsc', 2: 'adv', 3: 'ext', 4: 'mas', 5: 'real' };
+export const PACK_KINDS = ['game', 'album', 'folder', 'pack'];
 
 function makeEntry(f, source, order, { hasRelay = false } = {}) {
   const url = f.url ? String(f.url).trim() : '';
@@ -681,6 +685,7 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
     youtube ||= youtubeId(previewUrl);
     previewUrl = null;
   }
+  const pack = String(f.pack ?? '').trim() || null;
   return {
     uid: `${source.id}:${f.id != null && f.id !== '' ? f.id : hashStr(key)}`,
     sourceId: source.id,
@@ -711,6 +716,8 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
     size: size && size > 0 ? size : null,
     filename: f.filename || null,
     folder: String(f.folder ?? '').trim() || (f.filename ? String(f.filename).replace(/\.(?:zip|rar|7z)$/i, '').trim() : '') || null,
+    pack,
+    packKind: pack ? (PACK_KINDS.includes(f.packKind) ? f.packKind : 'folder') : null,
   };
 }
 
@@ -979,6 +986,8 @@ function jsonSong(s, defaults = {}) {
     homepage: s.homepage || defaults.homepage,
     addedAt: s.addedAt ?? s.added ?? s.date ?? s.updated,
     size: s.size,
+    pack: s.pack,
+    packKind: s.packKind,
   };
 }
 
@@ -1188,13 +1197,188 @@ export function isEntryInstalled(entry, matcher) {
 
 const optNum = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 
-const CATALOG_SORTS = {
-  newest: (a, b) => (b.addedAt || 0) - (a.addedAt || 0) || (a.order ?? 0) - (b.order ?? 0),
-  title: (a, b) => coll.compare(a.title, b.title) || coll.compare(a.artist, b.artist),
-  artist: (a, b) => coll.compare(a.artist, b.artist) || coll.compare(a.title, b.title),
-  charter: (a, b) => coll.compare(a.charter, b.charter) || coll.compare(a.title, b.title),
-  level: (a, b) => (b.level ?? -1) - (a.level ?? -1) || coll.compare(a.title, b.title),
+// ---- packs (a game release, an album, a charter's folder, a pack post) ----
+
+// Name key: width/kana/case folded, spaces and punctuation removed.
+const nameKey = (s) => normalizeForSearch(String(s || '')).replace(/[\s\p{P}\p{S}]+/gu, '') || String(s || '').trim().toLowerCase();
+
+// The pack an entry ships in -> { id, label, kind }, or null.
+// An explicit pack (tools/catalog-sync) is scoped by source, so two charters' generic folder
+// names ("Anime", "Requests") never collide while one source's folders group together;
+// otherwise the album (with its artist; kind 'album'), across sources.
+export function packKeyOf(entry) {
+  if (!entry) return null;
+  const pack = String(entry.pack ?? '').trim();
+  if (pack) {
+    const kind = PACK_KINDS.includes(entry.packKind) ? entry.packKind : 'folder';
+    return { id: `p:${entry.sourceId || ''}:${nameKey(pack)}`, label: pack, kind };
+  }
+  const album = String(entry.album ?? '').trim();
+  if (album) {
+    const artist = String(entry.artist ?? '').trim();
+    return { id: `a:${nameKey(artist)}:${nameKey(album)}`, label: artist ? `${artist} — ${album}` : album, kind: 'album' };
+  }
+  return null;
+}
+
+const shared = (cur, v) => (cur === undefined ? v || '' : cur === (v || '') ? cur : '');
+
+// Multi-song packs: Map<id, { id, label, kind, sourceId, charter, entries, totalCount,
+// directCount, totalBytes }> (sourceId / charter: '' when the pack spans several). One pass.
+// An album-only pack (no explicit pack) needs 2 different songs: two charters' charts of one
+// single are versions, not an album.
+export function buildPacks(entries) {
+  const all = new Map();
+  const songs = new Map(); // album pack id -> Set of song keys
+  for (const e of entries || []) {
+    const k = packKeyOf(e);
+    if (!k) continue;
+    let p = all.get(k.id);
+    if (!p) {
+      p = { ...k, sourceId: undefined, charter: undefined, entries: [], totalCount: 0, directCount: 0, totalBytes: 0 };
+      all.set(k.id, p);
+    }
+    if (k.id.startsWith('a:')) {
+      if (!songs.has(k.id)) songs.set(k.id, new Set());
+      songs.get(k.id).add(songKey(e.title));
+    }
+    p.entries.push(e);
+    p.totalCount++;
+    if (e.direct && e.downloadUrl) p.directCount++;
+    if (e.size > 0) p.totalBytes += e.size;
+    p.sourceId = shared(p.sourceId, e.sourceId);
+    p.charter = shared(p.charter, e.charter);
+  }
+  const out = new Map();
+  for (const [id, p] of all) if (p.totalCount >= 2 && (!songs.has(id) || songs.get(id).size >= 2)) out.set(id, p);
+  return out;
+}
+
+// ---- sorting ----
+
+export const CATALOG_SORT_DIRS = {
+  newest: 'desc', relevance: 'desc', level: 'desc', title: 'asc', artist: 'asc', charter: 'asc', pack: 'asc', bpm: 'asc',
 };
+export const defaultSortDir = (sort) => CATALOG_SORT_DIRS[sort] || 'desc';
+
+// Missing values (null, '') sort last in either direction.
+function byNum(a, b, s) {
+  const an = a == null || !Number.isFinite(a), bn = b == null || !Number.isFinite(b);
+  if (an || bn) return an === bn ? 0 : an ? 1 : -1;
+  return s * (a - b);
+}
+function byText(a, b, s) {
+  const an = !a, bn = !b;
+  if (an || bn) return an === bn ? 0 : an ? 1 : -1;
+  return s * coll.compare(a, b);
+}
+const byTitle = (a, b) => coll.compare(a.title, b.title) || coll.compare(a.artist, b.artist);
+const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
+const packLabel = (e) => packKeyOf(e)?.label || '';
+
+// sort -> (a, b, s) comparator; s = 1 ascending, -1 descending.
+const CATALOG_SORTS = {
+  newest: (a, b, s) => byNum(a.addedAt || null, b.addedAt || null, s) || byOrder(a, b),
+  title: (a, b, s) => byText(a.title, b.title, s) || byText(a.artist, b.artist, s),
+  artist: (a, b, s) => byText(a.artist, b.artist, s) || byTitle(a, b),
+  charter: (a, b, s) => byText(a.charter, b.charter, s) || byTitle(a, b),
+  level: (a, b, s) => byNum(a.level, b.level, s) || byTitle(a, b),
+  bpm: (a, b, s) => byNum(a.bpm, b.bpm, s) || byTitle(a, b),
+  pack: (a, b, s) => byText(packLabel(a), packLabel(b), s) || coll.compare(a.sourceId || '', b.sourceId || '') || byOrder(a, b) || byTitle(a, b),
+};
+export const CATALOG_SORT_KEYS = ['newest', 'relevance', 'title', 'artist', 'charter', 'level', 'bpm', 'pack'];
+
+function sortCatalog(list, sort, dir, scores) {
+  const s = (dir === 'asc' || dir === 'desc' ? dir : defaultSortDir(sort)) === 'asc' ? 1 : -1;
+  const key = CATALOG_SORTS[sort] ? sort : 'newest';
+  let base = CATALOG_SORTS[key];
+  if (key === 'pack') {
+    // Decorate once: the pack label is derived, not stored.
+    const labels = new Map(list.map((e) => [e, packLabel(e)]));
+    base = (a, b, d) => byText(labels.get(a), labels.get(b), d) || coll.compare(a.sourceId || '', b.sourceId || '') || byOrder(a, b) || byTitle(a, b);
+  }
+  if (!scores) return list.sort((a, b) => base(a, b, s));
+  // 'relevance': by score in the chosen direction (desc = best first), ties newest first.
+  // Auto-relevance (a query under the default sort): best first, ties by that sort.
+  if (sort === 'relevance') return list.sort((a, b) => s * (scores.get(a) - scores.get(b)) || CATALOG_SORTS.newest(a, b, -1));
+  return list.sort((a, b) => scores.get(b) - scores.get(a) || base(a, b, s));
+}
+
+// ---- grouping ----
+
+const DIFFICULTY_TIERS = [
+  { key: 'beginner', label: 'Beginner (0–3)', max: 3 },
+  { key: 'intermediate', label: 'Intermediate (3–5)', max: 5 },
+  { key: 'advanced', label: 'Advanced (5–7)', max: 7 },
+  { key: 'expert', label: 'Expert (7–8.5)', max: 8.5 },
+  { key: 'master', label: 'Master (8.5+)', max: Infinity },
+];
+const UNRATED = { key: 'unrated', label: 'Unrated' };
+
+export function difficultyTier(level) {
+  if (level == null || !Number.isFinite(Number(level))) return UNRATED;
+  return DIFFICULTY_TIERS.find((t) => Number(level) < t.max) || DIFFICULTY_TIERS[DIFFICULTY_TIERS.length - 1];
+}
+
+export const CATALOG_GROUPS = ['', 'pack', 'album', 'artist', 'song', 'charter', 'genre', 'difficulty'];
+
+// entry -> { key, label, kind } of its group; key '' is the "none" bucket.
+const GROUPERS = {
+  pack: (e) => {
+    const k = packKeyOf(e);
+    return k ? { key: k.id, label: k.label, kind: k.kind } : { key: '', label: 'No pack / folder', kind: 'pack' };
+  },
+  album: (e) => {
+    const album = String(e.album ?? '').trim();
+    if (!album) return { key: '', label: 'No album', kind: 'album' };
+    const artist = String(e.artist ?? '').trim();
+    return { key: `${nameKey(artist)}\u0000${nameKey(album)}`, label: artist ? `${album} — ${artist}` : album, kind: 'album' };
+  },
+  artist: (e) => (e.artist ? { key: nameKey(e.artist), label: e.artist, kind: 'artist' } : { key: '', label: 'Unknown artist', kind: 'artist' }),
+  song: (e) => {
+    const t = songKey(e.title);
+    if (!t) return { key: '', label: 'Untitled', kind: 'song' };
+    return { key: `${t}\u0000${songKey(e.artist)}`, label: e.artist ? `${e.title} — ${e.artist}` : e.title, kind: 'song' };
+  },
+  charter: (e) => (e.charter ? { key: charterKey(e.charter), label: e.charter, kind: 'charter' } : { key: '', label: 'Unknown charter', kind: 'charter' }),
+  genre: (e) => (e.genre ? { key: nameKey(e.genre), label: e.genre, kind: 'genre' } : { key: '', label: 'No genre / game', kind: 'genre' }),
+  difficulty: (e) => {
+    const t = difficultyTier(e.level);
+    return { key: t.key, label: t.label, kind: 'difficulty' };
+  },
+};
+
+// Filtered + sorted entries -> [{ key, label, kind, downloadableCount, installedCount,
+// totalBytes, entries }]. Entries keep their order inside a group; groups follow their first
+// entry (so the active sort decides), the "none" bucket last. Difficulty tiers keep their
+// canonical order (Beginner → Master, reversed for sortDir 'desc'), Unrated last.
+// groupBy '' -> one flat group (key '') of everything.
+export function groupCatalogEntries(entries, groupBy = '', matcher = null, { sortDir = 'asc' } = {}) {
+  const list = entries || [];
+  const make = (g) => ({ key: g.key, label: g.label, kind: g.kind, downloadableCount: 0, installedCount: 0, totalBytes: 0, entries: [] });
+  const grouper = GROUPERS[groupBy];
+  const groups = new Map();
+  for (const e of list) {
+    const g = grouper ? grouper(e) : { key: '', label: 'All songs', kind: '' };
+    let out = groups.get(g.key);
+    if (!out) groups.set(g.key, (out = make(g)));
+    out.entries.push(e);
+    const installed = isEntryInstalled(e, matcher);
+    if (installed) out.installedCount++;
+    else if (e.direct && e.downloadUrl) out.downloadableCount++;
+    if (e.size > 0) out.totalBytes += e.size;
+  }
+  let out = [...groups.values()];
+  if (groupBy === 'difficulty') {
+    const order = DIFFICULTY_TIERS.map((t) => t.key);
+    if (sortDir === 'desc') order.reverse();
+    order.push(UNRATED.key);
+    out.sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
+  } else if (grouper) {
+    out = [...out.filter((g) => g.key !== ''), ...out.filter((g) => g.key === '')];
+  }
+  return out;
+}
 
 // Backfill album / artist / genre from catalog/search-index.json (keyed by entry uid).
 // Never overwrites a value the source itself listed.
@@ -1207,7 +1391,12 @@ export function applySearchIndex(entries, searchIndex) {
     if (!e.album && si.ab) e.album = String(si.ab).trim();
     if (!e.artist && si.ar) { e.artist = String(si.ar).trim(); e.artistInferred = true; }
     if (!e.genre && si.gn) { e.genre = String(si.gn).trim(); e.genreInferred = true; }
-    if (!e.previewUrl && si.pv) e.previewUrl = si.pv; // iTunes 30 s .m4a found by enrich.py
+    if (si.pv) {
+      // iTunes 30 s .m4a found by enrich.py: tier 2 of AUDIO_CONTRACT §7, also for songs whose own
+      // preview is an .ogg Safari / iPadOS can't play.
+      e.itunesPreviewUrl = si.pv;
+      if (!e.previewUrl) e.previewUrl = si.pv;
+    }
   }
   return entries;
 }
@@ -1262,11 +1451,8 @@ function pickItunesResult(entry, results) {
   return best;
 }
 
-export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = null } = {}) {
-  const title = String(entry?.title || '').trim();
-  if (!title) return null;
-  const artist = String(entry?.artist || '').trim();
-  const term = artist ? `${artist} ${title}` : title;
+// One iTunes search term (JP store first for CJK) -> the best matching preview, or null.
+async function searchItunes(term, wants, fetchFn, signal) {
   const countries = CJK_RE.test(term) ? ['jp', 'us'] : ['us'];
   for (const country of countries) {
     const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=5&country=${country}`;
@@ -1279,17 +1465,37 @@ export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = nul
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
       continue;
     }
-    const pv = pickItunesResult({ title, artist }, data?.results);
-    if (pv) return pv;
+    for (const want of wants) {
+      const pv = pickItunesResult(want, data?.results);
+      if (pv) return pv;
+    }
   }
   return null;
+}
+
+// entry -> an iTunes 30 s preview URL, or null. Searches "artist title"; with no match and
+// aliases (alternate titles: romaji, English, search-index aliases …), one more search with
+// the first alias that differs from the title and artist.
+export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = null, aliases = null } = {}) {
+  const title = String(entry?.title || '').trim();
+  if (!title) return null;
+  const artist = String(entry?.artist || '').trim();
+  const pv = await searchItunes(artist ? `${artist} ${title}` : title, [{ title, artist }], fetchFn, signal);
+  if (pv || !Array.isArray(aliases)) return pv;
+  const taken = new Set([title, artist, `${artist} ${title}`].map(matchKey).filter(Boolean));
+  const alias = aliases.map((a) => String(a ?? '').trim()).find((a) => a && !taken.has(matchKey(a)));
+  if (!alias) return null;
+  // Results must still match the listed artist (pickItunesResult), by the alias or the title.
+  return searchItunes(artist ? `${artist} ${alias}` : alias, [{ title: alias, artist }, { title, artist }], fetchFn, signal);
 }
 
 let defaultSearchEngine = null;
 
 // opts: { query, sourceId, charter, levelMin, levelMax (0–10 scale),
-//         status: '' | 'new' | 'installed', directOnly,
-//         sort: 'newest' | 'title' | 'artist' | 'charter' | 'level' | 'relevance',
+//         status: '' | 'new' | 'installed', directOnly, pack (a packKeyOf() id),
+//         sort: 'newest' | 'relevance' | 'title' | 'artist' | 'charter' | 'level' | 'bpm' | 'pack',
+//         sortDir: 'asc' | 'desc' (default per sort: desc for newest / relevance / level, else asc;
+//         missing values sink to the bottom either way),
 //         autoRelevance (default true: a query ranks by score unless an explicit non-newest sort),
 //         hints: Map<uid, matchHint> filled for hits matched on a non-visible field }
 // engine: a createSearchEngine() instance (aliases / readings / search index loaded); a bare
@@ -1311,6 +1517,7 @@ export function filterCatalog(entries, opts = {}, matcher = null, engine = null)
     if (opts.sourceId && e.sourceId !== opts.sourceId) continue;
     if (charter && charterKey(e.charter) !== charter) continue;
     if (opts.directOnly && !e.direct) continue;
+    if (opts.pack && packKeyOf(e)?.id !== opts.pack) continue;
     if (lo != null || hi != null) {
       const lv = Object.values(e.levels || {}).map(normLevel);
       if (!lv.some((l) => l >= (lo ?? -Infinity) && l <= (hi ?? Infinity))) continue;
@@ -1325,11 +1532,10 @@ export function filterCatalog(entries, opts = {}, matcher = null, engine = null)
     }
     out.push(e);
   }
-  const base = opts.sort === 'relevance' ? CATALOG_SORTS.newest : (CATALOG_SORTS[opts.sort] || CATALOG_SORTS.newest);
-  const byScore = pq && (opts.sort === 'relevance'
-    || (opts.autoRelevance !== false && (!opts.sort || opts.sort === 'newest')));
-  if (byScore) return out.sort((a, b) => scores.get(b) - scores.get(a) || base(a, b));
-  return out.sort(base);
+  const sort = opts.sort === 'relevance' || CATALOG_SORTS[opts.sort] ? opts.sort : 'newest';
+  const byScore = pq && (sort === 'relevance' || (opts.autoRelevance !== false && sort === 'newest'));
+  if (sort === 'relevance' && !byScore) return sortCatalog(out, 'newest', 'desc', null);
+  return sortCatalog(out, sort, opts.sortDir, byScore ? scores : null);
 }
 
 // ---- download queue ----

@@ -44,17 +44,25 @@ BLOG_PAGE = 150
 
 # ---- sources ----
 
-def _drive(id_, folder, charter, genre='', name=None):
-    return {'id': id_, 'name': name or charter, 'type': 'gdrive-folder', 'folderId': folder,
-            'charter': charter, 'genre': genre}
+def _with_pack(s, pack, pack_kind):
+    """A single-pack source (one game release / one album): every song is in `pack`."""
+    if pack:
+        s['pack'] = pack
+        s['packKind'] = pack_kind or 'pack'
+    return s
 
 
-def _onedrive(id_, url, charter, genre='', name=None, songFolders=False):  # noqa: N803 — source key name
+def _drive(id_, folder, charter, genre='', name=None, pack=None, packKind=None):  # noqa: N803 — source key name
+    return _with_pack({'id': id_, 'name': name or charter, 'type': 'gdrive-folder', 'folderId': folder,
+                       'charter': charter, 'genre': genre}, pack, packKind)
+
+
+def _onedrive(id_, url, charter, genre='', name=None, songFolders=False, pack=None, packKind=None):  # noqa: N803
     s = {'id': id_, 'name': name or charter, 'type': 'onedrive-folder', 'url': url, 'charter': charter,
          'genre': genre}
     if songFolders:
         s['songFolders'] = True  # every root sub-folder is one loose song folder
-    return s
+    return _with_pack(s, pack, packKind)
 
 
 def _mega(id_, url, charter, genre='', name=None):
@@ -94,9 +102,12 @@ SOURCES = [
     {'id': 'favor', 'name': 'Favor', 'type': 'blogspot', 'host': 'favordtx.blogspot.com',
      'charter': 'Favor', 'titleFormat': 'artist-title'},
 
-    _drive('approved-fuzzup', '1qVmYLw_klpGRwTKSTgN50Ki-aQ6rzpW8', 'APPROVED', 'GITADORA FUZZ-UP', 'APPROVED — GITADORA FUZZ-UP'),
-    _drive('approved-gw', '1gwawpeT8o6peiVu2O_3VjW8B4aGhMJdm', 'APPROVED', 'GITADORA GALAXY WAVE', 'APPROVED — GITADORA GALAXY WAVE'),
-    _drive('approved-gwd', '1wmJtoNqpuBl1JqHG47CIP0rEOy_jjz3e', 'APPROVED', 'GITADORA GALAXY WAVE DELTA', 'APPROVED — GITADORA GALAXY WAVE DELTA'),
+    _drive('approved-fuzzup', '1qVmYLw_klpGRwTKSTgN50Ki-aQ6rzpW8', 'APPROVED', 'GITADORA FUZZ-UP', 'APPROVED — GITADORA FUZZ-UP',
+           pack='GITADORA FUZZ-UP', packKind='game'),
+    _drive('approved-gw', '1gwawpeT8o6peiVu2O_3VjW8B4aGhMJdm', 'APPROVED', 'GITADORA GALAXY WAVE', 'APPROVED — GITADORA GALAXY WAVE',
+           pack='GITADORA GALAXY WAVE', packKind='game'),
+    _drive('approved-gwd', '1wmJtoNqpuBl1JqHG47CIP0rEOy_jjz3e', 'APPROVED', 'GITADORA GALAXY WAVE DELTA', 'APPROVED — GITADORA GALAXY WAVE DELTA',
+           pack='GITADORA GALAXY WAVE DELTA', packKind='game'),
     _drive('raelin30', '1ZX6LMH-Irih6EGRyATWgtBaB6o0BodiE', 'Raelin30'),
     _drive('ishiinu', '12GGDSc3P5188RbP-nU12mMHYwbiSHP6B', 'いしいぬ'),
     _drive('hskuraki', '1NQ5gpRsQnku1_MbbxbM-W363q7l6gZHj', 'hskuraki'),
@@ -106,8 +117,10 @@ SOURCES = [
     _drive('favor-drive', '1VTun8b0nmw4Fv3DegWZvv788x5oV_Ol8', 'Favor', name='Favor Drive'),
     _drive('nero', '1gSsPRJm2R4AT6GiuaMntlld96gimndTA', 'nero'),
     _drive('sumbuddy', '1zjQd-q5sctZv_-7-X0LFZ0LvxoIAF0og', 'Sumbuddy'),
-    _drive('sumbuddy-somewhere', '1A9AZ5QzjC3f3E8FGn04EJijH83MIremE', 'Sumbuddy', 'Origami Angel - Somewhere City', 'Sumbuddy — Somewhere City'),
-    _drive('sumbuddy-okc', '1xBysvocyhsFyoP5wMw3svXBQWBLrxTsC', 'Sumbuddy', 'Radiohead - OK Computer', 'Sumbuddy — OK Computer'),
+    _drive('sumbuddy-somewhere', '1A9AZ5QzjC3f3E8FGn04EJijH83MIremE', 'Sumbuddy', 'Origami Angel - Somewhere City', 'Sumbuddy — Somewhere City',
+           pack='Origami Angel - Somewhere City', packKind='album'),
+    _drive('sumbuddy-okc', '1xBysvocyhsFyoP5wMw3svXBQWBLrxTsC', 'Sumbuddy', 'Radiohead - OK Computer', 'Sumbuddy — OK Computer',
+           pack='Radiohead - OK Computer', packKind='album'),
     _drive('yal', '1CDcahUcOLjGB69Cnz7yf3oiuVQImHtd_', 'yal'),
     _drive('ryokucha', '1slDn9ThvEJfNpnFCAHkZYyu4U3S-jqDu', '緑茶シンドローム'),
     _drive('itsxosm', '1jkxxWprEr0hwMPsSJ04rVSTV63hDBFkw', 'itsxosm', 'Rock Band / C3'),
@@ -138,7 +151,7 @@ SOURCES = [
     {'id': 'approved-official-od', 'name': 'APPROVED — GITADORA / DrumMania Official (OneDrive)', 'type': 'onedrive-page',
      'url': 'https://approvedtx.blogspot.com/p/gitadora-drummania.html', 'charter': 'APPROVED'},
     _onedrive('approved-classic-od', 'https://1drv.ms/f/s!AkFLx6UquiX2hjqz4g7U9429wHAD', 'APPROVED', 'GFDM Classic',
-              'APPROVED — GFDM Classic (OneDrive)'),
+              'APPROVED — GFDM Classic (OneDrive)', pack='GFDM Classic', packKind='game'),
     _onedrive('ishiinu-od', 'https://1drv.ms/f/c/262467b6adb423c9/IgDJI7SttmckIIAmagAAAAAAARc2EzQP7vZeLrNjLd3ZRxM?e=P6MLcM',
               'いしいぬ', name='いしいぬ (OneDrive)'),
     _onedrive('keiiitttt-od', 'https://1drv.ms/u/s!AsWxl5wJ5LnQhw8ZamX1rT6zKzj3?e=ADpaBB', 'keiiitttt',
@@ -369,8 +382,46 @@ LX = {'1': 'bsc', '2': 'adv', '3': 'ext', '4': 'mas', '5': 'real'}
 
 # Output field order (names exactly as js/catalog.js jsonSong reads them).
 SONG_FIELDS = ['uid', 'id', 'sourceId', 'sourceName', 'title', 'artist', 'charter', 'bpm', 'levels', 'genre',
-               'comment', 'url', 'bannerUrl', 'previewUrl', 'youtube', 'folder', 'filename', 'size', 'addedAt',
-               'homepage']
+               'pack', 'packKind', 'comment', 'url', 'bannerUrl', 'previewUrl', 'youtube', 'folder', 'filename',
+               'size', 'addedAt', 'homepage']
+
+# ---- packs (a game release, an album, a charter's folder, a pack post) ----
+
+PACK_KINDS = ('game', 'album', 'folder', 'pack')
+PACK_GAME_RE = re.compile(r'gitadora|drum\s*mania|guitar\s*freaks|gf\s*[&/]?\s*dm|rock\s*band|fortnite\s*festival', re.I)
+PACK_ALBUM_RE = re.compile(r'^[^/]*\S\s+[-–—]\s+\S[^/]*$')  # "Artist - Album"
+PACK_MAX_LEVELS = 2
+
+
+def pack_kind_of(label):
+    """'game' for GITADORA / DrumMania / Rock Band / Fortnite Festival / GFDM folders,
+    'album' for "Artist - Album", else 'folder'."""
+    label = str(label or '')
+    if PACK_GAME_RE.search(label):
+        return 'game'
+    last = label.split(' / ')[-1].strip()
+    if PACK_ALBUM_RE.match(last):
+        return 'album'
+    return 'folder'
+
+
+def folder_pack(path, source):
+    """A song's sub-folder path inside a source -> {'pack', 'packKind'}.
+    Up to PACK_MAX_LEVELS folders, joined with ' / ', after the source's own pack if it has one;
+    at the root, the source's own pack (a per-folder source, e.g. one OneDrive page link) or {}."""
+    parts = [p for p in (clean_od_genre(x) for x in path or ()) if p][:PACK_MAX_LEVELS]
+    base = str(source.get('pack') or '').strip()
+    if not parts:
+        if not base:
+            return {}
+        kind = source.get('packKind')
+        return {'pack': base, 'packKind': kind if kind in PACK_KINDS else pack_kind_of(base)}
+    sub = ' / '.join(parts)
+    label = f'{base} / {sub}' if base else sub
+    kind = pack_kind_of(label)
+    if kind == 'folder' and source.get('packKind') in PACK_KINDS:
+        kind = source['packKind']
+    return {'pack': label, 'packKind': kind}
 
 
 def song_key(f):
@@ -396,6 +447,13 @@ def make_song(f, source):
     if preview and youtube_id(preview):  # a YouTube link in a Preview column: <audio> can't play it
         youtube = youtube or youtube_id(preview)
         preview = None
+    pack = str(f.get('pack') or '').strip()
+    pack_kind = f.get('packKind') if pack else None
+    if not pack:  # a single-pack source: every song is in it
+        pack = str(source.get('pack') or '').strip()
+        pack_kind = source.get('packKind') if pack else None
+    if pack and pack_kind not in PACK_KINDS:
+        pack_kind = pack_kind_of(pack)
     s = {
         'uid': uid,
         'id': uid,  # parseJsonCatalog builds its uid from `id`
@@ -407,6 +465,8 @@ def make_song(f, source):
         'bpm': parse_number(f.get('bpm')),
         'levels': levels,
         'genre': str(f.get('genre') or source.get('genre') or '').strip(),
+        'pack': pack or None,
+        'packKind': pack_kind or None,
         'comment': str(f.get('comment') or '').strip(),
         'url': str(f.get('url') or '').strip() or None,
         'bannerUrl': f.get('bannerUrl') or None,
@@ -825,8 +885,12 @@ def read_xlsx(data):
     return sheets
 
 
+GENERIC_TAB_RE = re.compile(r'^(?:sheet|シート|tab|list|songs?|dtx|main|index|all|data|一覧|リスト|曲一覧|新規)?\s*\d*$', re.I)
+
+
 def parse_xlsx(data, source):
-    """Every tab with a recognisable header; with several tabs, the tab name is the genre."""
+    """Every tab with a recognisable header; with several tabs, the tab name is the genre
+    and (unless generic, "Sheet2") the pack."""
     parsed = []
     for name, rows in read_xlsx(data):
         try:
@@ -838,9 +902,13 @@ def parse_xlsx(data, source):
     out = []
     multi = len(parsed) > 1
     for name, songs in parsed:
+        tab = name.strip()
+        tab_pack = multi and tab and not GENERIC_TAB_RE.match(tab)
         for s in songs:
             if multi and not s.get('genre'):
-                s['genre'] = name.strip()
+                s['genre'] = tab
+            if tab_pack and not s.get('pack'):
+                s['pack'], s['packKind'] = tab, 'pack'
             out.append(s)
     return out
 
@@ -1086,6 +1154,7 @@ def drive_file_song(f, path, source):
         'url': drive_view_url(f['id']),
         'filename': f['name'],
         'homepage': f"https://drive.google.com/drive/folders/{source['folderId']}",
+        **folder_pack(path, source),
     }
 
 
@@ -1115,6 +1184,7 @@ def drive_song_folder(fid, name, parent_path, source):
         'url': f'https://drive.google.com/drive/folders/{fid}#songfolder=1',
         'folder': name,
         'homepage': f'https://drive.google.com/drive/folders/{fid}',
+        **folder_pack(parent_path, source),
     }
 
 
@@ -1180,6 +1250,7 @@ def parse_archive_metadata(meta, source):
             'homepage': f'https://archive.org/details/{encode_component(item)}',
             'addedAt': int(mtime * 1000) if mtime else None,
             'size': f.get('size'),
+            **folder_pack(parts[:-1], source),
         })
     return out
 
@@ -1344,6 +1415,7 @@ def onedrive_file_song(item, path, source, url):
         'archive': m.group(1).lower() if m else None,
         'size': item.get('size'),
         'homepage': source.get('shareUrl') or source.get('url'),
+        **folder_pack(path, source),
     }
 
 
@@ -1445,7 +1517,8 @@ def fetch_onedrive_page(source, timeout):
         raise RuntimeError('No OneDrive links found on the page')
     for url, label in links:
         try:
-            out += fetch_onedrive_folder({**source, 'url': url, 'shareUrl': url, 'genre': label}, timeout)
+            out += fetch_onedrive_folder({**source, 'url': url, 'shareUrl': url, 'genre': label,
+                                          'pack': label, 'packKind': 'game'}, timeout)
         except Exception as e:  # noqa: BLE001 — one folder never breaks the page
             errors.append(f'{label}: {e}')
     if not out and errors:
@@ -1658,6 +1731,7 @@ def parse_mega_folder_nodes(nodes, folder_id, folder_key_b64, source):
             'size': sum(f.get('s') or 0 for f, fn in direct[h] if not VIDEO_EXT_RE.search(fn)) or None,
             'addedAt': n['ts'] * 1000 if isinstance(n.get('ts'), (int, float)) else None,
             'homepage': source['url'],
+            **folder_pack(parent_path, source),
         })
 
     for h, (n, name) in info.items():
@@ -1676,6 +1750,7 @@ def parse_mega_folder_nodes(nodes, folder_id, folder_key_b64, source):
             'size': n.get('s'),
             'addedAt': n['ts'] * 1000 if isinstance(n.get('ts'), (int, float)) else None,
             'homepage': source['url'],
+            **folder_pack(path, source),
         })
     return out
 
@@ -1744,6 +1819,7 @@ def walk_mediafire(source, get_json, max_depth=MF_MAX_DEPTH, max_requests=MF_MAX
                 'size': int(size) if size.isdigit() else None,
                 'addedAt': f.get('created_utc') or f.get('created'),
                 'homepage': homepage,
+                **folder_pack(path, source),
             })
         if depth >= max_depth:
             return
@@ -1891,10 +1967,12 @@ def parse_fc2_post(page, post_url, post_title, source):
     labels = [lb for _, lb in files]
     if len(files) >= 2 and all(lb and not GENERIC_LABEL_RE.match(lb) for lb in labels) and len(set(labels)) == len(labels):
         out = []  # a pack / song-list post: one song per labelled link
+        pack = re.sub(r'\s+', ' ', raw_title or '').strip() or (f'{artist} - {title}' if artist and title else title)
         for u, lb in files:
             t, a = split_title_artist(lb) or (lb, '')
             out.append({**base, 'levels': {}, 'bpm': None, 'id': f'{eid}-{short_hash(u)[:6]}', 'title': t,
-                        'artist': a, 'url': u, 'filename': link_filename(u)})
+                        'artist': a, 'url': u, 'filename': link_filename(u),
+                        **({'pack': pack, 'packKind': 'pack'} if pack else {})})
         return out
     if not title:
         return []
@@ -2076,6 +2154,10 @@ def dedupe(songs_with_type):
         for k in ('filename', 'size', 'bannerUrl', 'previewUrl', 'youtube', 'bpm', 'artist', 'genre', 'addedAt', 'folder'):
             if not keep.get(k) and drop.get(k):
                 keep[k] = drop[k]
+        if not keep.get('pack') and drop.get('pack'):  # pack and its kind travel together
+            keep['pack'] = drop['pack']
+            if drop.get('packKind'):
+                keep['packKind'] = drop['packKind']
         slot[0] = keep
         if keep is song:
             slot[1] = stype

@@ -71,6 +71,16 @@ def _s(v):
     return '' if v is None else str(v).strip()
 
 
+OGG_PREVIEW_RE = re.compile(r'\.og[ga](?:[?#]|$)', re.I)
+
+
+def needs_itunes_preview(song):
+    """No audio preview Safari / iPadOS can play: none listed, or an .ogg / .oga one
+    (docs/AUDIO_CONTRACT.md §7 — tier 2 iTunes .m4a)."""
+    pv = _s(song.get('previewUrl'))
+    return not pv or bool(OGG_PREVIEW_RE.search(pv))
+
+
 def to_hiragana(s):
     return ''.join(chr(ord(c) - 0x60) if 'ァ' <= c <= 'ヶ' else c for c in s)
 
@@ -678,7 +688,7 @@ class Enricher:
             if hit.get('gn') and not is_real_genre(s.get('genre'), s) and not r.get('gn'):
                 r['gn'] = hit['gn']
                 self.stats['cache_gn'] += 1
-            if hit.get('pv') and not _s(s.get('previewUrl')) and not r.get('pv'):
+            if hit.get('pv') and needs_itunes_preview(s) and not r.get('pv'):
                 r['pv'] = hit['pv']
             if hit.get('al'):
                 r.setdefault('al', []).extend(hit['al'])
@@ -755,7 +765,7 @@ class Enricher:
                 'ab': r.get('ab'),
                 'ar': r.get('ar'),
                 'gn': r.get('gn'),
-                'pv': r.get('pv') if not _s(s.get('previewUrl')) else None,
+                'pv': r.get('pv') if needs_itunes_preview(s) else None,
                 'al': uniq_by_key(al, t2s, exclude=[title])[:MAX_AL],
             }
             rec.update(self._readings_for(title, self._japanese_hint(s, r)))
@@ -810,7 +820,8 @@ class Enricher:
         art_q = [k for k, _n in sorted(counts.most_common(), key=lambda kn: k_rank(kn, new_art))
                  if not self._fresh(self.cache['artists'].get(k))]
 
-        # Track candidates: missing artist, then missing genre, then album only.
+        # Track candidates: missing artist, then missing genre, then YouTube-only songs (no
+        # playable audio preview yet: an iTunes .m4a beats the YouTube dock), then album only.
         groups = {}
         for uid, s in by_uid.items():
             r = recs[uid]
@@ -820,7 +831,14 @@ class Enricher:
             no_artist = not artist_of(s, r)
             if no_artist and not eligible_title(self.key(s.get('title'))):
                 continue        # never guess an artist for a short title
-            prio = 0 if no_artist else 1 if not (is_real_genre(s.get('genre'), s) or r.get('gn')) else 2
+            if no_artist:
+                prio = 0
+            elif not (is_real_genre(s.get('genre'), s) or r.get('gn')):
+                prio = 1
+            elif _s(s.get('youtube')) and needs_itunes_preview(s) and not r.get('pv'):
+                prio = 1.5
+            else:
+                prio = 2
             g = groups.setdefault(ck, {'prio': prio, 'n': 0, 'uids': [], 'song': s, 'existing': 1})
             g['prio'] = min(g['prio'], prio)
             g['n'] += 1

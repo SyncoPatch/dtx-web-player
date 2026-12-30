@@ -380,6 +380,53 @@ class TestCacheAndLookups(unittest.TestCase):
         rec = enrich.parse_itunes([dict(hit, previewUrl='http://x/a.m4a')], 'Hikaru Nara', 'Goose house')
         self.assertNotIn('pv', rec)
 
+    def test_ogg_previews_still_get_an_itunes_preview(self):
+        # Safari / iPadOS can't play .ogg: those songs need the iTunes .m4a too (AUDIO_CONTRACT §7 tier 2).
+        self.assertTrue(enrich.needs_itunes_preview({}))
+        self.assertTrue(enrich.needs_itunes_preview({'previewUrl': 'https://dtx.furukon.com/uploads/x/pre.ogg'}))
+        self.assertTrue(enrich.needs_itunes_preview({'previewUrl': 'https://h/x/PRE.OGA?v=2'}))
+        self.assertFalse(enrich.needs_itunes_preview({'previewUrl': 'https://h/x/pre.mp3'}))
+        self.assertFalse(enrich.needs_itunes_preview({'previewUrl': 'https://h/x/ogg-pre.m4a'}))
+        pv = 'https://audio-ssl.itunes.apple.com/itunes-assets/a.m4a'
+        hit = dict(itunes('Hikaru Nara', 'Goose house', 'Hikaru Nara - Single', 'Anime'), previewUrl=pv)
+        songs = [song('a:1', 'Hikaru Nara', previewUrl='https://dtx.furukon.com/uploads/x/pre.ogg'),
+                 song('a:2', 'Hikaru Nara', previewUrl='https://dtx.furukon.com/uploads/x/PRE.OGA'),
+                 song('a:3', 'Hikaru Nara', previewUrl='https://example.com/own.mp3')]
+        en = enricher(aliases={}, fetch=FakeHTTP({'country=us': {'results': [hit]}}))
+        idx = en.run({'songs': songs}, max_lookups=10)
+        self.assertEqual(idx['songs']['a:1']['pv'], pv)
+        self.assertEqual(idx['songs']['a:2']['pv'], pv)
+        self.assertNotIn('pv', idx['songs']['a:3'])
+        # From the cache alone, too.
+        idx2 = enricher(aliases={}, cache=en.cache, fetch=FakeHTTP()).run({'songs': songs})
+        self.assertEqual(idx2['songs']['a:1']['pv'], pv)
+
+    def test_youtube_only_songs_are_looked_up_before_album_backfills(self):
+        artists = ['Band A', 'Band B', 'Band C', 'Band D']
+        cache = {'version': 1, 'tracks': {},
+                 'artists': {enrich.Enricher(cjk=CJK, use_libs=False).key(a): {'ts': NOW - 10} for a in artists}}
+        songs = [
+            song('a:1', 'Album Only Song', 'Band A', 'Visual Kei'),
+            song('a:2', 'Has Mp3 Preview', 'Band B', 'Visual Kei', youtube='abcdefghijk',
+                 previewUrl='https://example.com/p.mp3'),
+            song('a:3', 'Ogg And Video', 'Band C', 'Visual Kei', youtube='bbcdefghijk',
+                 previewUrl='https://dtx.furukon.com/uploads/x/p.ogg'),
+            song('a:4', 'Video Only Song', 'Band D', 'Visual Kei', youtube='cbcdefghijk'),
+        ]
+        http = FakeHTTP()
+        enricher(aliases={}, cache=json.loads(json.dumps(cache)), fetch=http).run({'songs': songs}, max_lookups=10)
+        order = [next(t for t in ('Album+Only', 'Has+Mp3', 'Ogg+And', 'Video+Only') if t in u) for u in http.urls]
+        self.assertEqual(order[:2], ['Ogg+And', 'Video+Only'])            # YouTube-only first (prio 1.5)
+        self.assertEqual(sorted(order[2:]), ['Album+Only', 'Has+Mp3'])   # then album-only (prio 2)
+        # A cached iTunes preview takes a YouTube-only song back to the album-only tier.
+        cache2 = json.loads(json.dumps(cache))
+        cache2['tracks'][enrich.track_key('Video Only Song', 'Band D', CJK['t2s'])] = {
+            'ts': NOW - 10, 'pv': 'https://audio-ssl.itunes.apple.com/x.m4a'}
+        http2 = FakeHTTP()
+        enricher(aliases={}, cache=cache2, fetch=http2).run({'songs': songs}, max_lookups=10)
+        self.assertNotIn('Video+Only', ' '.join(http2.urls))  # fresh in the cache: not asked again
+        self.assertIn('Ogg+And', http2.urls[0])
+
     def test_new_songs_jump_the_lookup_queue(self):
         old = [song(f'a:{i}', f'Song Number {i}', f'Artist {i}') for i in range(10)]
         new = song('a:new', 'Brand New Song', 'Fresh Artist')
