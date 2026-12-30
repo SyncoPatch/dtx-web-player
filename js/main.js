@@ -271,6 +271,8 @@ try {
 } catch { /* keep defaults */ }
 if (settings.tabPos !== 'off' && !TAB_DOCKS.includes(settings.tabPos)) settings.tabPos = 'off';
 Object.assign(settings, normalizeTheme(settings.aesthetic, settings.mode));
+// Studio DAW is hidden from the pickers until it pairs with the chart editor.
+if (settings.aesthetic === 'studio') settings.aesthetic = 'modern';
 if (settings.libView !== 'list') settings.libView = 'grid';
 // Appearance applies at once on boot (index.html pre-applies it before first paint).
 applyAppTheme({ aesthetic: settings.aesthetic, mode: settings.mode });
@@ -288,7 +290,10 @@ const canvasTheme = () => canvasThemeFor(settings.aesthetic, settings.mode);
 function paintAppearanceControls() {
   for (const r of document.querySelectorAll('input[name="aesthetic"]')) r.checked = r.value === settings.aesthetic;
   for (const r of document.querySelectorAll('input[name="mode"]')) r.checked = r.value === settings.mode;
-  for (const o of document.querySelectorAll('.theme-option')) o.dataset.modePreview = settings.mode;
+  for (const o of document.querySelectorAll('.theme-option, .empty-style-card')) o.dataset.modePreview = settings.mode;
+  for (const b of document.querySelectorAll('[data-onboarding-style]')) {
+    b.setAttribute('aria-pressed', String(b.dataset.onboardingStyle === settings.aesthetic));
+  }
   const light = settings.mode === 'light';
   const t = $('btn-theme-mode');
   if (t) {
@@ -302,29 +307,59 @@ function paintAppearanceControls() {
   }
 }
 
-// Updates the DOM, the player canvas and an open chart image live.
+let themeSwitchTimer = 0;
+
+// Updates the DOM, the player canvas and an open chart image live. A real
+// look change animates (View Transition, else a CSS fallback) unless the
+// user prefers reduced motion or a chart is playing on stage.
 function setAppearance({ aesthetic = settings.aesthetic, mode = settings.mode } = {}) {
-  const prevAesthetic = settings.aesthetic;
-  Object.assign(settings, applyAppTheme({ aesthetic, mode, player }));
-  saveSettings();
-  paintAppearanceControls();
-  if (settings.aesthetic !== prevAesthetic) {
-    // Each style has its own library layout: rebuild it live.
-    paintLibrary();
-    lcdOn = settings.aesthetic === 'studio';
-    resetLcd();
-    // Studio docks the DAW console beside the stage on wide viewports.
-    if (settings.aesthetic === 'studio' && matchMedia(CONSOLE_WIDE).matches) setConsoleOpen(true);
-    // Arcade menus wear the skin's 5_* art: decode it now if the player
-    // hasn't yet (applySkin then sets the vars), else just toggle the vars.
-    if (settings.aesthetic === 'arcade' && (settings.skinId || null) !== loadedSkinId) applySkin();
-    else applySkinMenuVars();
-    if (catalogVisible()) paintCatalogArcadeShowcase();
+  const commit = () => {
+    const prevAesthetic = settings.aesthetic;
+    Object.assign(settings, applyAppTheme({ aesthetic, mode, player }));
+    saveSettings();
+    paintAppearanceControls();
+    if (settings.aesthetic !== prevAesthetic) {
+      // Each style has its own library layout: rebuild it live.
+      paintLibrary();
+      lcdOn = settings.aesthetic === 'studio';
+      resetLcd();
+      // Studio docks the DAW console beside the stage on wide viewports.
+      if (settings.aesthetic === 'studio' && matchMedia(CONSOLE_WIDE).matches) setConsoleOpen(true);
+      // Arcade menus wear the skin's 5_* art: decode it now if the player
+      // hasn't yet (applySkin then sets the vars), else just toggle the vars.
+      if (settings.aesthetic === 'arcade' && (settings.skinId || null) !== loadedSkinId) applySkin();
+      else applySkinMenuVars();
+      if (catalogVisible()) paintCatalogArcadeShowcase();
+    }
+    if (!$('chart-view-panel').hidden && viewerDtx) {
+      import('./chartview.js')
+        .then(({ renderChartView }) => renderChartView($('chart-view'), viewerDtx, chartViewerOpts()))
+        .catch((err) => console.warn('chart image re-theme failed', err));
+    }
+  };
+  if (aesthetic === settings.aesthetic && mode === settings.mode) {
+    commit();
+    return;
   }
-  if (!$('chart-view-panel').hidden && viewerDtx) {
-    import('./chartview.js')
-      .then(({ renderChartView }) => renderChartView($('chart-view'), viewerDtx, chartViewerOpts()))
-      .catch((err) => console.warn('chart image re-theme failed', err));
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const playingOnStage = !el.screenPlayer.hidden && !!player?.playing;
+  const root = document.documentElement;
+  if (!reduced && !playingOnStage && typeof document.startViewTransition === 'function') {
+    root.classList.add('is-theme-vt');
+    try {
+      const vt = document.startViewTransition(commit);
+      vt.finished.finally(() => root.classList.remove('is-theme-vt')).catch(() => {});
+    } catch {
+      root.classList.remove('is-theme-vt');
+      commit();
+    }
+  } else if (!reduced) {
+    root.classList.add('is-theme-switching');
+    commit();
+    clearTimeout(themeSwitchTimer);
+    themeSwitchTimer = setTimeout(() => root.classList.remove('is-theme-switching'), 260);
+  } else {
+    commit();
   }
 }
 
@@ -2220,9 +2255,20 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
       hasStems: !!(song.stems || song.sync?.stems),
     };
     player.setChartMeta(stageMeta);
+    // Top-bar mini jacket: default disc now, real cover once it resolves.
+    const npArt = $('np-art');
+    if (npArt) {
+      npArt.onerror = () => {
+        if (npArt.getAttribute('src') === DEFAULT_JACKET) { npArt.onerror = null; npArt.hidden = true; return; }
+        npArt.src = DEFAULT_JACKET;
+      };
+      npArt.src = DEFAULT_JACKET;
+      npArt.hidden = false;
+    }
     // Real cover art for the stage jacket, when it loads (else the monogram stays).
     songJacketUrl(song).then((url) => {
       if (!url) return;
+      if (npArt && currentDtx === dtx) { npArt.hidden = false; npArt.src = url; }
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.decoding = 'async';
@@ -2368,6 +2414,12 @@ function backToSelect() {
 // ---- events ----
 
 $('btn-import-zip').onclick = () => el.fileZip.click();
+// First-run onboarding hero (#empty-hint).
+$('btn-empty-catalog').onclick = () => showScreen('catalog');
+$('btn-empty-import').onclick = () => $('btn-import-zip').click();
+for (const b of document.querySelectorAll('[data-onboarding-style]')) {
+  b.onclick = () => setAppearance({ aesthetic: b.dataset.onboardingStyle });
+}
 $('btn-import-url').onclick = () => importFromUrl();
 $('btn-import-folder').onclick = () => el.fileFolder.click();
 el.fileZip.onchange = () => { importZipFiles([...el.fileZip.files]); el.fileZip.value = ''; };

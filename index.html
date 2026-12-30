@@ -10,7 +10,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#0b0d12">
+<meta name="theme-color" content="#0f0f12">
 <script>
   // Apply the saved appearance before first paint (js/ui/theme.js re-applies it on boot).
   try {
@@ -175,12 +175,34 @@
           <aside id="lib-daw-tree" class="lib-daw-tree" aria-label="Library tree"></aside>
           <div class="lib-main-col">
             <div id="lib-box-hero" class="lib-box-hero" hidden></div>
-            <div id="empty-hint" class="empty" hidden>
-              <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-music"/></svg>
-              <h3>No songs yet</h3>
-              <p>Import a ZIP containing .dtx chart files and their audio (OGG / WAV / MP3), or a
-                Guitar Pro file with a drum track. Imported songs are stored in this browser so they
-                stay available next time.</p>
+            <div id="empty-hint" class="empty empty-hero" hidden>
+              <span class="empty-badge" aria-hidden="true"><svg class="icon"><use href="icons/sprite.svg#i-music"/></svg></span>
+              <h3>Your drum library is empty</h3>
+              <p>Grab songs from the Catalog, or import DTX archives (.zip / .rar / .7z) and Guitar Pro
+                files with a drum track. Everything stays in this browser for next time.</p>
+              <div class="empty-actions">
+                <button id="btn-empty-catalog" class="btn btn-primary" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-catalog"/></svg><span>Browse Catalog</span>
+                </button>
+                <button id="btn-empty-import" class="btn" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-import"/></svg><span>Import DTX / Guitar Pro…</span>
+                </button>
+              </div>
+              <div class="empty-styles" role="group" aria-labelledby="empty-styles-label">
+                <span id="empty-styles-label" class="empty-styles-label">Choose your look</span>
+                <div class="empty-style-grid">
+                  <button class="empty-style-card" type="button" data-onboarding-style="modern" aria-pressed="false">
+                    <span class="theme-swatch" data-preview="modern" aria-hidden="true"></span>
+                    <span class="theme-name">Modern Music</span>
+                    <span class="theme-desc">Frosted glass, album art, ambient stage.</span>
+                  </button>
+                  <button class="empty-style-card" type="button" data-onboarding-style="arcade" aria-pressed="false">
+                    <span class="theme-swatch" data-preview="arcade" aria-hidden="true"></span>
+                    <span class="theme-name">Arcade Stage</span>
+                    <span class="theme-desc">GITADORA cabinet layout &amp; skin support.</span>
+                  </button>
+                </div>
+              </div>
             </div>
             <ul id="song-list" class="song-grid" data-view="grid" aria-label="Songs"></ul>
           </div>
@@ -401,6 +423,7 @@
         <button id="btn-back" class="btn btn-ghost btn-icon" type="button" title="Back to Library (Esc)" aria-label="Back to Library">
           <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-arrow-left"/></svg>
         </button>
+        <img id="np-art" class="player-art" alt="" width="32" height="32" hidden>
         <div id="np-info" class="player-heading">
           <span id="np-title" class="player-title"></span>
           <span id="np-sub" class="player-sub"></span>
@@ -612,9 +635,9 @@
               <input type="radio" name="aesthetic" value="modern">
               <span class="theme-swatch" data-preview="modern"></span>
               <span class="theme-name">Modern Music</span>
-              <span class="theme-desc">Calm frosted glass, generous spacing, artwork-forward.</span>
+              <span class="theme-desc">Apple Music-inspired frosted glass, album covers, and an ambient stage.</span>
             </label>
-            <label class="theme-option">
+            <label class="theme-option" hidden>
               <input type="radio" name="aesthetic" value="studio">
               <span class="theme-swatch" data-preview="studio"></span>
               <span class="theme-name">Studio DAW</span>
@@ -624,7 +647,7 @@
               <input type="radio" name="aesthetic" value="arcade">
               <span class="theme-swatch" data-preview="arcade"></span>
               <span class="theme-name">Arcade Stage</span>
-              <span class="theme-desc">Obsidian neon with the procedural modern GITADORA highway, pads &amp; telemetry.</span>
+              <span class="theme-desc">GITADORA-inspired 3-column cabinet select, procedural highway, and DTXManiaNX skin support.</span>
             </label>
           </div>
           <h3 class="settings-group-title">Color mode</h3>

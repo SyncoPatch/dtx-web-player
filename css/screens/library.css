@@ -572,6 +572,14 @@
   [data-style="studio"] #nav-boxes,
   [data-style="arcade"] #nav-boxes,
   .app[data-nav="rail"] #nav-boxes { display: none; }
+  .nav-boxes-head {
+    padding: var(--sp-2) var(--sp-3) 4px;
+    font-size: var(--fs-2xs);
+    font-weight: var(--fw-semibold);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+  }
   .nav-box-list {
     display: flex;
     flex-direction: column;
@@ -684,26 +692,124 @@
 
   /* ---- Modern: artwork-forward card grid ------------------------------- */
   [data-style="modern"] .song-grid[data-view="grid"] {
-    --lib-card-min: 220px;
-    gap: var(--sp-4);
+    --lib-card-min: 204px;
+    gap: 18px;
   }
   [data-style="modern"] .song-grid[data-view="grid"] .song-card {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas: "art" "head" "info" "meta" "charts";
-    padding: var(--sp-3);
-    border-color: transparent;
+    row-gap: 3px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg, 14px);
     background: var(--surface-1);
-    contain-intrinsic-size: auto 360px;
+    contain-intrinsic-size: auto 330px;
+    transition: transform var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out),
+      background-color var(--dur-2), border-color var(--dur-2);
   }
-  [data-style="modern"] .song-grid[data-view="grid"] .song-card:hover { background: var(--surface-2); }
+  [data-style="modern"] .song-grid[data-view="grid"] .song-card:hover,
+  [data-style="modern"] .song-grid[data-view="grid"] .song-card:focus-within {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+  }
   [data-style="modern"] .song-grid[data-view="grid"] .song-card .art {
     width: 100%;
-    margin-bottom: var(--sp-2);
-    border-radius: var(--radius-md);
+    aspect-ratio: 1;
+    margin-bottom: 8px;
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08), var(--art-shadow, var(--shadow-2));
+  }
+  [data-style="modern"] .song-grid[data-view="grid"] .song-card .art .jacket-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  [data-style="modern"] .song-grid[data-view="grid"] .art-play {
+    width: 42px;
+    height: 42px;
   }
   [data-style="modern"] .song-grid[data-view="grid"] .song-card .path-chip,
   [data-style="modern"] .song-grid[data-view="grid"] .song-card > .cat-match-hint { grid-column: 1; }
-  [data-style="modern"] .song-grid[data-view="grid"] .song-title { font-size: var(--fs-md); }
+  [data-style="modern"] .song-grid[data-view="grid"] .song-title {
+    font-size: 14px;
+    font-weight: var(--fw-semibold, 600);
+    line-height: 1.3;
+  }
+  [data-style="modern"] .song-grid[data-view="grid"] .song-info {
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  [data-style="modern"] .song-grid[data-view="grid"] .song-card .song-meta { display: none; }
+  @media (hover: hover) and (pointer: fine) {
+    [data-style="modern"] .song-grid .song-card .card-menu-btn {
+      opacity: 0;
+      transition: opacity var(--dur-1);
+    }
+    [data-style="modern"] .song-grid .song-card:hover .card-menu-btn,
+    [data-style="modern"] .song-grid .song-card:focus-within .card-menu-btn,
+    [data-style="modern"] .song-grid .song-card .card-menu-btn[aria-expanded="true"] { opacity: 1; }
+  }
+
+  /* Modern compact level strip: slim tier-dot + level chips. */
+  [data-style="modern"] .modern-levels {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 6px;
+  }
+  [data-style="modern"] .modern-lv-chip {
+    --diff: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    background: color-mix(in srgb, var(--diff) 12%, var(--surface-2));
+    border: 1px solid color-mix(in srgb, var(--diff) 28%, transparent);
+    color: var(--text);
+    cursor: pointer;
+    transition: transform var(--dur-1) var(--ease-out), background-color var(--dur-1), border-color var(--dur-1);
+  }
+  [data-style="modern"] .modern-lv-chip:hover {
+    transform: translateY(-1px);
+    background: color-mix(in srgb, var(--diff) 22%, var(--surface-2));
+    border-color: color-mix(in srgb, var(--diff) 60%, transparent);
+  }
+  [data-style="modern"] .modern-lv-chip:active { transform: none; }
+  [data-style="modern"] .modern-lv-chip:focus-visible {
+    outline: 2px solid var(--diff);
+    outline-offset: 1px;
+  }
+  [data-style="modern"] .modern-lv-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--diff);
+    flex: none;
+  }
+  [data-style="modern"] .modern-lv-chip[data-diff="bsc"] { --diff: var(--diff-bsc); }
+  [data-style="modern"] .modern-lv-chip[data-diff="adv"] { --diff: var(--diff-adv); }
+  [data-style="modern"] .modern-lv-chip[data-diff="ext"] { --diff: var(--diff-ext); }
+  [data-style="modern"] .modern-lv-chip[data-diff="mas"] { --diff: var(--diff-mas); }
+  [data-style="modern"] .modern-lv-chip[data-diff="real"] { --diff: var(--diff-real); }
+  /* Light: pale tints wash out — use a white base and firmer tier borders. */
+  [data-mode="light"][data-style="modern"] .modern-lv-chip {
+    background: color-mix(in srgb, var(--diff) 10%, var(--surface-1));
+    border-color: color-mix(in srgb, var(--diff) 55%, var(--border));
+    color: var(--text);
+  }
+  [data-mode="light"][data-style="modern"] .modern-lv-dot {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--diff) 70%, #000);
+  }
+  @media (pointer: coarse) {
+    [data-style="modern"] .modern-lv-chip { height: 32px; padding: 0 10px; font-size: 12.5px; }
+  }
   [data-style="modern"] .song-grid[data-view="grid"] .box-card {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas: "art" "head" "meta";
@@ -759,8 +865,171 @@
   }
   [data-style="modern"] .song-grid[data-view="list"] .song-card,
   [data-style="modern"] .song-grid[data-view="list"] .box-card {
-    border-bottom-color: transparent;
-    border-radius: var(--radius-sm);
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    transition: background-color var(--dur-1);
+  }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card {
+    grid-template-columns: 44px minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "art head charts menu"
+      "art info charts menu";
+    column-gap: 14px;
+    row-gap: 1px;
+    padding: 8px 12px;
+  }
+  [data-style="modern"] .song-grid[data-view="list"] > li:last-child { border-bottom-color: transparent; }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card:hover,
+  [data-style="modern"] .song-grid[data-view="list"] .song-card:focus-within {
+    background: var(--hover);
+  }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card .art {
+    width: 44px;
+    aspect-ratio: 1;
+    border-radius: 6px;
+    overflow: hidden;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card .art .jacket-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card .art-mono-mark { display: none; }
+  /* Pull the menu button out of .song-head into its own trailing column. */
+  [data-style="modern"] .song-grid[data-view="list"] .song-card .song-head { display: contents; }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card .song-title { grid-area: head; align-self: end; }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card .card-menu-btn { grid-area: menu; margin: 0; align-self: center; }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card .song-info { align-self: start; font-size: 12.5px; }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card .modern-levels {
+    grid-area: charts;
+    align-self: center;
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    margin: 0;
+    overflow: hidden;
+  }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card .path-chip,
+  [data-style="modern"] .song-grid[data-view="list"] .song-card > .cat-match-hint { grid-column: 2 / 3; }
+  @media (max-width: 560px) {
+    [data-style="modern"] .song-grid[data-view="list"] .song-card {
+      grid-template-columns: 44px minmax(0, 1fr) auto;
+      grid-template-areas:
+        "art head menu"
+        "art info menu"
+        "art charts menu";
+    }
+    [data-style="modern"] .song-grid[data-view="list"] .song-card .modern-levels { justify-content: flex-start; }
+  }
+
+  /* ---- First-run onboarding hero (#empty-hint) ------------------------ */
+  #empty-hint {
+    gap: var(--sp-3);
+    max-width: 620px;
+    margin: var(--sp-6) auto;
+    padding: 36px 28px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xl);
+    background: var(--surface-1);
+    box-shadow: var(--shadow-2);
+    backdrop-filter: blur(12px);
+  }
+  #empty-hint .empty-badge {
+    display: grid;
+    place-items: center;
+    width: 56px;
+    height: 56px;
+    border-radius: 16px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+  [data-style="studio"] #empty-hint .empty-badge,
+  [data-style="arcade"] #empty-hint .empty-badge { border-radius: var(--radius-md); }
+  #empty-hint .empty-badge .icon { width: 26px; height: 26px; }
+  #empty-hint h3 {
+    margin: var(--sp-1) 0 0;
+    font-size: var(--fs-xl, 1.25rem);
+    font-weight: var(--fw-bold, 700);
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  #empty-hint p {
+    margin: 0;
+    max-width: 46ch;
+    font-size: var(--fs-sm);
+    line-height: 1.5;
+    color: var(--text-2);
+  }
+  #empty-hint .empty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--sp-2);
+    margin-top: var(--sp-2);
+  }
+  #empty-hint .empty-styles {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--sp-2);
+    width: 100%;
+    margin-top: var(--sp-4);
+    padding-top: var(--sp-4);
+    border-top: 1px solid var(--border);
+  }
+  #empty-hint .empty-styles-label {
+    font-size: var(--fs-2xs);
+    font-weight: var(--fw-semibold);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+  }
+  #empty-hint .empty-style-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--sp-3);
+    width: 100%;
+    max-width: 480px;
+  }
+  .empty-style-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px;
+    border: 2px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface-2);
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color var(--dur-1), box-shadow var(--dur-1), transform var(--dur-1);
+  }
+  .empty-style-card:hover {
+    border-color: var(--border-strong);
+    transform: translateY(-1px);
+  }
+  .empty-style-card[aria-pressed="true"] {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .empty-style-card:focus-visible {
+    outline: var(--focus-w) solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+  .empty-style-card .theme-name {
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-semibold);
+    color: var(--text);
+  }
+  .empty-style-card .theme-desc {
+    font-size: var(--fs-xs);
+    line-height: 1.35;
+    color: var(--text-2);
+  }
+  @media (max-width: 480px) {
+    #empty-hint .empty-style-grid { grid-template-columns: 1fr; }
   }
 
   /* ---- Workspace layouts ---------------------------------------------- */
