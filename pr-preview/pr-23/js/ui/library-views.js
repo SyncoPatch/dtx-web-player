@@ -95,7 +95,7 @@ export function diffTier(label, idx = 0) {
   return ['bsc', 'adv', 'ext', 'mas', 'real'][Math.max(0, Math.min(4, idx | 0))];
 }
 const TIER_ORDER = ['bsc', 'adv', 'ext', 'mas', 'real'];
-const TIER_SHORT = { bsc: 'BSC', adv: 'ADV', ext: 'EXT', mas: 'MAS', real: 'REAL' };
+const TIER_SHORT = { bsc: 'BSC', adv: 'ADV', ext: 'EXT', mas: 'MAS', real: 'DTX' };
 const TIER_LONG = { bsc: 'BASIC', adv: 'ADVANCED', ext: 'EXTREME', mas: 'MASTER', real: 'REAL' };
 const levelNum = (l) => (l == null ? -1 : l > 10 ? l / 10 : l);
 
@@ -733,11 +733,69 @@ export function renderArcadeShowcase(container, {
 // ---- Arcade: catalog online music-select monitor --------------------------
 
 const CAT_LEVELS = [['bsc', 'BSC', 'BASIC'], ['adv', 'ADV', 'ADVANCED'], ['ext', 'EXT', 'EXTREME'],
-  ['mas', 'MAS', 'MASTER'], ['real', 'REAL', 'REAL'], ['lv', 'LV', 'LEVEL']];
+  ['mas', 'MAS', 'MASTER'], ['real', 'DTX', 'REAL'], ['lv', 'LV', 'LEVEL']];
+
+const YT_ID_RE = /^[\w-]{11}$/;
+const clampPct = (v) => Math.max(0, Math.min(100, Number(v) || 0));
+
+// Below the deck: quality breakdown bars + quiet meta rows / YouTube link.
+function catInfoPanel(entry, safe) {
+  const info = el('div', 'arc-cat-info');
+  const q = entry.quality;
+  const metrics = [['FIDELITY', q?.fidelity], ['CRAFT', q?.craft], ['SYNC', q?.sync], ['FILES', q?.integrity]]
+    .filter(([, v]) => v != null && Number.isFinite(Number(v)));
+  if (metrics.length) {
+    const grid = el('div', 'arc-q-grid');
+    grid.setAttribute('aria-label', 'Quality breakdown');
+    for (const [label, v] of metrics) {
+      const pct = clampPct(v);
+      const row = el('div', 'arc-q-row');
+      row.title = `${label} ${Math.round(pct)} / 100`;
+      const track = el('span', 'arc-q-track');
+      const fill = el('span', 'arc-q-fill');
+      fill.style.width = `${pct}%`;
+      track.append(fill);
+      row.append(el('small', 'arc-q-label', label), track, el('b', 'arc-q-val', String(Math.round(pct))));
+      grid.append(row);
+    }
+    info.append(grid);
+  }
+  const rows = [];
+  const album = entry.album && entry.album !== entry.title && entry.album !== entry.genre ? String(entry.album) : '';
+  if (album) rows.push(['ALBUM', album]);
+  if (entry.genre) rows.push(['GENRE', String(entry.genre)]);
+  const added = Number(entry.addedAt);
+  if (Number.isFinite(added) && added > 0) rows.push(['ADDED', new Date(added).toLocaleDateString()]);
+  const note = String(entry.comment || '').trim();
+  if (note) rows.push(['NOTE', note, 'is-note']);
+  const ytRaw = entry.youtube ? String(entry.youtube) : '';
+  const ytHref = YT_ID_RE.test(ytRaw) ? `https://www.youtube.com/watch?v=${encodeURIComponent(ytRaw)}` : safe(ytRaw);
+  if (rows.length || ytHref) {
+    const meta = el('div', 'arc-meta-grid');
+    for (const [k, v, cls] of rows) {
+      const item = el('div', `arc-meta-item${cls ? ` ${cls}` : ''}`);
+      const val = el('span', 'arc-meta-val', v);
+      val.title = v;
+      item.append(el('small', 'arc-meta-key', k), val);
+      meta.append(item);
+    }
+    if (ytHref) {
+      const a = el('a', 'btn btn-sm arc-cat-yt', 'YouTube ↗');
+      a.href = ytHref;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.title = 'Watch on YouTube';
+      meta.append(a);
+    }
+    info.append(meta);
+  }
+  return info.childElementCount ? info : null;
+}
 
 export function renderCatalogArcadeShowcase(container, {
   entry = null, installed = false, busy = false, busyText = '', previewing = false,
   canDownload = false, canPreview, hasPreimageSkin = false, fmtSize, safeUrl,
+  selectedTier = null, onSelectTier,
   onPreview, onDownload, onFilterCharter, onFilterPack, onExternalOpen,
 } = {}) {
   if (!container) return;
@@ -810,6 +868,7 @@ export function renderCatalogArcadeShowcase(container, {
 
   // Difficulty deck: vertical stack of wide pill bars, hardest on top.
   const deck = el('div', 'arc-deck arcade-diff-deck');
+  deck.setAttribute('role', 'radiogroup');
   deck.setAttribute('aria-label', 'Difficulties');
   let top = null;
   const tiles = new Map();
@@ -818,14 +877,22 @@ export function renderCatalogArcadeShowcase(container, {
     if (raw == null || raw === '') continue;
     const n = levelNum(Number(raw));
     const lv = Number.isFinite(n) ? n.toFixed(2) : '';
-    tiles.set(k, diffTile('div', { tier: k, tierLabel: long, level: raw, levelText: lv, title: `${long} ${lv}`.trim() }));
-    if (k !== 'lv' && Number.isFinite(n) && (!top || top.k === 'lv' || n >= top.n)) top = { k, n, raw, lv };
-    else if (!top && Number.isFinite(n)) top = { k: 'lv', n, raw, lv };
+    const info = { k, n, raw, lv };
+    tiles.set(k, { info, tile: diffTile('button', { tier: k, tierLabel: long, level: raw, levelText: lv, title: `${long} ${lv}`.trim() }) });
+    if (k !== 'lv' && Number.isFinite(n) && (!top || top.k === 'lv' || n >= top.n)) top = info;
+    else if (!top && Number.isFinite(n)) top = info;
   }
+  const active = (selectedTier != null && tiles.has(selectedTier) ? tiles.get(selectedTier).info : null) || top;
   for (const [k] of [...CAT_LEVELS].sort((a, b) => TIER_RANK[b[0]] - TIER_RANK[a[0]])) {
-    const tile = tiles.get(k);
-    if (!tile) continue;
-    if (top?.k === k) tile.classList.add('is-active');
+    const t = tiles.get(k);
+    if (!t) continue;
+    const { tile } = t;
+    const on = active?.k === k;
+    tile.type = 'button';
+    tile.setAttribute('role', 'radio');
+    tile.setAttribute('aria-checked', String(on));
+    if (on) tile.classList.add('is-active');
+    tile.addEventListener('click', (ev) => { ev.stopPropagation(); onSelectTier?.(k); });
     deck.append(tile);
   }
   if (!deck.childElementCount) {
@@ -840,11 +907,11 @@ export function renderCatalogArcadeShowcase(container, {
   else vitals.push(['size', 'SIZE', entry.size ? fmtSize?.(entry.size) || '' : '']);
 
   const graph = laneGraph({
-    lanes: entry.lanes, level: top?.raw, levelText: top?.lv, notes: entry.notes,
-    seed: `${entry.id ?? ''}|${entry.title ?? ''}|${entry.artist ?? ''}`, tier: top?.k,
+    lanes: entry.lanes, level: active?.raw, levelText: active?.lv, notes: entry.notes,
+    seed: `${entry.id ?? ''}|${entry.title ?? ''}|${active?.k ?? ''}`, tier: active?.k,
   });
-  showcaseStage(container, { jacket, vitals, plate, deck, cta: null, graph });
-  if (top) container.dataset.tier = top.k;
+  showcaseStage(container, { jacket, vitals, plate, deck, cta: catInfoPanel(entry, safe), graph });
+  if (active) container.dataset.tier = active.k;
 }
 
 // ---- Song rows/cards -------------------------------------------------------

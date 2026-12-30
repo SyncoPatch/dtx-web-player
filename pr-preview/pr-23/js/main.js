@@ -5620,7 +5620,7 @@ function smallBtn(text, onclick, { title = '', cls = '' } = {}) {
   return b;
 }
 
-const LEVEL_CHIPS = [['bsc', 'BSC'], ['adv', 'ADV'], ['ext', 'EXT'], ['mas', 'MAS'], ['real', 'REAL'], ['lv', 'LV']];
+const LEVEL_CHIPS = [['bsc', 'BSC'], ['adv', 'ADV'], ['ext', 'EXT'], ['mas', 'MAS'], ['real', 'DTX'], ['lv', 'LV']];
 const LEVEL_NAMES = { bsc: 'Basic', adv: 'Advanced', ext: 'Extreme', mas: 'Master', real: 'Real', lv: 'Level' };
 const CAT_DEFAULT_JACKET = 'assets/default-jacket.webp';
 
@@ -5805,10 +5805,21 @@ function catCard(e) {
   }
   const foot = document.createElement('div');
   foot.className = 'cat-foot';
-  const chips = LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null);
+  let chips = LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null);
+  let omitted = [];
+  if (chips.length > 4) {
+    // Cap at 4: drop the easiest chart(s), keep canonical BSC → … → DTX order.
+    const lvOf = ([k]) => normLevel(Number(e.levels[k]));
+    omitted = [...chips].sort((a, b) => lvOf(a) - lvOf(b)).slice(0, chips.length - 4);
+    chips = chips.filter((c) => !omitted.includes(c));
+  }
   if (chips.length) {
     const lv = document.createElement('div');
     lv.className = 'cat-levels';
+    if (omitted.length) {
+      const also = omitted.map(([k, label]) => `${label} ${normLevel(Number(e.levels[k])).toFixed(2)}`).join(', ');
+      lv.title = `Also has ${also} — select song to see all ${chips.length + omitted.length} charts`;
+    }
     for (const [k, label] of chips) {
       const val = normLevel(Number(e.levels[k])).toFixed(2);
       const chip = document.createElement('span');
@@ -5855,7 +5866,10 @@ function paintCardActs(c) {
   const archBusy = !inLib && !st && catBusyEntry(e); // a sibling's download covers this song's archive
   const sig = [inLib, st, archBusy, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
   if (sig === c.sig) {
-    if (c.prog && st === 'running') c.prog.textContent = dlProgressText(it.phase ? it : null);
+    if (c.prog && st === 'running') {
+      c.prog.style.setProperty('--pct', `${itemPercent(it)}%`);
+      c.prog.title = `${dlProgressText(it.phase ? it : null)} — click to cancel`;
+    }
     return;
   }
   c.sig = sig;
@@ -5878,21 +5892,25 @@ function paintCardActs(c) {
   const push = document.createElement('span');
   push.className = 'cat-push';
   if (st === 'queued' || st === 'running') {
-    const prog = document.createElement('span');
-    prog.className = 'cat-prog';
-    prog.textContent = st === 'queued' ? 'Queued' : dlProgressText(it.phase ? it : null);
-    if (st === 'running') c.prog = prog;
-    push.append(prog, smallBtn('Cancel', () => catQueue.cancelItem(e.uid)));
+    const b = smallBtn(st === 'queued' ? 'Queued' : 'Cancel', () => catQueue.cancelItem(e.uid), {
+      cls: 'cat-cancel-btn' + (st === 'running' ? ' is-running' : ''),
+      title: st === 'queued' ? 'Queued — click to cancel' : `${dlProgressText(it.phase ? it : null)} — click to cancel`,
+    });
+    if (st === 'running') {
+      b.style.setProperty('--pct', `${itemPercent(it)}%`);
+      c.prog = b;
+    }
+    push.append(b);
   } else if (archBusy) {
-    const prog = document.createElement('span');
-    prog.className = 'cat-prog';
-    prog.textContent = 'Queued';
-    prog.title = 'Its packed ZIP is already being downloaded for another song';
-    push.append(prog);
+    const q = document.createElement('span');
+    q.className = 'btn small cat-state-btn is-queued';
+    q.textContent = 'Queued';
+    q.title = 'Its packed ZIP is already being downloaded for another song';
+    push.append(q);
   } else if (inLib) {
     const badge = document.createElement('span');
-    badge.className = 'cat-badge';
-    badge.textContent = 'In library ✓';
+    badge.className = 'btn small cat-badge cat-in-lib';
+    badge.textContent = '✓ In library';
     push.append(badge);
   } else if (st === 'error') {
     const err = document.createElement('span');
@@ -5928,6 +5946,7 @@ function repaintCard(uid) {
 
 let selectedCatUid = null;     // song in the Arcade monitor (≠ catSel batch checkboxes)
 let catShowcaseSig = null;     // last rendered monitor state (skips per-frame rebuilds)
+let selectedCatTier = null;    // difficulty shown in the monitor's GRAPH (null = hardest)
 let catFilteredSetSrc = null;
 let catFilteredSet = new Set();
 const catArcadeOn = () => settings.aesthetic === 'arcade' && catView !== 'packs';
@@ -5962,13 +5981,8 @@ function paintCatalogArcadeShowcase() {
   const busyText = !busy ? '' : running ? (it.phase ? dlProgressText(it) : 'CONNECTING…') : 'QUEUED';
   const previewing = !!entry && previewUid === entry.uid;
   const sig = entry ? [entry.uid, installed, busy, st, previewing, previewMode, previewFailed.has(entry.uid),
-    hasMenuPreimage(), catPackFilter].join('|') : '';
-  if (sig === catShowcaseSig && box.childElementCount) {
-    // Only the download progress moved: update the label in place.
-    const lbl = busy && box.querySelector('.arcade-cat-download.is-busy .btn-label');
-    if (lbl && lbl.textContent !== busyText) lbl.textContent = busyText;
-    return;
-  }
+    hasMenuPreimage(), catPackFilter, selectedCatTier].join('|') : '';
+  if (sig === catShowcaseSig && box.childElementCount) return;
   catShowcaseSig = sig;
   const pk = entry && packKeyOf(entry);
   const pack = pk && catPacks.get(pk.id);
@@ -5979,6 +5993,8 @@ function paintCatalogArcadeShowcase() {
     canPreview: entry && previewFailed.has(entry.uid) ? false : undefined,
     hasPreimageSkin: hasMenuPreimage(),
     fmtSize, safeUrl,
+    selectedTier: selectedCatTier,
+    onSelectTier: (k) => { selectedCatTier = k; paintCatalogArcadeShowcase(); },
     // Callbacks act on the real entry (the monitor gets an enriched copy).
     onPreview: () => toggleCatPreview(entry),
     onDownload: () => enqueueCatalog([entry]),
@@ -6014,6 +6030,20 @@ function arcadeCatalogKey(e) {
     const step = e.key === 'ArrowDown' ? 1 : -1;
     const j = i < 0 ? 0 : Math.max(0, Math.min(uids.length - 1, i + step));
     selectCatEntry(uids[j], { reveal: true });
+    return true;
+  }
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    // Step through the monitor's difficulties (hardest-first, as in .arc-deck).
+    const box = $('cat-arcade-showcase');
+    const tiers = [...box.querySelectorAll('.arc-deck .arc-tile[data-tier]')].map((n) => n.dataset.tier);
+    if (!tiers.length) return false;
+    const i = tiers.indexOf(box.dataset.tier);
+    const step = e.key === 'ArrowRight' ? 1 : -1;
+    const j = i < 0 ? 0 : Math.max(0, Math.min(tiers.length - 1, i + step));
+    if (tiers[j] !== box.dataset.tier) {
+      selectedCatTier = tiers[j];
+      paintCatalogArcadeShowcase();
+    }
     return true;
   }
   if (e.key === 'Enter') {
@@ -6432,6 +6462,7 @@ $('cat-yt-close').addEventListener('click', () => stopPreview());
 // ---- catalog: download queue ----
 
 let catQueueState = { items: [], counts: {}, active: false, running: null };
+let catQueueMin = false; // queue collapsed to its floating FAB
 let catQueueByUid = new Map();
 let catBusyArchives = new Set(); // archiveKey of every queued / running / done queue item
 let catQueueRaf = 0;
@@ -6546,11 +6577,25 @@ function paintQueue() {
   const pending = queued + (running ? 1 : 0);
   const finished = items.length - pending;
 
+  const pct = running ? itemPercent(running) : pending ? 0 : 100;
+  if (!items.length) catQueueMin = false; // the next batch starts expanded
   $('cat-queue').hidden = !items.length;
+  $('cat-queue').classList.toggle('is-min', catQueueMin);
+  $('catq-fab').hidden = !catQueueMin;
+  $('catq-panel').hidden = catQueueMin;
+  const ring = $('catq-ring-fg');
+  const circ = 2 * Math.PI * 17;
+  ring.style.strokeDasharray = `${circ}`;
+  ring.style.strokeDashoffset = `${circ * (1 - pct / 100)}`;
+  const badge = $('catq-fab-badge');
+  badge.textContent = String(pending || failed);
+  badge.hidden = !pending && !failed;
+  badge.classList.toggle('has-error', !pending && failed > 0);
+  $('catq-fab').title = pending ? `Show downloads · ${pct}%` : 'Show downloads';
   $('catq-title').textContent = running ? running.entry.title : pending ? 'Starting…' : 'Downloads finished';
   $('catq-phase').textContent = running ? (running.phase ? dlProgressText(running) : 'Connecting…')
     : failed ? `${failed} failed — Retry failed to try again` : '';
-  $('catq-fill').style.width = `${running ? itemPercent(running) : pending ? 0 : 100}%`;
+  $('catq-fill').style.width = `${pct}%`;
   $('catq-counts').textContent = `${queued} queued · ${done} done · ${failed} failed`;
   $('catq-cancel-all').disabled = !pending;
   $('catq-retry').disabled = !failed;
@@ -6786,6 +6831,8 @@ $('catq-toggle').onclick = () => {
 $('catq-cancel-all').onclick = () => catQueue.cancelAll();
 $('catq-retry').onclick = () => catQueue.retryFailed();
 $('catq-clear').onclick = () => catQueue.clearFinished();
+$('catq-min').onclick = () => { catQueueMin = true; paintQueue(); };
+$('catq-fab').onclick = () => { catQueueMin = false; paintQueue(); };
 
 window.addEventListener('beforeunload', (e) => {
   if (!catQueueState.active) return;
