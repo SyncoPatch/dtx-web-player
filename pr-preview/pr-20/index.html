@@ -302,7 +302,37 @@
     </div>
     <span id="np-warn" title=""></span>
   </header>
+  <div id="player-noaudio-bar" role="status" hidden>
+    <span id="player-noaudio-msg">🔇 No backing audio found in this chart.</span>
+    <span class="noaudio-actions">
+      <button id="noaudio-yt" class="btn small" type="button">▶ Link YouTube…</button>
+      <button id="noaudio-attach" class="btn small" type="button" title="Use an audio file of this song as the backing track: plays offline, follows any play speed exactly (pitch kept), and can be auto-aligned to the chart.">📁 Attach audio file…</button>
+      <button id="noaudio-close" class="btn small" type="button" title="Dismiss" aria-label="Dismiss">✕</button>
+    </span>
+  </div>
   <div id="canvas-wrap"><canvas id="chart"></canvas></div>
+  <div id="player-yt-dock" hidden>
+    <div class="yt-dock-panel" role="region" aria-label="YouTube backing">
+      <div class="yt-dock-head">
+        <span class="yt-dock-title">YouTube backing</span>
+        <span id="yt-offset" title="Video time of the chart’s start">0 ms</span>
+        <button id="yt-attach" class="btn small" type="button" title="Use a local audio file instead: offline, exact play speed, Auto-align">Attach audio…</button>
+        <button id="yt-close" class="btn small" type="button" title="Turn off YouTube backing" aria-label="Turn off YouTube backing">✕</button>
+      </div>
+      <div class="yt-dock-ctrl">
+        <button class="btn small" type="button" data-nudge="-100">−100</button>
+        <button class="btn small" type="button" data-nudge="-10">−10</button>
+        <button class="btn small" type="button" data-nudge="10">+10</button>
+        <button class="btn small" type="button" data-nudge="100">+100</button>
+        <button id="yt-sync" class="btn small" type="button" title="Lock the video’s current time onto the chart’s playhead: pause both at the same beat, then press">Sync here</button>
+      </div>
+      <div id="player-yt-frame"></div>
+      <div id="player-yt-err" hidden>
+        <span id="player-yt-err-msg"></span>
+        <button id="yt-err-attach" class="btn small" type="button">📁 Attach audio file…</button>
+      </div>
+    </div>
+  </div>
   <div id="controls">
     <div class="controls-row">
       <button id="btn-play" class="btn primary wide">Play</button>

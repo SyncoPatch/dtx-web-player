@@ -31,6 +31,7 @@ import { renderDrumKit, KIT_FILES } from './drumkit.js';
 import { buildTimedChart, barTimesForSync } from './gpsync.js';
 import { assignFeet, kickKey, pedalKey, DEFAULT_FEET, CH_BD, CH_LBD, CH_LP } from './feet.js';
 import { SoundBank } from './audio.js';
+import { createYouTubeBacking, parseYouTubeId } from './ytback.js'; // the IFrame API itself loads lazily
 import { ROLES, listModels, removeModel, installFromFiles, installFromUrl, opfsAvailable } from './models.js';
 
 const $ = (id) => document.getElementById(id);
@@ -1548,8 +1549,10 @@ document.addEventListener('pointerdown', (e) => {
 
 // opts.fileMap reuses already-loaded files (and so their decoded audio);
 // opts.at starts at that song time; opts.autoplay = false stays paused.
-async function openChart(song, chartInfo, { fileMap = null, at = 0, autoplay = true } = {}) {
+// opts.audioAt (instead of at) starts at that point of the backing audio.
+async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = null, autoplay = true } = {}) {
   stopPreview(); // AUDIO_CONTRACT §7: no catalog preview over chart playback
+  stopYouTubeBacking(); // §8: a reload or another song never keeps the old video
   try {
     showOverlay('Loading files…');
     if (!fileMap) {
@@ -1560,13 +1563,18 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, autoplay = t
     const dtxBlob = fileMap.get(chartInfo.path);
     if (!dtxBlob) throw new Error('Chart file missing from local storage. Try re-importing the song.');
 
-    const dtx = parseDTX(decodeText(await dtxBlob.arrayBuffer()));
+    let dtx = parseDTX(decodeText(await dtxBlob.arrayBuffer()));
     if (!dtx.chips.length) throw new Error('This chart contains no playable chips.');
 
     if (!player) {
       player = new Player($('chart'));
       player.onFrame = onPlayerFrame;
       player.onEnded = () => { el.btnPlay.textContent = 'Play'; };
+      // YouTube backing follows the player's clock (AUDIO_CONTRACT §8).
+      player.onPlay = (info) => { if (ytBacking.active) ytBacking.syncPlay(info); };
+      player.onPause = (info) => { if (ytBacking.active) ytBacking.syncPause(info); };
+      player.onSeek = (t) => { if (ytBacking.active) ytBacking.syncSeek(t); };
+      player.onSpeed = (v) => { if (ytBacking.active) ytBacking.syncSpeed(v); };
       player.onLoopChange = updateLoopUI;
       player.onChipEdit = editFoot;
       player.onTabZoom = (z) => { // pinch / ctrl+wheel zoom on the strip
@@ -1586,12 +1594,32 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, autoplay = t
     refreshSteppers('offsetChart');
 
     const shownBpm = await gpDisplayInfo(song, chartInfo, fileMap, dtx);
-    const resolve = makeResolver(fileMap, dirname(chartInfo.path));
+    let resolve = makeResolver(fileMap, dirname(chartInfo.path));
+    // An attached recording replaces the chart's BGM, timed by its alignment
+    // and shift; the stored .dtx stays as it was.
+    const dtxAudio = attachedDtxAudio(song, fileMap);
+    if (dtxAudio) {
+      const { applyDtxTiming } = await import('./align.js');
+      dtx = applyDtxTiming(dtx, {
+        barTimes: dtxAudio.barTimes || null,
+        shiftMs: dtxAudio.shiftMs || 0,
+        bgmWavId: DTX_AUDIO_WAV,
+        bgmFile: dtxAudio.path,
+        bgmDuration: dtxAudio.duration || 0,
+      });
+      const chartResolve = resolve;
+      resolve = (file) => (file === dtxAudio.path ? fileMap.get(dtxAudio.path) : chartResolve(file));
+    }
+    if (audioAt != null) at = Math.max(0, audioAt + bgmTime(dtx));
     player.setCountIn(song.countIn || null);
     const { missing, failed } = await player.load(dtx, resolve, (done, total) => {
       el.overlayText.textContent = `Decoding audio ${done} / ${total}…`;
     });
     await loadStemKeysounds(song, fileMap, dtx, missing, failed);
+    const bgmChips = dtx.chips.filter((c) => c.ch === 0x01);
+    missingBgm = song.source !== 'guitarpro' && !dtxAudio && (bgmChips.length
+      ? bgmChips.some((c) => !player.bank.sounds.has(c.wav)) // its file was missing or failed to decode
+      : player.bank.sounds.size < 5);                         // no BGM lane and hardly any keysounds
 
     el.npTitle.textContent = dtx.title || song.title;
     const sub = [];
@@ -1628,6 +1656,10 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, autoplay = t
     el.screenSelect.hidden = true;
     el.screenPlayer.hidden = false;
     hideOverlay();
+    if (noAudioDismissed !== song.id) noAudioDismissed = null;
+    const yb = song.ytBacking;
+    if (song.source !== 'guitarpro' && !dtxAudio && yb?.enabled && yb.videoId) startYouTubeBacking(yb);
+    updatePlayerAudioUI();
     if (!lanePanel.hidden) buildSyncSection();
 
     if (at > 0) player.seek(at);
@@ -1679,6 +1711,9 @@ function onPlayerFrame(p) {
 
 function backToSelect() {
   player?.pause();
+  stopYouTubeBacking();
+  missingBgm = false;
+  updatePlayerAudioUI();
   el.screenPlayer.hidden = true;
   el.screenSelect.hidden = false;
 }
@@ -1934,7 +1969,10 @@ el.seek.addEventListener('change', () => {
 
 // ---- shared setting setters (keep the bottom bar and the panel in sync) ----
 
-const steppers = { scroll: [], playSpeed: [], offsetGlobal: [], offsetChart: [], tabZoom: [], syncCoarse: [], syncFine: [], feetRun: [] };
+const steppers = {
+  scroll: [], playSpeed: [], offsetGlobal: [], offsetChart: [], tabZoom: [], syncCoarse: [], syncFine: [], feetRun: [],
+  dtxCoarse: [], dtxFine: [], ytCoarse: [], ytFine: [],
+};
 const volEls = { volMaster: [], volBgm: [], volNotes: [], volClick: [] }; // range inputs
 
 function refreshSteppers(key) {
@@ -2045,6 +2083,28 @@ const STEPPER_DEFS = {
     min: -60000, max: 60000, step: 5, fmt: fmtMs,
     get: () => syncShiftValue(), apply: setSyncShift,
     enabled: () => !!currentSync()?.audio,
+  },
+  // Attached recording of a DTX chart: same coarse / fine pair.
+  dtxCoarse: {
+    min: -60000, max: 60000, step: 100, fmt: fmtMs,
+    get: () => dtxShiftValue(), apply: setDtxShift,
+    enabled: () => !!currentDtxAudio(),
+  },
+  dtxFine: {
+    min: -60000, max: 60000, step: 5, fmt: fmtMs,
+    get: () => dtxShiftValue(), apply: setDtxShift,
+    enabled: () => !!currentDtxAudio(),
+  },
+  // YouTube backing: video time of chart time 0.
+  ytCoarse: {
+    min: -600000, max: 600000, step: 100, fmt: fmtMs,
+    get: () => ytBacking.offsetMs, apply: setYouTubeOffset,
+    enabled: () => ytBacking.active,
+  },
+  ytFine: {
+    min: -600000, max: 600000, step: 10, fmt: fmtMs,
+    get: () => ytBacking.offsetMs, apply: setYouTubeOffset,
+    enabled: () => ytBacking.active,
   },
   // Kicks at most this far apart form a run that alternates feet.
   feetRun: {
@@ -2734,6 +2794,308 @@ function removeRecording() {
   applySync({ audio: null, kit: true, stems: null, ...NO_TIMING }, { deletePaths: [old, ...stemPaths(currentSync())] });
 }
 
+// ---- backing audio for chart-only DTX songs (AUDIO_CONTRACT §8) ----
+// song.dtxAudio = { path, name, size, duration, shiftMs, barTimes, align }:
+// a recording stored with the song that replaces the chart's BGM at play
+// time (applyDtxTiming); the .dtx itself is never rewritten.
+// song.ytBacking = { videoId, offsetMs, enabled }: a YouTube video that
+// follows the chart clock when no recording is attached.
+
+const DTX_AUDIO_WAV = 1295; // WAVZZ: the attached recording's BGM slot
+
+let missingBgm = false;       // the open DTX chart has no playable backing track
+let noAudioDismissed = null;  // song id whose missing-BGM bar was closed
+let ytError = null;           // { code, embedBlocked, message } from the open video
+
+const ytBacking = createYouTubeBacking({
+  container: $('player-yt-frame'),
+  getPlayer: () => player,
+  onError: (info) => {
+    ytError = info;
+    updatePlayerAudioUI();
+  },
+});
+
+function attachedDtxAudio(song, fileMap) {
+  const a = song?.source !== 'guitarpro' ? song?.dtxAudio : null;
+  return a?.path && fileMap?.has(a.path) ? a : null;
+}
+
+function currentDtxAudio() {
+  return current ? attachedDtxAudio(current.song, current.fileMap) : null;
+}
+
+function isDtxSong() {
+  return !!current && current.song.source !== 'guitarpro';
+}
+
+function startYouTubeBacking({ videoId, offsetMs = 0 }) {
+  ytError = null;
+  ytBacking.load(videoId, { offsetMs, playSpeed: player?.playSpeed ?? 1 }).catch((err) => {
+    ytError = { code: null, embedBlocked: false, message: err.message };
+    updatePlayerAudioUI();
+  });
+}
+
+function stopYouTubeBacking() {
+  clearTimeout(ytOffsetTimer);
+  ytOffsetTimer = null;
+  ytBacking.destroy();
+  ytError = null;
+}
+
+// Missing-BGM bar and YouTube dock, from the open song's state.
+function updatePlayerAudioUI() {
+  const bar = $('player-noaudio-bar');
+  const dock = $('player-yt-dock');
+  const onPlayer = !el.screenPlayer.hidden && isDtxSong();
+  const blocked = !!ytError?.embedBlocked;
+
+  dock.hidden = !onPlayer || !ytBacking.active;
+  if (!dock.hidden) {
+    $('yt-offset').textContent = fmtMs(ytBacking.offsetMs);
+    $('player-yt-err').hidden = !ytError;
+    $('player-yt-err-msg').textContent = ytError?.message || '';
+  }
+
+  bar.hidden = !onPlayer || noAudioDismissed === current?.song.id || currentDtxAudio()
+    || !(blocked || (missingBgm && !ytBacking.active));
+  if (bar.hidden) return;
+  $('player-noaudio-msg').textContent = blocked ? `🔇 ${ytError.message}` : '🔇 No backing audio found in this chart.';
+  const yt = $('noaudio-yt');
+  const known = ytCandidate();
+  yt.hidden = blocked;
+  yt.textContent = known ? '▶ Play with YouTube' : '▶ Link YouTube…';
+  yt.title = known ? 'Play the song’s YouTube video in sync with the chart.' : 'Paste a YouTube link of this song to play it in sync with the chart.';
+}
+
+function ytCandidate() {
+  const s = current?.song;
+  return s?.ytBacking?.videoId || s?.catalog?.youtube || null;
+}
+
+function promptYouTube() {
+  const v = prompt('YouTube link or video id of this song:', ytCandidate() ? `https://youtu.be/${ytCandidate()}` : '');
+  if (v != null && v.trim()) enableYouTubeBacking(v);
+}
+
+// Saves a change to the open DTX song (plus file changes) and reloads the
+// chart at the same point of its backing audio. Changes run in order.
+let dtxQueue = Promise.resolve();
+function saveDtxSong(change, { putFiles = [], deletePaths = [], reload = true } = {}) {
+  dtxQueue = dtxQueue.then(async () => {
+    if (!isDtxSong()) return;
+    const { song, chartInfo, fileMap } = current;
+    if (reload) showOverlay('Updating chart…');
+    try {
+      for (const f of putFiles) fileMap.set(f.path, f.blob);
+      for (const p of deletePaths) fileMap.delete(p);
+      const size = [...fileMap.values()].reduce((a, b) => a + b.size, 0);
+      const saved = await patchSong(song.id, (s) => { change(s); s.size = size; }, putFiles, deletePaths);
+      if (!saved) throw new Error('This song was deleted from the library.');
+      if (current?.song.id !== song.id) { if (reload) hideOverlay(); return; }
+      if (!reload) {
+        current = { ...current, song: saved };
+      } else {
+        const wasPlaying = player?.playing;
+        const audioAt = (player?.time ?? 0) - bgmTime(currentDtx);
+        player?.pause();
+        current = { song: saved, chartInfo, fileMap };
+        await openChart(saved, chartInfo, { fileMap, audioAt, autoplay: !!wasPlaying });
+      }
+      renderSongList();
+    } catch (err) {
+      console.error(err);
+      if (reload) hideOverlay();
+      alert(`Could not update the song:\n${err.message}`);
+    }
+    buildSyncSection();
+    updatePlayerAudioUI();
+  });
+  return dtxQueue;
+}
+
+// A path in the song for a new file that never replaces one of the chart's own.
+function freeAudioPath(fileMap, name, mine) {
+  const base = normPath('audio/' + basename(name));
+  if (base === mine || !fileMap.has(base)) return base;
+  for (let i = 2; ; i++) {
+    const p = normPath(`audio/attached-${i}-${basename(name)}`);
+    if (p === mine || !fileMap.has(p)) return p;
+  }
+}
+
+async function attachDtxAudio() {
+  if (!isDtxSong()) return;
+  const file = await pickFile(AUDIO_ACCEPT);
+  if (!file || !isDtxSong()) return;
+  showOverlay(`Decoding ${file.name}…`);
+  let buffer;
+  try {
+    // Decoding here also fills the decode cache for the reload below.
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(file);
+  } catch {
+    hideOverlay();
+    alert(`Could not decode ${file.name}. Try an OGG, MP3, WAV, M4A or XA file.`);
+    return;
+  }
+  stopYouTubeBacking(); // never alongside a local recording
+  const old = current.song.dtxAudio?.path || null;
+  const path = freeAudioPath(current.fileMap, file.name, old);
+  pendingDtxShift = null;
+  await saveDtxSong((s) => {
+    s.dtxAudio = {
+      path, name: file.name, size: file.size,
+      duration: Math.round(buffer.duration * 1000) / 1000,
+      shiftMs: 0, barTimes: null, align: null,
+    };
+    if (s.ytBacking?.enabled) s.ytBacking = { ...s.ytBacking, enabled: false };
+  }, {
+    putFiles: [{ path, origPath: file.name, blob: file }],
+    deletePaths: old && old !== path ? [old] : [],
+  });
+}
+
+function removeDtxAudio() {
+  const old = current?.song.dtxAudio?.path;
+  if (!isDtxSong() || !current.song.dtxAudio) return;
+  pendingDtxShift = null;
+  saveDtxSong((s) => { delete s.dtxAudio; }, { deletePaths: old ? [old] : [] });
+}
+
+function resetDtxTiming() {
+  pendingDtxShift = null;
+  saveDtxSong((s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs: 0, barTimes: null, align: null }; });
+}
+
+async function autoAlignDtx() {
+  const audio = currentDtxAudio();
+  if (!audio || aligning) return;
+  const { song, chartInfo, fileMap } = current;
+  const controller = new AbortController();
+  aligning = { controller, progress: 0, songId: song.id };
+  buildSyncSection();
+  try {
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(fileMap.get(audio.path));
+    // The chart as written: alignment maps its own measures to the recording.
+    const raw = parseDTX(decodeText(await fileMap.get(chartInfo.path).arrayBuffer()));
+    const { alignDtxRecording } = await import('./align.js');
+    const res = await alignDtxRecording(buffer, raw, {
+      signal: controller.signal,
+      onProgress: (p) => { if (aligning) { aligning.progress = p; updateAlignStatus(); } },
+    });
+    aligning = null;
+    if (current?.song.id !== song.id) return; // another song was opened meanwhile
+    const uncertain = res.confidence.map((c, b) => (c !== null && c < 0.35 ? b : -1)).filter((b) => b >= 0);
+    pendingDtxShift = null;
+    await saveDtxSong((s) => {
+      if (!s.dtxAudio) return;
+      s.dtxAudio = {
+        ...s.dtxAudio,
+        barTimes: res.barTimes,
+        shiftMs: 0,
+        align: { overall: res.overall, method: res.method, uncertain, at: Date.now() },
+      };
+    });
+  } catch (err) {
+    aligning = null;
+    if (err.name !== 'AbortError') {
+      console.error(err);
+      alert(`Auto-align failed:\n${err.message}`);
+    }
+    buildSyncSection();
+  }
+}
+
+let pendingDtxShift = null;
+let dtxShiftTimer = null;
+
+function dtxShiftValue() {
+  return pendingDtxShift ?? currentDtxAudio()?.shiftMs ?? 0;
+}
+
+// The value updates per click; the chart reloads after the last one.
+function setDtxShift(v) {
+  pendingDtxShift = v;
+  refreshSteppers('dtxCoarse');
+  refreshSteppers('dtxFine');
+  clearTimeout(dtxShiftTimer);
+  dtxShiftTimer = setTimeout(() => {
+    const shiftMs = pendingDtxShift;
+    saveDtxSong((s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs }; })
+      .then(() => { if (pendingDtxShift === shiftMs) pendingDtxShift = null; });
+  }, 500);
+}
+
+async function enableYouTubeBacking(videoIdOrUrl) {
+  if (!isDtxSong()) return;
+  const videoId = parseYouTubeId(videoIdOrUrl);
+  if (!videoId) {
+    alert('That doesn’t look like a YouTube link or video id.');
+    return;
+  }
+  if (currentDtxAudio()) {
+    alert('This song has an attached audio file, which plays instead of YouTube. Remove it first to use YouTube backing.');
+    return;
+  }
+  const prev = current.song.ytBacking;
+  const ytb = { videoId, offsetMs: prev?.videoId === videoId ? prev.offsetMs || 0 : 0, enabled: true };
+  startYouTubeBacking(ytb);
+  updatePlayerAudioUI();
+  await saveDtxSong((s) => { s.ytBacking = ytb; }, { reload: false });
+}
+
+async function disableYouTubeBacking() {
+  if (!isDtxSong()) return;
+  const offsetMs = ytBacking.active ? ytBacking.offsetMs : current.song.ytBacking?.offsetMs || 0;
+  stopYouTubeBacking();
+  updatePlayerAudioUI();
+  if (!current.song.ytBacking) return;
+  await saveDtxSong((s) => { if (s.ytBacking) s.ytBacking = { ...s.ytBacking, offsetMs, enabled: false }; }, { reload: false });
+}
+
+// Applies at once; saved shortly after the last change.
+let ytOffsetTimer = null;
+function setYouTubeOffset(ms) {
+  if (!ytBacking.active || !isDtxSong()) return;
+  const offsetMs = Math.max(-600000, Math.min(600000, Math.round(ms)));
+  ytBacking.setOffsetMs(offsetMs);
+  refreshSteppers('ytCoarse');
+  refreshSteppers('ytFine');
+  updatePlayerAudioUI();
+  const videoId = ytBacking.videoId;
+  clearTimeout(ytOffsetTimer);
+  ytOffsetTimer = setTimeout(() => {
+    ytOffsetTimer = null;
+    saveDtxSong((s) => { s.ytBacking = { ...(s.ytBacking || {}), videoId, offsetMs, enabled: true }; }, { reload: false });
+  }, 500);
+}
+
+// Locks the video's current time onto the chart's playhead: pause both at
+// the same beat (e.g. beat 1 of the first measure), then tap.
+function syncYouTubeBeat1() {
+  const ytTime = ytBacking.getCurrentTime();
+  if (!player || ytTime == null) {
+    alert('The YouTube video isn’t ready yet.');
+    return;
+  }
+  if (player.countingIn) return;
+  setYouTubeOffset((ytTime - player.time) * 1000);
+}
+
+$('noaudio-yt').onclick = () => { const id = ytCandidate(); if (id) enableYouTubeBacking(id); else promptYouTube(); };
+$('noaudio-attach').onclick = () => attachDtxAudio();
+$('noaudio-close').onclick = () => { noAudioDismissed = current?.song.id ?? null; updatePlayerAudioUI(); };
+$('yt-sync').onclick = () => syncYouTubeBeat1();
+$('yt-attach').onclick = () => attachDtxAudio();
+$('yt-err-attach').onclick = () => attachDtxAudio();
+$('yt-close').onclick = () => disableYouTubeBacking();
+for (const b of document.querySelectorAll('#player-yt-dock [data-nudge]')) {
+  b.onclick = () => setYouTubeOffset(ytBacking.offsetMs + Number(b.dataset.nudge));
+}
+
 // ---- drum separation (separate.js) ----
 
 function stemPaths(sync) {
@@ -3082,7 +3444,11 @@ function alignStatusText(sync) {
   if (!a) return 'Not aligned yet. Auto-align times every measure to the recording.';
   const pct = Math.round(a.overall * 100);
   let text = `${a.method === 'constant' ? 'Steady tempo' : 'Follows the recording’s tempo'} · ${pct}% confident.`;
-  if (a.overall < 0.5) text += ' This may be wrong: while it plays, press P at a few downbeats to pin them, which re-aligns.';
+  if (a.overall < 0.5) {
+    text += currentSync()
+      ? ' This may be wrong: while it plays, press P at a few downbeats to pin them, which re-aligns.'
+      : ' This may be wrong: check it while it plays, and Reset if it drifts.';
+  }
   else if (a.uncertain?.length) text += ` Uncertain: measure${a.uncertain.length > 1 ? 's' : ''} ${measureList(a.uncertain)}.`;
   if (sync.pins?.length) text += ` ${sync.pins.length} pinned.`;
   return text;
@@ -3090,7 +3456,7 @@ function alignStatusText(sync) {
 
 function updateAlignStatus() {
   const node = document.getElementById('sync-align-status');
-  const sync = currentSync();
+  const sync = currentSync() || currentDtxAudio();
   if (node && sync) node.textContent = alignStatusText(sync);
 }
 
@@ -3100,10 +3466,14 @@ function buildSyncSection() {
   if (!wrap) return;
   wrap.replaceChildren();
   const sync = currentSync();
+  if (!sync && isDtxSong()) {
+    buildDtxAudioSection(wrap);
+    return;
+  }
   if (!sync) {
     const p = document.createElement('p');
     p.className = 'panel-note';
-    p.textContent = 'For charts imported from Guitar Pro files: open one to attach a recording of the song and time the chart to it.';
+    p.textContent = 'Open a chart to attach a recording of the song, or play it along with a YouTube video.';
     wrap.append(p);
     return;
   }
@@ -3205,6 +3575,113 @@ function buildSyncSection() {
     wrap.append(sepStatus);
     if (!modelState) refreshModels();
   }
+}
+
+// Audio & backing track of a chart-only DTX song: an attached recording
+// (timed by shift / Auto-align) or a synced YouTube video.
+function buildDtxAudioSection(wrap) {
+  const audio = currentDtxAudio();
+  const row = (text, ...nodes) => {
+    const r = document.createElement('span');
+    r.className = 'display-row';
+    r.append(text, ...nodes);
+    wrap.append(r);
+    return r;
+  };
+  const button = (text, onclick, title = '') => {
+    const b = document.createElement('button');
+    b.className = 'btn small';
+    b.textContent = text;
+    b.title = title;
+    b.onclick = onclick;
+    return b;
+  };
+  const heading = (text) => {
+    const h = document.createElement('span');
+    h.className = 'sync-subhead';
+    h.textContent = text;
+    wrap.append(h);
+  };
+  const note = (text) => {
+    const p = document.createElement('p');
+    p.className = 'panel-note';
+    p.textContent = text;
+    wrap.append(p);
+  };
+
+  heading('Local audio file');
+  const name = document.createElement('span');
+  name.className = 'sync-file';
+  name.textContent = audio ? `${audio.name} (${fmtTime(audio.duration)})` : 'None';
+  name.title = audio?.name || '';
+  const actions = document.createElement('span');
+  actions.append(button(audio ? 'Replace…' : 'Attach…', attachDtxAudio,
+    'Pick an audio file of this song (OGG, MP3, WAV, M4A…). It plays as the backing track, stored with the song in this browser; the chart file is left as it is.'));
+  if (audio) actions.append(button('Remove', removeDtxAudio));
+  row(name, actions).classList.add('sync-recording');
+
+  if (audio) {
+    const coarse = makeStepper('dtxCoarse');
+    coarse.el.title = 'Move the chart against the recording: positive = notes later. 100 ms steps.';
+    row('Shift chart', coarse.el);
+    const fine = makeStepper('dtxFine');
+    fine.el.title = 'Fine shift, 5 ms steps.';
+    row('Fine shift', fine.el);
+
+    const running = aligning && aligning.songId === current.song.id;
+    const alignActions = document.createElement('span');
+    if (running) {
+      alignActions.append(button('Cancel', () => aligning?.controller.abort()));
+    } else {
+      alignActions.append(button(audio.align ? 'Re-align' : 'Auto-align', () => autoAlignDtx(),
+        'Find where every measure falls in the recording, following its tempo changes.'));
+      if (audio.barTimes || audio.shiftMs) {
+        alignActions.append(button('Reset', resetDtxTiming, 'Back to the chart’s own tempo (clears the alignment and shift).'));
+      }
+    }
+    row('Timing', alignActions).classList.add('sync-recording');
+    const status = document.createElement('span');
+    status.id = 'sync-align-status';
+    status.className = 'sync-status';
+    status.textContent = alignStatusText(audio);
+    wrap.append(status);
+  }
+
+  heading('YouTube backing');
+  const yb = current.song.ytBacking;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'sync-yt-input';
+  input.placeholder = 'YouTube link or video id';
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.value = yb?.videoId || current.song.catalog?.youtube || '';
+  input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); enableYouTubeBacking(input.value); } };
+  const ytActions = document.createElement('span');
+  if (ytBacking.active) {
+    ytActions.append(button('Disable', disableYouTubeBacking, 'Stop and close the YouTube video.'));
+  } else {
+    const b = button('Enable', () => enableYouTubeBacking(input.value), 'Play this video in sync with the chart.');
+    b.disabled = !!audio;
+    if (audio) b.title = 'The attached audio file plays instead. Remove it to use YouTube.';
+    ytActions.append(b);
+  }
+  row(input, ytActions).classList.add('sync-recording');
+
+  if (ytBacking.active) {
+    const coarse = makeStepper('ytCoarse');
+    coarse.el.title = 'Video time of the chart’s start: positive = the video runs ahead. 100 ms steps.';
+    row('Offset', coarse.el);
+    const fine = makeStepper('ytFine');
+    fine.el.title = 'Fine offset, 10 ms steps.';
+    row('Fine offset', fine.el);
+    const syncActions = document.createElement('span');
+    syncActions.append(button('Sync here', syncYouTubeBeat1,
+      'Lock the video’s current time onto the chart’s playhead: pause both at the same beat (e.g. the first downbeat), then press.'));
+    row('Align', syncActions).classList.add('sync-recording');
+    if (ytError) note(`⚠ ${ytError.message}`);
+  }
+  note('YouTube needs a connection and only offers 0.25x steps of play speed. A local audio file plays offline, follows any play speed exactly (pitch kept), and can be auto-aligned.');
 }
 
 // ---- foot edits (Guitar Pro charts) ----

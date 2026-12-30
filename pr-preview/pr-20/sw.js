@@ -19,6 +19,7 @@ const SHELL = [
   './css/style.css',
   './js/main.js',
   './js/player.js',
+  './js/ytback.js',
   './js/audio.js',
   './js/xa.js',
   './js/dtx.js',
