@@ -414,15 +414,45 @@
     gap: var(--sp-2);
     min-width: 0;
   }
-  .cat-badge { font-size: var(--fs-xs); color: var(--ok); white-space: nowrap; }
-  .cat-prog {
-    min-width: 0;
-    font-size: var(--fs-xs);
-    color: var(--accent);
-    font-variant-numeric: tabular-nums;
+  /* Download-in-progress: the button itself is the progress bar. */
+  .cat-cancel-btn {
+    min-width: 72px;
+    position: relative;
     overflow: hidden;
-    text-overflow: ellipsis;
+  }
+  .cat-cancel-btn.is-running {
+    background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 24%, transparent) var(--pct, 0%), transparent var(--pct, 0%)), var(--surface-2);
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+    color: var(--text);
+  }
+  .cat-cancel-btn:hover,
+  .cat-cancel-btn:focus-visible {
+    border-color: color-mix(in srgb, var(--danger) 55%, var(--border-strong));
+    color: var(--danger);
+  }
+  /* Read-only state chips shaped like the Download button. */
+  .cat-in-lib,
+  .cat-state-btn.is-queued {
+    pointer-events: none;
+    cursor: default;
     white-space: nowrap;
+  }
+  .cat-in-lib {
+    background: color-mix(in srgb, var(--ok) 12%, var(--surface-1));
+    border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--border));
+    color: var(--ok);
+  }
+  .cat-state-btn.is-queued {
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    color: var(--text-2);
+  }
+  [data-style="modern"] #screen-catalog :is(.cat-in-lib, .cat-state-btn.is-queued) { border-radius: 10px; }
+  [data-style="arcade"] #screen-catalog :is(.cat-in-lib, .cat-state-btn.is-queued, .cat-cancel-btn) {
+    border-radius: 3px;
+    font-family: var(--arc-num, var(--font-display));
+    font-weight: 700;
+    letter-spacing: 0.06em;
   }
   .cat-err {
     min-width: 0;

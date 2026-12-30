@@ -5805,10 +5805,21 @@ function catCard(e) {
   }
   const foot = document.createElement('div');
   foot.className = 'cat-foot';
-  const chips = LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null);
+  let chips = LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null);
+  let omitted = [];
+  if (chips.length > 4) {
+    // Cap at 4: drop the easiest chart(s), keep canonical BSC → … → DTX order.
+    const lvOf = ([k]) => normLevel(Number(e.levels[k]));
+    omitted = [...chips].sort((a, b) => lvOf(a) - lvOf(b)).slice(0, chips.length - 4);
+    chips = chips.filter((c) => !omitted.includes(c));
+  }
   if (chips.length) {
     const lv = document.createElement('div');
     lv.className = 'cat-levels';
+    if (omitted.length) {
+      const also = omitted.map(([k, label]) => `${label} ${normLevel(Number(e.levels[k])).toFixed(2)}`).join(', ');
+      lv.title = `Also has ${also} — select song to see all ${chips.length + omitted.length} charts`;
+    }
     for (const [k, label] of chips) {
       const val = normLevel(Number(e.levels[k])).toFixed(2);
       const chip = document.createElement('span');
@@ -5855,7 +5866,10 @@ function paintCardActs(c) {
   const archBusy = !inLib && !st && catBusyEntry(e); // a sibling's download covers this song's archive
   const sig = [inLib, st, archBusy, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
   if (sig === c.sig) {
-    if (c.prog && st === 'running') c.prog.textContent = dlProgressText(it.phase ? it : null);
+    if (c.prog && st === 'running') {
+      c.prog.style.setProperty('--pct', `${itemPercent(it)}%`);
+      c.prog.title = `${dlProgressText(it.phase ? it : null)} — click to cancel`;
+    }
     return;
   }
   c.sig = sig;
@@ -5878,21 +5892,25 @@ function paintCardActs(c) {
   const push = document.createElement('span');
   push.className = 'cat-push';
   if (st === 'queued' || st === 'running') {
-    const prog = document.createElement('span');
-    prog.className = 'cat-prog';
-    prog.textContent = st === 'queued' ? 'Queued' : dlProgressText(it.phase ? it : null);
-    if (st === 'running') c.prog = prog;
-    push.append(prog, smallBtn('Cancel', () => catQueue.cancelItem(e.uid)));
+    const b = smallBtn(st === 'queued' ? 'Queued' : 'Cancel', () => catQueue.cancelItem(e.uid), {
+      cls: 'cat-cancel-btn' + (st === 'running' ? ' is-running' : ''),
+      title: st === 'queued' ? 'Queued — click to cancel' : `${dlProgressText(it.phase ? it : null)} — click to cancel`,
+    });
+    if (st === 'running') {
+      b.style.setProperty('--pct', `${itemPercent(it)}%`);
+      c.prog = b;
+    }
+    push.append(b);
   } else if (archBusy) {
-    const prog = document.createElement('span');
-    prog.className = 'cat-prog';
-    prog.textContent = 'Queued';
-    prog.title = 'Its packed ZIP is already being downloaded for another song';
-    push.append(prog);
+    const q = document.createElement('span');
+    q.className = 'btn small cat-state-btn is-queued';
+    q.textContent = 'Queued';
+    q.title = 'Its packed ZIP is already being downloaded for another song';
+    push.append(q);
   } else if (inLib) {
     const badge = document.createElement('span');
-    badge.className = 'cat-badge';
-    badge.textContent = 'In library ✓';
+    badge.className = 'btn small cat-badge cat-in-lib';
+    badge.textContent = '✓ In library';
     push.append(badge);
   } else if (st === 'error') {
     const err = document.createElement('span');
