@@ -5946,6 +5946,7 @@ function repaintCard(uid) {
 
 let selectedCatUid = null;     // song in the Arcade monitor (≠ catSel batch checkboxes)
 let catShowcaseSig = null;     // last rendered monitor state (skips per-frame rebuilds)
+let selectedCatTier = null;    // difficulty shown in the monitor's GRAPH (null = hardest)
 let catFilteredSetSrc = null;
 let catFilteredSet = new Set();
 const catArcadeOn = () => settings.aesthetic === 'arcade' && catView !== 'packs';
@@ -5980,13 +5981,8 @@ function paintCatalogArcadeShowcase() {
   const busyText = !busy ? '' : running ? (it.phase ? dlProgressText(it) : 'CONNECTING…') : 'QUEUED';
   const previewing = !!entry && previewUid === entry.uid;
   const sig = entry ? [entry.uid, installed, busy, st, previewing, previewMode, previewFailed.has(entry.uid),
-    hasMenuPreimage(), catPackFilter].join('|') : '';
-  if (sig === catShowcaseSig && box.childElementCount) {
-    // Only the download progress moved: update the label in place.
-    const lbl = busy && box.querySelector('.arcade-cat-download.is-busy .btn-label');
-    if (lbl && lbl.textContent !== busyText) lbl.textContent = busyText;
-    return;
-  }
+    hasMenuPreimage(), catPackFilter, selectedCatTier].join('|') : '';
+  if (sig === catShowcaseSig && box.childElementCount) return;
   catShowcaseSig = sig;
   const pk = entry && packKeyOf(entry);
   const pack = pk && catPacks.get(pk.id);
@@ -5997,6 +5993,8 @@ function paintCatalogArcadeShowcase() {
     canPreview: entry && previewFailed.has(entry.uid) ? false : undefined,
     hasPreimageSkin: hasMenuPreimage(),
     fmtSize, safeUrl,
+    selectedTier: selectedCatTier,
+    onSelectTier: (k) => { selectedCatTier = k; paintCatalogArcadeShowcase(); },
     // Callbacks act on the real entry (the monitor gets an enriched copy).
     onPreview: () => toggleCatPreview(entry),
     onDownload: () => enqueueCatalog([entry]),
@@ -6032,6 +6030,20 @@ function arcadeCatalogKey(e) {
     const step = e.key === 'ArrowDown' ? 1 : -1;
     const j = i < 0 ? 0 : Math.max(0, Math.min(uids.length - 1, i + step));
     selectCatEntry(uids[j], { reveal: true });
+    return true;
+  }
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    // Step through the monitor's difficulties (hardest-first, as in .arc-deck).
+    const box = $('cat-arcade-showcase');
+    const tiers = [...box.querySelectorAll('.arc-deck .arc-tile[data-tier]')].map((n) => n.dataset.tier);
+    if (!tiers.length) return false;
+    const i = tiers.indexOf(box.dataset.tier);
+    const step = e.key === 'ArrowRight' ? 1 : -1;
+    const j = i < 0 ? 0 : Math.max(0, Math.min(tiers.length - 1, i + step));
+    if (tiers[j] !== box.dataset.tier) {
+      selectedCatTier = tiers[j];
+      paintCatalogArcadeShowcase();
+    }
     return true;
   }
   if (e.key === 'Enter') {

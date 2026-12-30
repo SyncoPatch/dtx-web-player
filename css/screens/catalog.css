@@ -1340,12 +1340,91 @@
     text-align: center;
   }
 
-  /* Catalog deck: same flat glass rows as the library. Tiles are read-outs,
-     not radios: no hover change, the hardest carries the gold frame. */
-  [data-style="arcade"] #cat-arcade-showcase .arc-tile { cursor: default; }
-  [data-style="arcade"] #cat-arcade-showcase .arc-tile:not(.is-active):hover {
-    border-color: var(--border);
+  /* Catalog deck: same flat glass radios as the library; the selected tier
+     drives the GRAPH (default: hardest). */
+  [data-style="arcade"] #cat-arcade-showcase .arc-tile { cursor: pointer; }
+
+  /* Below the deck: quality breakdown + quiet meta rows. */
+  [data-style="arcade"] .arc-cat-info {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+  [data-style="arcade"] :is(.arc-q-grid, .arc-meta-grid) {
+    display: grid;
+    gap: 6px 14px;
+    min-width: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 3px;
     background: var(--surface-1);
+    -webkit-backdrop-filter: var(--arc-blur);
+    backdrop-filter: var(--arc-blur);
+  }
+  [data-style="arcade"] .arc-q-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  [data-style="arcade"] .arc-q-row {
+    display: grid;
+    grid-template-columns: 64px minmax(0, 1fr) 2.5ch;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  [data-style="arcade"] :is(.arc-q-label, .arc-meta-key) {
+    font-family: var(--arc-num, var(--font-display));
+    font-size: var(--fs-2xs);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--text-3);
+  }
+  [data-style="arcade"] .arc-q-track {
+    position: relative;
+    height: 4px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    overflow: hidden;
+  }
+  [data-style="arcade"] .arc-q-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    border-radius: inherit;
+    background: var(--accent);
+  }
+  [data-style="arcade"] .arc-q-val {
+    font-family: var(--arc-num, var(--font-display));
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    color: var(--text-2);
+  }
+  [data-style="arcade"] .arc-meta-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); align-items: start; }
+  [data-style="arcade"] .arc-meta-item {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+  [data-style="arcade"] .arc-meta-item.is-note { grid-column: 1 / -1; }
+  [data-style="arcade"] .arc-meta-val {
+    min-width: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  [data-style="arcade"] .arc-meta-item.is-note .arc-meta-val {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+  }
+  [data-style="arcade"] .arc-cat-yt {
+    justify-self: start;
+    align-self: end;
+    border-radius: 3px;
+    font-family: var(--arc-num, var(--font-display));
+    font-weight: 700;
+    letter-spacing: 0.06em;
   }
   .arcade-diff-deck.is-empty { display: flex; justify-content: center; }
   .arcade-diff-none {
