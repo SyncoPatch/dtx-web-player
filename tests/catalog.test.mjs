@@ -762,6 +762,22 @@ test('applySearchIndex fills missing album / artist / genre without overwriting'
   assert.equal(applySearchIndex(entries, null), entries); // no index: no-op
 });
 
+test('applySearchIndex matches community: entry uids against bare search-index keys', () => {
+  const entries = parseJsonCatalog({ songs: [
+    { id: 'furukon:1AbC', title: 'T' },
+    { id: 'other:9', title: 'U' },
+  ] }, src('community')).entries;
+  assert.equal(entries[0].uid, 'community:furukon:1AbC');
+  applySearchIndex(entries, { songs: {
+    'furukon:1AbC': { ab: 'Alb', ar: 'Art', gn: 'Gen', pv: 'https://x/p.m4a' },
+    'community:other:9': { ab: 'Exact' }, // exact uid key still wins
+  } });
+  const [a, b] = entries;
+  assert.deepEqual([a.album, a.artist, a.genre, a.artistInferred, a.itunesPreviewUrl, a.previewUrl],
+    ['Alb', 'Art', 'Gen', true, 'https://x/p.m4a', 'https://x/p.m4a']);
+  assert.equal(b.album, 'Exact');
+});
+
 test('catalog entries keep the album from JSON sources', () => {
   const [e] = parseJsonCatalog({ songs: [{ title: 'T', album: '  Strobo ' }] }, src('j')).entries;
   assert.equal(e.album, 'Strobo');

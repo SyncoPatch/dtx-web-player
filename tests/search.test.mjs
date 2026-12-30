@@ -54,6 +54,17 @@ test('Japanese: 怪獣の花唄 by kanji, kana, romaji, initials, typo and album
   assert.equal(score('kaiju', 'kaiju xylophone'), 0, 'AND semantics: every term must match');
 });
 
+test('search-index song records match community: uids by their bare key', () => {
+  const eng = createSearchEngine({ searchIndex: { songs: {
+    'furukon:1AbC': { ab: 'strobo', al: ['Kaijuu no Hanauta'], ar: 'Vaundy' },
+  } } });
+  const item = { uid: 'community:furukon:1AbC', title: '怪獣の花唄', artist: '' };
+  for (const q of ['strobo', 'kaijuu no hanauta', 'vaundy']) {
+    assert.ok(eng.scoreEntry(item, eng.parseQuery(q)).score > 0, `should match "${q}"`);
+  }
+  assert.equal(eng.scoreEntry({ uid: 'community:nope', title: 'x' }, eng.parseQuery('strobo')).score, 0);
+});
+
 test('Japanese: 残酷な天使のテーゼ by romaji, long-vowel folding, alias and acronym', () => {
   assertHits('eva', ['zankoku', 'teeze', 'teze', 'zntnt', "cruel angel's thesis", 'cruel angels thesis', 'cat', 'eva', 'テーゼ']);
   // runtime reading without enrichment: 残酷 → zankoku, 天使 → tenshi

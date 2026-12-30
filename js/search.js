@@ -262,6 +262,10 @@ export function createSearchEngine({ aliases = null, cjkReadings = null, searchI
     siSongs = new Map(Object.entries(data?.songs || {}));
   }
 
+  // search-index.json keys community.json songs by bare id ('furukon:1AbC'); catalog entry
+  // uids carry the source prefix ('community:furukon:1AbC').
+  const siLookup = (uid) => siSongs.get(uid) ?? siSongs.get(uid.replace(/^community:/, '')) ?? null;
+
   function setSearchIndex(data) {
     searchIndex = data || null;
     if (searchIndex) indexSearch(searchIndex); else { siArtists = null; siSongs = null; }
@@ -442,7 +446,7 @@ export function createSearchEngine({ aliases = null, cjkReadings = null, searchI
 
     const W = BUCKET_WEIGHTS;
     const b = new Builder();
-    const si = kind !== 'library' && siSongs && item.uid != null ? siSongs.get(String(item.uid)) ?? null : null;
+    const si = kind !== 'library' && siSongs && item.uid != null ? siLookup(String(item.uid)) : null;
 
     const title = str(item.title);
     const visArtist = str(item.artist);
