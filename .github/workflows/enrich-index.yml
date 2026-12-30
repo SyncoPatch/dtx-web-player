@@ -1,12 +1,13 @@
 name: Enrich community index
 
-# Daily background pass over the published catalog: more MusicBrainz / iTunes
+# Background pass every 4 hours over the published catalog: more MusicBrainz / iTunes
 # lookups (artist aliases, albums, genres, iTunes previews) than the twice-weekly
-# catalog sync has budget for. Publishes only search-index.json + enrich-cache.json;
+# catalog sync has budget for. Publishes only search-index.json + enrich-cache.json
+# (and only when they changed, so idle runs don't grow gh-pages history);
 # community.json itself is left to sync-catalog.yml.
 on:
   schedule:
-    - cron: '0 9 * * *' # daily 09:00 UTC
+    - cron: '30 1,5,9,13,17,21 * * *' # every 4 hours (6x/day), 90 min after rate-index.yml
   workflow_dispatch:
     inputs:
       max_lookups:
@@ -44,6 +45,11 @@ jobs:
           curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/enrich-cache.json -o build-enrich/enrich-cache.json \
             || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json -o build-enrich/enrich-cache.json \
             || rm -f build-enrich/enrich-cache.json
+          # Snapshots for the idle-run check, kept outside build-enrich/.
+          curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/search-index.json -o prev-search-index.json \
+            || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/search-index.json -o prev-search-index.json \
+            || rm -f prev-search-index.json
+          if [ -f build-enrich/enrich-cache.json ]; then cp build-enrich/enrich-cache.json prev-enrich-cache.json; fi
           # Optional: .dtx-harvested #ARTIST / #GENRE from rate-index.yml. Kept
           # outside build-enrich/ so it is never republished by this workflow.
           curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/quality.json -o quality.json \
@@ -69,6 +75,7 @@ jobs:
           python3 tools/catalog-sync/enrich.py "$@"
 
       - name: Validate the search index
+        id: validate
         run: |
           python3 - <<'EOF'
           import json, os
@@ -82,18 +89,33 @@ jobs:
           print(f"search index OK: {len(data['songs'])} songs, {len(data['artists'])} artists, "
                 f"{os.path.getsize(path)} bytes; cache {len(cache.get('artists', {}))} artists / "
                 f"{len(cache.get('tracks', {}))} tracks")
+          # Idle-run check: songs + artists (generatedAt ignored) and the cache.
+          def load(f):
+              try:
+                  return json.load(open(f, encoding='utf-8'))
+              except (OSError, ValueError):
+                  return None
+          prev = load('prev-search-index.json')
+          prev_cache = load('prev-enrich-cache.json')
+          changed = (not isinstance(prev, dict)
+                     or prev.get('songs') != data['songs']
+                     or prev.get('artists') != data['artists']
+                     or prev_cache != cache)
+          print('search index changed: publishing' if changed else 'search index unchanged: skipping publish')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f"changed={'true' if changed else 'false'}\n")
           EOF
 
       # Only the two enrichment files: keep_files leaves community.json untouched.
       - name: Check the publish directory
         run: |
-          rm -f community.json quality.json
+          rm -f community.json quality.json prev-search-index.json prev-enrich-cache.json
           ls -la build-enrich
           test "$(ls build-enrich | sort | tr '\n' ' ')" = "enrich-cache.json search-index.json "
 
       - name: Publish to SyncoPatch/dtx-index
         id: publish_index
-        if: env.HAS_INDEX_KEY == 'true'
+        if: env.HAS_INDEX_KEY == 'true' && steps.validate.outputs.changed == 'true'
         continue-on-error: true
         uses: peaceiris/actions-gh-pages@v4
         with:
@@ -104,13 +126,13 @@ jobs:
           keep_files: true
 
       - name: Retry after a dtx-index push race
-        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure' && steps.validate.outputs.changed == 'true'
         run: |
           rm -f /tmp/ssh-auth.sock
           sleep 20
 
       - name: Publish to SyncoPatch/dtx-index (retry)
-        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure' && steps.validate.outputs.changed == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           deploy_key: ${{ secrets.CATALOG_DEPLOY_KEY }}
@@ -122,7 +144,7 @@ jobs:
       # Fallback for forks / before the deploy key exists: this repo's gh-pages/catalog.
       - name: Publish to gh-pages
         id: publish
-        if: env.HAS_INDEX_KEY != 'true'
+        if: env.HAS_INDEX_KEY != 'true' && steps.validate.outputs.changed == 'true'
         continue-on-error: true
         uses: peaceiris/actions-gh-pages@v4
         with:
@@ -135,11 +157,11 @@ jobs:
       # A preview update can push to gh-pages at the same moment; the push is
       # then rejected. Wait and publish again (it re-fetches gh-pages).
       - name: Retry after a gh-pages push race
-        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure' && steps.validate.outputs.changed == 'true'
         run: sleep 20
 
       - name: Publish to gh-pages (retry)
-        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure' && steps.validate.outputs.changed == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}

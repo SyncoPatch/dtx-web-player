@@ -1,18 +1,20 @@
 name: Rate community index
 
-# Daily offline chart quality pass (docs/AUDIO_CONTRACT.md §9): inspects a
+# Offline chart quality pass every 3 hours (docs/AUDIO_CONTRACT.md §9): inspects a
 # bounded batch of uncached packages, scores the hardest chart against its BGM,
 # and harvests .dtx header metadata. Publishes only quality.json +
-# quality-cache.json; community.json is left to sync-catalog.yml.
+# quality-cache.json (and only when they changed, so idle runs once the catalog
+# is fully rated don't grow gh-pages history); community.json is left to
+# sync-catalog.yml.
 on:
   schedule:
-    - cron: '0 12 * * *' # daily 12:00 UTC
+    - cron: '0 */3 * * *' # every 3 hours (8x/day)
   workflow_dispatch:
     inputs:
       max_charts:
         description: 'Uncached charts to inspect this run (0 = rebuild quality.json from cache only)'
         required: false
-        default: '80'
+        default: '150'
 
 permissions:
   contents: write
@@ -62,11 +64,16 @@ jobs:
           curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/quality-cache.json -o build-quality/quality-cache.json \
             || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/quality-cache.json -o build-quality/quality-cache.json \
             || rm -f build-quality/quality-cache.json
+          # Snapshots for the idle-run check, kept outside build-quality/.
+          curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/quality.json -o prev-quality.json \
+            || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/quality.json -o prev-quality.json \
+            || rm -f prev-quality.json
+          if [ -f build-quality/quality-cache.json ]; then cp build-quality/quality-cache.json prev-quality-cache.json; fi
 
       - name: Rate charts
         env:
           GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
-          MAX_CHARTS: ${{ github.event_name == 'workflow_dispatch' && inputs.max_charts || '80' }}
+          MAX_CHARTS: ${{ github.event_name == 'workflow_dispatch' && inputs.max_charts || '150' }}
         run: |
           case "$MAX_CHARTS" in ''|*[!0-9]*) echo "max_charts must be a whole number: $MAX_CHARTS"; exit 1;; esac
           node tools/catalog-sync/rate.mjs \
@@ -76,6 +83,7 @@ jobs:
             --max-charts "$MAX_CHARTS"
 
       - name: Validate the quality index
+        id: validate
         run: |
           node -e '
             const fs = require("fs");
@@ -88,18 +96,28 @@ jobs:
             if (!isObj(c.entries)) throw new Error("quality-cache.json needs an entries object");
             const size = fs.statSync("build-quality/quality.json").size;
             console.log(`quality index OK: ${Object.keys(q.ratings).length} ratings, ${Object.keys(q.meta).length} meta, ${size} bytes; cache ${Object.keys(c.entries).length} entries`);
+            // Idle-run check: ratings + meta (generatedAt ignored) and the cache.
+            const load = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return null; } };
+            const pq = load("prev-quality.json");
+            const pc = load("prev-quality-cache.json");
+            const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+            const changed = !pq || !isObj(pq.ratings) || !isObj(pq.meta)
+              || !same(q.ratings, pq.ratings) || !same(q.meta, pq.meta)
+              || !pc || !same(c, pc);
+            console.log(changed ? "quality index changed: publishing" : "quality index unchanged: skipping publish");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `changed=${changed}\n`);
           '
 
       # Only the two quality files: keep_files leaves everything else untouched.
       - name: Check the publish directory
         run: |
-          rm -f community.json
+          rm -f community.json prev-quality.json prev-quality-cache.json
           ls -la build-quality
           test "$(ls build-quality | sort | tr '\n' ' ')" = "quality-cache.json quality.json "
 
       - name: Publish to SyncoPatch/dtx-index
         id: publish_index
-        if: env.HAS_INDEX_KEY == 'true'
+        if: env.HAS_INDEX_KEY == 'true' && steps.validate.outputs.changed == 'true'
         continue-on-error: true
         uses: peaceiris/actions-gh-pages@v4
         with:
@@ -110,13 +128,13 @@ jobs:
           keep_files: true
 
       - name: Retry after a dtx-index push race
-        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure' && steps.validate.outputs.changed == 'true'
         run: |
           rm -f /tmp/ssh-auth.sock
           sleep 20
 
       - name: Publish to SyncoPatch/dtx-index (retry)
-        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure' && steps.validate.outputs.changed == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           deploy_key: ${{ secrets.CATALOG_DEPLOY_KEY }}
@@ -128,7 +146,7 @@ jobs:
       # Fallback for forks / before the deploy key exists: this repo's gh-pages/catalog.
       - name: Publish to gh-pages
         id: publish
-        if: env.HAS_INDEX_KEY != 'true'
+        if: env.HAS_INDEX_KEY != 'true' && steps.validate.outputs.changed == 'true'
         continue-on-error: true
         uses: peaceiris/actions-gh-pages@v4
         with:
@@ -141,11 +159,11 @@ jobs:
       # A preview update can push to gh-pages at the same moment; the push is
       # then rejected. Wait and publish again (it re-fetches gh-pages).
       - name: Retry after a gh-pages push race
-        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure' && steps.validate.outputs.changed == 'true'
         run: sleep 20
 
       - name: Publish to gh-pages (retry)
-        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure' && steps.validate.outputs.changed == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
