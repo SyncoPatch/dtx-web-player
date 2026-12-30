@@ -3,6 +3,16 @@ name: Deploy to GitHub Pages
 on:
   push:
     branches: [main]
+    # Catalog tooling / tests / docs don't change the shipped app. The catalog
+    # itself is published by sync-catalog.yml (to SyncoPatch/dtx-index when set up).
+    paths-ignore:
+      - 'tools/**'
+      - 'tests/**'
+      - 'docs/**'
+      - 'README.md'
+      - '.github/workflows/sync-catalog.yml'
+      - '.github/workflows/enrich-index.yml'
+      - '.github/workflows/deploy-relay.yml'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +37,8 @@ jobs:
         env:
           GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
           CATALOG_RELAY_URL: ${{ secrets.CATALOG_RELAY_URL }}
+          CATALOG_BASE_URL: ${{ vars.CATALOG_BASE_URL }}
+          HAS_INDEX_KEY: ${{ secrets.CATALOG_DEPLOY_KEY != '' }}
         run: |
           python3 - <<'EOF'
           import json, os
@@ -35,6 +47,13 @@ jobs:
               cfg["gdriveApiKey"] = os.environ["GDRIVE_API_KEY"]
           if os.environ.get("CATALOG_RELAY_URL"):
               cfg["relayUrl"] = os.environ["CATALOG_RELAY_URL"]
+          # Where the app fetches community.json / search-index.json. Omitted =
+          # the app's own ./catalog (gh-pages/catalog fallback publish).
+          base = os.environ.get("CATALOG_BASE_URL", "").strip()
+          if base:
+              cfg["catalogBaseUrl"] = base.rstrip("/")
+          elif os.environ.get("HAS_INDEX_KEY") == "true":
+              cfg["catalogBaseUrl"] = "https://syncopatch.github.io/dtx-index"
           if cfg:
               open("catalog-config.json", "w", encoding="utf-8").write(json.dumps(cfg))
           EOF

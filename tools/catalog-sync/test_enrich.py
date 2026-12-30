@@ -283,6 +283,147 @@ class TestITunes(unittest.TestCase):
         self.assertFalse(tm('Hikaru Nara', 'Hikaru'))
 
 
+class TestCleanAndVariants(unittest.TestCase):
+    def test_clean_title(self):
+        cases = [
+            ('Idol (Full Version)', 'Idol'), ('01 Gurenge', 'Gurenge'), ('3. Song Name', 'Song Name'),
+            ('12) Track', 'Track'), ('Hikaru Nara (TV Size)', 'Hikaru Nara'), ('Song (Full Ver.)', 'Song'),
+            ('Song (Short Ver.)', 'Song'), ('Song (Game Size)', 'Song'), ('Song (Original)', 'Song'),
+            ('Song (DTXMania)', 'Song'), ('Song (Drum Chart)', 'Song'), ('Song [EXT]', 'Song'), ('Song [MAS] [BSC]', 'Song'),
+            ('紅蓮華【Full】', '紅蓮華'), ('曲【DTXMania】', '曲'), ('Song ~Full Ver.~', 'Song'),
+            ('残酷な天使のテーゼ ～TVサイズ～', '残酷な天使のテーゼ'), ('曲〜フル〜', '曲'),
+            ('Song - Full Version', 'Song'), ('Song – TV Size', 'Song'), ('Song Full Ver.', 'Song'),
+            ('99 Luftballons', '99 Luftballons'), ('Full Moon', 'Full Moon'),
+            ('Song (Remastered 2011)', 'Song (Remastered 2011)'), ('(Full Version)', '(Full Version)'), (None, ''),
+        ]
+        for raw, want in cases:
+            self.assertEqual(enrich.clean_title(raw), want, raw)
+
+    def test_clean_artist(self):
+        for raw, want in [('Ado feat. Hatsune Miku', 'Ado'), ('LiSA ft. Uru', 'LiSA'), ('Mark Ronson featuring Bruno Mars', 'Mark Ronson'),
+                          ('YOASOBI with Someone', 'YOASOBI'), ('Band (feat. Guest)', 'Band'),
+                          ('放課後ティータイム (CV. 豊崎愛生)', '放課後ティータイム'), ('結束バンド（cv. 青山吉能）', '結束バンド'),
+                          ('feat. Someone', 'feat. Someone'), ('Within Temptation', 'Within Temptation')]:
+            self.assertEqual(enrich.clean_artist(raw), want, raw)
+
+    def test_js_cleaners_agree(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node not installed')
+        titles = ['Idol (Full Version)', '01 Gurenge', 'Song [EXT]', '残酷な天使のテーゼ ～TVサイズ～', 'Song - Full Version',
+                  '99 Luftballons', '紅蓮華【Full】', 'Song (TV Ver.)']
+        artists = ['Ado feat. Hatsune Miku', '結束バンド（cv. 青山吉能）', 'YOASOBI with Someone', 'Within Temptation']
+        script = ("import('./js/catalog.js').then(m => { const d = JSON.parse(process.argv[1]); console.log(JSON.stringify("
+                  "[d.t.map(m.cleanItunesTitle), d.a.map(m.cleanItunesArtist)])); })")
+        out = subprocess.run([node, '--input-type=module', '-e', script, json.dumps({'t': titles, 'a': artists})],
+                             cwd=REPO, capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), [[enrich.clean_title(t) for t in titles], [enrich.clean_artist(a) for a in artists]])
+
+    def test_fuzzy_matching(self):
+        self.assertTrue(enrich.title_matches('Bohemian Rhapsody', 'Bohemian Rapsody'))
+        self.assertFalse(enrich.title_matches('Bohemian Rhapsody', 'Bohemian Melody'))
+        self.assertFalse(enrich.title_matches('Cars', 'Cats'))
+        self.assertTrue(enrich.title_matches('Idol (Full Version)', 'Idol'))
+        self.assertTrue(enrich.title_matches('01 Idol', 'Idol'))
+        self.assertTrue(enrich.artist_matches('Nirvana', 'Nirvanna'))
+        self.assertTrue(enrich.artist_matches('Ado feat. Someone', 'Ado'))
+        self.assertFalse(enrich.artist_matches('LiSA', 'Lisp'))
+        self.assertEqual(enrich.damerau('abcd', 'abdc'), 1)
+        self.assertEqual(enrich.damerau('kitten', 'sitting'), 3)
+
+    def test_variant_guard(self):
+        def t(name, album=''):
+            return {**itunes(name, 'LiSA', album), 'previewUrl': f'https://audio.itunes.apple.com/{len(album)}{name}.m4a'}
+        junk = [t('Gurenge (Karaoke Version)'), t('Gurenge', 'Anime Piano Covers'), t('Gurenge', 'オルゴール作品集'),
+                t('Gurenge (Cover)'), t('Gurenge (Instrumental)'), t('Gurenge (Music Box)'), t('Gurenge (Sped Up)')]
+        self.assertIsNone(enrich.parse_itunes(junk, 'Gurenge', 'LiSA'))
+        hit = enrich.parse_itunes(junk, 'Gurenge (Instrumental)', 'LiSA')
+        self.assertEqual(hit['pv'], junk[4]['previewUrl'])
+        self.assertEqual(enrich.parse_itunes(junk, 'Gurenge', 'LiSA', song_context='piano arrange')['pv'],
+                         junk[1]['previewUrl'])
+        # a cover chart without an artist never guesses the original artist
+        orig = [itunes('Gurenge', 'LiSA')] * 3
+        self.assertEqual(enrich.parse_itunes(orig, 'Gurenge')['ar'], 'LiSA')
+        self.assertIsNone(enrich.parse_itunes(orig, 'Gurenge', song_context='ドラム叩いてみた カバー'))
+        self.assertIsNone(enrich.parse_itunes(orig, 'Gurenge (Cover)'))
+
+    def test_studio_before_live(self):
+        pv = lambda n: f'https://audio.itunes.apple.com/{n}.m4a'  # noqa: E731
+        live = {**itunes('Numb (Live)', 'Linkin Park', 'Road to Revolution', 'Rock'), 'previewUrl': pv('live')}
+        remix = {**itunes('Numb', 'Linkin Park', 'Reanimation (Remix)', 'Rock'), 'previewUrl': pv('remix')}
+        studio = {**itunes('Numb', 'Linkin Park', 'Meteora', 'Rock'), 'previewUrl': pv('studio')}
+        hit = enrich.parse_itunes([live, remix, studio], 'Numb', 'Linkin Park')
+        self.assertEqual((hit['pv'], hit['ab']), (pv('studio'), 'Meteora'))
+        self.assertEqual(enrich.parse_itunes([live], 'Numb', 'Linkin Park')['pv'], pv('live'))
+        self.assertEqual(enrich.parse_itunes([studio, live], 'Numb (Live)', 'Linkin Park')['pv'], pv('live'))
+
+    def test_lookup_uses_clean_terms(self):
+        http = FakeHTTP()
+        enricher(aliases={}, fetch=http).run({'songs': [song('a:1', '01 Idol (Full Version)', 'YOASOBI feat. X', 'J-Pop')]},
+                                             max_lookups=4)
+        it = [u for u in http.urls if 'itunes' in u]
+        self.assertTrue(it)
+        self.assertIn('term=YOASOBI+Idol&', it[0])
+        self.assertIn('limit=10', it[0])
+
+    def test_pre_v2_dirty_misses_are_retried(self):
+        dirty = song('a:1', 'Idol (Full Version)', 'YOASOBI', 'J-Pop')
+        clean = song('a:2', 'Gurenge', 'LiSA', 'J-Pop')
+        en0 = enricher()
+        tk = lambda s: enrich.track_key(s['title'], s['artist'], en0.t2s)  # noqa: E731
+        art = {en0.key(a): {'ts': NOW - 10} for a in ('YOASOBI', 'LiSA')}
+        cache = {'artists': art, 'tracks': {tk(dirty): {'ts': NOW - 10}, tk(clean): {'ts': NOW - 10}}}
+        http = FakeHTTP()
+        en = enricher(aliases={}, cache=json.loads(json.dumps(cache)), fetch=http)
+        en.run({'songs': [dirty, clean]}, max_lookups=10)
+        it = [u for u in http.urls if 'itunes' in u]
+        self.assertEqual(len(it), 1)
+        self.assertIn('term=YOASOBI+Idol&', it[0])
+        self.assertEqual(en.cache['tracks'][tk(dirty)]['v'], 2)
+        # a v2 miss is not retried again before the negative TTL
+        http2 = FakeHTTP()
+        enricher(aliases={}, cache=en.cache, fetch=http2).run({'songs': [dirty, clean]}, max_lookups=10)
+        self.assertEqual([u for u in http2.urls if 'itunes' in u], [])
+
+
+class TestBackfillV2(unittest.TestCase):
+    def test_clean_title_inherits(self):
+        songs = [song('a:1', 'Idol', 'YOASOBI', 'J-Pop', album='THE BOOK 3'), song('b:1', 'Idol (Full Version)'),
+                 song('c:1', '01 Idol [EXT]', 'YOASOBI')]
+        bf = enrich.backfill(songs)
+        self.assertEqual(bf['b:1'], {'ar': 'YOASOBI', 'gn': 'J-Pop', 'ab': 'THE BOOK 3'})
+        self.assertEqual(bf['c:1'], {'gn': 'J-Pop', 'ab': 'THE BOOK 3'})
+        self.assertNotIn('a:1', bf)
+
+    def test_album_needs_dominance(self):
+        songs = [song('a:1', 'Creep', 'Radiohead', album='Pablo Honey'), song('b:1', 'Creep', 'Radiohead', album='Best Of'),
+                 song('c:1', 'Creep', 'Radiohead')]
+        self.assertNotIn('ab', enrich.backfill(songs).get('c:1', {}))
+        songs[1]['album'] = 'Pablo Honey'
+        self.assertEqual(enrich.backfill(songs)['c:1']['ab'], 'Pablo Honey')
+
+    def test_album_pack_gives_artist_and_album(self):
+        songs = [song('p:1', 'Paranoid Android', pack='Radiohead - OK Computer', packKind='album'),
+                 song('p:2', 'Karma Police', 'Radiohead', pack='Radiohead - OK Computer', packKind='album'),
+                 song('p:3', 'Track', 'Someone Else', pack='Radiohead - OK Computer', packKind='album'),
+                 song('g:1', 'Song', pack='Band - Album', packKind='game'),
+                 song('x:1', 'Paranoid Android', 'Radiohead')]
+        bf = enrich.backfill(songs)
+        self.assertEqual(bf['p:1'], {'ar': 'Radiohead', 'ab': 'OK Computer'})
+        self.assertEqual(bf['p:2'], {'ab': 'OK Computer'})
+        self.assertNotIn('ab', bf.get('p:3', {}))
+        self.assertNotIn('g:1', bf)
+        self.assertEqual(bf['x:1']['ab'], 'OK Computer')     # spreads across charters
+        self.assertEqual(enrich.album_pack({'pack': 'Radiohead - OK Computer', 'packKind': 'album'}),
+                         ('Radiohead', 'OK Computer'))
+        self.assertEqual(enrich.album_pack({'pack': 'OK Computer', 'packKind': 'album'}), (None, None))
+
+    def test_run_emits_backfilled_album(self):
+        idx = enricher(aliases={}).run({'songs': [song('a:1', 'Idol', 'YOASOBI', album='THE BOOK 3'),
+                                                  song('b:1', 'Idol (Full Version)', 'YOASOBI')]})
+        self.assertEqual(idx['songs']['b:1']['ab'], 'THE BOOK 3')
+
+
 class TestCacheAndLookups(unittest.TestCase):
     SONGS = [song('a:1', '怪獣の花唄', 'Vaundy'), song('a:2', 'Hikaru Nara'), song('a:3', 'Run')]
 

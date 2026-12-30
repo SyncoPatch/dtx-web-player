@@ -49,6 +49,7 @@ ITUNES_DELAY = 3.0      # iTunes Search allows roughly 20 requests / minute
 MAX_FAILS = 3           # consecutive errors before a service is skipped for this run
 NEG_TTL = 90 * 86400    # retry a cached miss after 90 days
 POS_TTL = 365 * 86400   # refresh a cached hit after a year (it is still applied meanwhile)
+TRACK_CACHE_V = 2       # track cache entries written with clean_title / clean_artist query terms
 DOMINANT = 0.75
 MAX_AL = 12
 
@@ -361,56 +362,114 @@ def dominant(counter, share=DOMINANT):
     return top if n / total >= share else None
 
 
+def album_pack(song):
+    """(artist, album) from a packKind 'album' pack named "Artist - Album", else (None, None)."""
+    if _s(song.get('packKind')) != 'album':
+        return None, None
+    parts = _s(song.get('pack')).split(' - ', 1)
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        return parts[0].strip(), parts[1].strip()
+    return None, None
+
+
 def backfill(songs, t2s=None):
-    """-> { uid: {'ar': artist, 'gn': genre} } for songs missing them."""
+    """-> { uid: {'ar': artist, 'gn': genre, 'ab': album} } for songs missing them.
+
+    Titles are indexed by their folded key AND their clean_title key, so "Idol (Full Version)"
+    inherits from "Idol". An "Artist - Album" album pack gives its songs ar / ab. An album
+    shared by >= 75 % of the songs with the same (clean title, artist) fills the rest."""
     t_artists = defaultdict(Counter)        # title key -> Counter(artist key)
     a_display = defaultdict(Counter)        # artist key -> Counter(raw artist)
     real_g = defaultdict(Counter)           # (title key, artist key) -> Counter(genre key)
     real_gt = defaultdict(Counter)          # title key -> Counter(genre key)
     gen_g = defaultdict(Counter)            # generic genre fallback, same keys as real_g
     g_display = defaultdict(Counter)
+    albums = defaultdict(Counter)           # (clean title key, artist key) -> Counter(album key)
+    ab_display = defaultdict(Counter)
     keyed = []
     for s in songs:
         tk = key_of(s.get('title'), t2s)
-        ak = key_of(s.get('artist'), t2s)
-        keyed.append((s, tk, ak))
-        if not tk:
+        ck = key_of(clean_title(s.get('title')), t2s)
+        tks = [k for k in dict.fromkeys((tk, ck)) if k]
+        artist = _s(s.get('artist'))
+        p_ar, p_ab = album_pack(s)
+        pack_ar = None
+        if p_ar and not artist:
+            artist = pack_ar = p_ar
+        ak = key_of(artist, t2s)
+        own_ab = _s(s.get('album'))
+        pack_ab = None
+        if not own_ab and p_ab and (pack_ar or ak == key_of(p_ar, t2s)):
+            pack_ab = p_ab
+        keyed.append((s, tk, ck, tks, ak, pack_ar, pack_ab))
+        if not tks:
             continue
         if ak:
-            t_artists[tk][ak] += 1
-            a_display[ak][_s(s.get('artist'))] += 1
+            for k in tks:
+                t_artists[k][ak] += 1
+            a_display[ak][artist] += 1
+            album = own_ab or pack_ab
+            if album and ck:
+                abk = key_of(album, t2s)
+                albums[(ck, ak)][abk] += 1
+                ab_display[abk][album] += 1
         genre = _s(s.get('genre'))
         gk = fold(genre)
         if gk:
             g_display[gk][genre] += 1
-            if is_real_genre(genre, s):
-                real_g[(tk, ak)][gk] += 1
-                real_gt[tk][gk] += 1
-            else:
-                gen_g[(tk, ak)][gk] += 1
+            for k in tks:
+                if is_real_genre(genre, s):
+                    real_g[(k, ak)][gk] += 1
+                    real_gt[k][gk] += 1
+                else:
+                    gen_g[(k, ak)][gk] += 1
+
+    def first(table, keys, pick):
+        for k in keys:
+            v = pick(table.get(k) or Counter())
+            if v:
+                return v
+        return None
 
     out = {}
-    for s, tk, ak in keyed:
+    for s, tk, ck, tks, ak, pack_ar, pack_ab in keyed:
         uid = _s(s.get('uid') or s.get('id'))
-        if not uid or not tk:
+        if not uid or not tks:
             continue
         rec = {}
-        if not ak and eligible_title(tk) and t_artists.get(tk):
-            top = dominant(t_artists[tk])
-            if top:
-                ak = top
-                rec['ar'] = a_display[top].most_common(1)[0][0]
+        if pack_ar:
+            rec['ar'] = pack_ar
+        elif not ak:
+            for k in tks:
+                if eligible_title(k) and t_artists.get(k):
+                    top = dominant(t_artists[k])
+                    if top:
+                        ak = top
+                        rec['ar'] = a_display[top].most_common(1)[0][0]
+                        break
         if not is_real_genre(s.get('genre'), s):
-            gk = dominant(real_g.get((tk, ak), Counter())) if ak else None
-            if not gk and eligible_title(tk):
-                arts = t_artists.get(tk) or Counter()
-                # Title-only genre match only when every charted artist agrees.
-                if len(arts) <= 1 and (not ak or not arts or ak in arts):
-                    gk = dominant(real_gt.get(tk, Counter()))
+            gk = first(real_g, [(k, ak) for k in tks], dominant) if ak else None
+            if not gk:
+                for k in tks:
+                    if not eligible_title(k):
+                        continue
+                    arts = t_artists.get(k) or Counter()
+                    # Title-only genre match only when every charted artist agrees.
+                    if len(arts) <= 1 and (not ak or not arts or ak in arts):
+                        gk = dominant(real_gt.get(k, Counter()))
+                        if gk:
+                            break
             if not gk and not _s(s.get('genre')) and ak:
-                gk = dominant(gen_g.get((tk, ak), Counter()))
+                gk = first(gen_g, [(k, ak) for k in tks], dominant)
             if gk:
                 rec['gn'] = g_display[gk].most_common(1)[0][0]
+        if not _s(s.get('album')):
+            if pack_ab:
+                rec['ab'] = pack_ab
+            elif ak and ck:
+                abk = dominant(albums.get((ck, ak), Counter()))
+                if abk:
+                    rec['ab'] = ab_display[abk].most_common(1)[0][0]
         if rec:
             out[uid] = rec
     return out
@@ -427,6 +486,107 @@ def strip_album(name):
     return _ALBUM_SUFFIX.sub('', _s(name)).strip()
 
 
+# Query / match cleaners. Mirrors cleanItunesTitle / cleanItunesArtist in js/catalog.js:
+# keep the patterns identical.
+_EDITION_WORDS = (r'full(?:\s*(?:ver(?:sion)?\.?|size))?|tv\s*(?:size|ver(?:sion)?\.?)|short(?:\s*(?:ver(?:sion)?\.?|size))?'
+                  r'|game\s*(?:size|ver(?:sion)?\.?)|original(?:\s*ver(?:sion)?\.?)?|dtx(?:mania)?|drum\s*chart|ext|mas|bsc|adv'
+                  r'|tvサイズ|フル(?:サイズ|ver\.?)?|ゲームサイズ')
+_TITLE_PREFIX = re.compile(r'^(?:0[0-9]{1,2}\s+|[0-9]{1,3}[.)]\s+)')
+_TITLE_NOISE = re.compile(rf'[(（]\s*(?:{_EDITION_WORDS})\s*[)）]|[\[［]\s*(?:{_EDITION_WORDS})\s*[\]］]'
+                          rf'|【\s*(?:{_EDITION_WORDS})\s*】|[~～〜]\s*(?:{_EDITION_WORDS})\s*[~～〜]', re.I)
+_TITLE_SUFFIXES = (
+    re.compile(r'\s*[-–—~～]\s*(?:full|short|tv|game|original)\s*(?:ver(?:sion)?\.?|size)?\s*$', re.I),
+    re.compile(r'\s+(?:full|short|tv|game)\s+(?:ver(?:sion)?\.?|size)\s*$', re.I),
+)
+_ARTIST_NOISE = (
+    re.compile(r'\s*[(（\[［]\s*(?:feat\.|feat\s|ft\.|featuring\s|with\s|cv[.:：]?\s*)[^)）\]］]*[)）\]］]', re.I),
+    re.compile(r'\s+(?:feat\.|feat\s|ft\.|featuring\s|with\s).*$', re.I),
+)
+
+
+def _squash(s):
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def clean_title(title):
+    """An iTunes-friendly title: no track-number prefix, no "(Full Version)" / "[EXT]" / "～TVサイズ～" noise."""
+    orig = _squash(_s(title))
+    s = _squash(_TITLE_NOISE.sub(' ', _TITLE_PREFIX.sub('', orig, count=1)))
+    for rx in _TITLE_SUFFIXES:
+        s = rx.sub('', s)
+    return _squash(s) or orig
+
+
+def clean_artist(artist):
+    """An iTunes-friendly artist: no "feat. …" / "with …" / "(CV. …)" credits."""
+    orig = _squash(_s(artist))
+    s = orig
+    for rx in _ARTIST_NOISE:
+        s = rx.sub('', s)
+    return _squash(s) or orig
+
+
+# Versions a chart is almost never of: rejected unless the song itself names the family.
+# Mirrors VARIANT_REJECT in js/catalog.js.
+VARIANT_REJECT = [re.compile(p, re.I) for p in (
+    r'karaoke|カラオケ',
+    r'instrumental|off[\s-]?vocal|minus[\s-]?one|backing[\s-]?track',
+    r'\bpiano\b|ピアノ',
+    r'music[\s-]?box|\borgel\b|オルゴール',
+    r'\b8[\s-]?bit\b|chiptune',
+    r'\blo[\s-]?fi\b',
+    r'\btribute\b',
+    r'\blullaby\b',
+    r'sped[\s-]?up|\bslowed\b|nightcore',
+    r'\bcover\b|カバー|歌ってみた',
+)]
+COVER_RE = VARIANT_REJECT[-1]
+# Real but secondary versions: kept, sorted after the studio original.
+VARIANT_PENALIZE = [re.compile(p, re.I) for p in (r'\blive\b', r'\bacoustic\b', r'\bremix\b', r'\borchestra\b', r'アレンジ')]
+
+
+def _variant_text(*parts):
+    return unicodedata.normalize('NFKC', ' '.join(_s(p) for p in parts))
+
+
+def variant_rejected(got_text, entry_text):
+    return any(rx.search(got_text) and not rx.search(entry_text) for rx in VARIANT_REJECT)
+
+
+def variant_penalty(got_text, entry_text):
+    return sum(1 for rx in VARIANT_PENALIZE if rx.search(got_text) and not rx.search(entry_text))
+
+
+def damerau(a, b, max_dist=2):
+    """Bounded Damerau-Levenshtein (optimal string alignment); max_dist + 1 once exceeded.
+    Mirrors damerauDistance in js/phonetics.js."""
+    n, m, cap = len(a), len(b), max_dist + 1
+    if abs(n - m) > max_dist:
+        return cap
+    if not n or not m:
+        return min(max(n, m), cap)
+    prev2, prev = None, list(range(m + 1))
+    for i in range(1, n + 1):
+        cur = [i] + [0] * m
+        for j in range(1, m + 1):
+            v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] != b[j - 1]))
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                v = min(v, prev2[j - 2] + 1)
+            cur[j] = v
+        if min(cur) > max_dist:
+            return cap
+        prev2, prev = prev, cur
+    return min(prev[m], cap)
+
+
+def _edit_close(a, b):
+    """Bounded typo tolerance for keys of >= 5 chars: distance <= 2 and <= 20 % of the length."""
+    if len(a) < 5 or len(b) < 5:
+        return False
+    d = damerau(a, b, 2)
+    return d <= 2 and d / max(len(a), len(b)) <= 0.2
+
+
 def _tokens(folded):
     toks = set()
     for w in folded.split(' '):
@@ -438,16 +598,18 @@ def _tokens(folded):
 
 
 def title_matches(ours, theirs, t2s=None):
-    """Folded exact match (ignoring (…) / […] decorations), or token overlap >= 0.8
-    for titles long enough to be unambiguous."""
-    oa = {key_of(ours, t2s), key_of(_PAREN.sub(' ', _s(ours)), t2s)} - {''}
-    ob = {key_of(theirs, t2s), key_of(_PAREN.sub(' ', _s(theirs)), t2s)} - {''}
+    """Folded exact match (ignoring (…) / […] decorations and clean_title noise), a near-typo
+    (_edit_close), or token overlap >= 0.8 for titles long enough to be unambiguous."""
+    oa = {key_of(ours, t2s), key_of(_PAREN.sub(' ', _s(ours)), t2s), key_of(clean_title(ours), t2s)} - {''}
+    ob = {key_of(theirs, t2s), key_of(_PAREN.sub(' ', _s(theirs)), t2s), key_of(clean_title(theirs), t2s)} - {''}
     if not oa or not ob:
         return False
     if oa & ob:
         return True
     if not any(eligible_title(k) for k in oa):
         return False
+    if any(_edit_close(a, b) for a in oa for b in ob):
+        return True
     for a in (fold(ours, t2s), fold(_PAREN.sub(' ', _s(ours)), t2s)):
         for b in (fold(theirs, t2s), fold(_PAREN.sub(' ', _s(theirs)), t2s)):
             ta, tb = _tokens(a), _tokens(b)
@@ -462,7 +624,12 @@ def artist_matches(ours, theirs, t2s=None, known=()):
         return False
     if a == b or b in known:
         return True
+    ca, cb = key_of(clean_artist(ours), t2s), key_of(clean_artist(theirs), t2s)
+    if ca and (ca == cb or cb in known):
+        return True
     if min(len(a), len(b)) >= 3 and (a in b or b in a):
+        return True
+    if _edit_close(a, b) or (ca and cb and _edit_close(ca, cb)):
         return True
     ta, tb = _tokens(fold(ours, t2s)), _tokens(fold(theirs, t2s))
     return bool(ta and tb and len(ta & tb) / max(len(ta), len(tb)) >= 0.5)
@@ -502,15 +669,31 @@ def parse_musicbrainz(data, artist, t2s=None):
     return None
 
 
-def parse_itunes(results, title, artist='', t2s=None, known_artists=()):
+def parse_itunes(results, title, artist='', t2s=None, known_artists=(), song_context=''):
     """iTunes Search results -> {ar, ab, gn, al, aal, pv} or None (pv: the 30 s .m4a preview).
 
     With an artist: only results whose title AND artist match.
     Without: the title must be long enough, and >= 75 % of title-matching
-    results must agree on one artist; otherwise no artist is guessed."""
+    results must agree on one artist; otherwise no artist is guessed.
+    Karaoke / piano / music-box / cover … versions (VARIANT_REJECT) are dropped unless the song
+    (title, artist, song_context: its comment / album) names that version; live / acoustic / remix
+    ones (VARIANT_PENALIZE) sort after the studio original. A cover chart without an artist never
+    guesses the original artist."""
+    entry_text = _variant_text(title, artist, song_context)
+    if not _s(artist) and COVER_RE.search(entry_text):
+        return None
     songs = [r for r in results or [] if isinstance(r, dict) and r.get('trackName')
              and r.get('wrapperType', 'track') == 'track' and r.get('kind', 'song') == 'song']
-    matches = [r for r in songs if title_matches(title, r['trackName'], t2s)]
+    matches = []
+    for r in songs:
+        if not title_matches(title, r['trackName'], t2s):
+            continue
+        got_text = _variant_text(r.get('trackName'), r.get('collectionName'), r.get('artistName'))
+        if variant_rejected(got_text, entry_text):
+            continue
+        exact = key_of(r['trackName'], t2s) == key_of(title, t2s)
+        matches.append(((variant_penalty(got_text, entry_text), not exact), r))
+    matches = [r for _k, r in sorted(matches, key=lambda kr: kr[0])]     # stable: studio, exact title first
     if not matches:
         return None
     rec = {}
@@ -641,11 +824,17 @@ class Enricher:
     def alias_names(self, amap, name):
         return [n for g in amap.get(self.key(name), []) for n in g]
 
-    def _fresh(self, entry):
+    def _fresh(self, entry, title=None, artist=None):
+        """title / artist (track entries only): a miss cached before the v2 query cleaning, for a
+        title or artist clean_title / clean_artist would change, is stale (retried now)."""
         if not isinstance(entry, dict):
             return False
         age = self.now() - float(entry.get('ts') or 0)
         positive = any(entry.get(f) for f in ('al', 'ab', 'ar', 'gn', 'aal', 'pv'))
+        if not positive and title is not None and (entry.get('v') or 1) < TRACK_CACHE_V:
+            t, a = _s(title), _s(artist)
+            if clean_title(t) != t or clean_artist(a) != a:
+                return False
         return age < (POS_TTL if positive else NEG_TTL)
 
     def _get(self, service, url):
@@ -673,6 +862,7 @@ class Enricher:
             r.update(bf.get(uid, {}))
             self.stats['inferred_ar'] += 'ar' in r
             self.stats['inferred_gn'] += 'gn' in r
+            self.stats['inferred_ab'] += 'ab' in r
 
         def artist_of(s, r):
             return _s(s.get('artist')) or _s(r.get('ar'))
@@ -826,7 +1016,7 @@ class Enricher:
         for uid, s in by_uid.items():
             r = recs[uid]
             ck = track_cache_key(s, r)
-            if self._fresh(self.cache['tracks'].get(ck)):
+            if self._fresh(self.cache['tracks'].get(ck), s.get('title'), s.get('artist')):
                 continue
             no_artist = not artist_of(s, r)
             if no_artist and not eligible_title(self.key(s.get('title'))):
@@ -880,7 +1070,7 @@ class Enricher:
                 break
             s = g['song']
             title, artist = _s(s.get('title')), _s(s.get('artist'))
-            term = f'{artist} {title}' if artist else title
+            term = f'{clean_artist(artist)} {clean_title(title)}' if artist else clean_title(title)
             countries = ['jp', 'us'] if RE_CJK_CH.search(title + artist) else ['us']
             results, ok = [], False
             for c in countries:
@@ -890,7 +1080,7 @@ class Enricher:
                     self.sleep(ITUNES_DELAY)
                 first = False
                 url = ITUNES_URL + '?' + urllib.parse.urlencode(
-                    {'term': term, 'entity': 'song', 'limit': 5, 'country': c})
+                    {'term': term, 'entity': 'song', 'limit': 10, 'country': c})
                 try:
                     data = self._get('itunes', url)
                 except Exception as e:  # noqa: BLE001
@@ -904,8 +1094,8 @@ class Enricher:
                 continue
             known = {self.key(n) for n in self.alias_names(self._alias_art, artist)}
             known |= {self.key(n) for n in (self.cache['artists'].get(self.key(artist)) or {}).get('al', [])}
-            hit = parse_itunes(results, title, artist, t2s, known)
-            entry = {'ts': int(self.now())}
+            hit = parse_itunes(results, title, artist, t2s, known, song_context=_s(s.get('comment')))
+            entry = {'ts': int(self.now()), 'v': TRACK_CACHE_V}
             if hit:
                 entry.update(hit)
                 self.stats['itunes_hits'] += 1
@@ -967,7 +1157,7 @@ def main(argv=None):
     st = en.stats
     print(f"enrich: {st['songs']} song entries, {st['artists']} artist entries "
           f"({Path(a.out).stat().st_size} bytes) in {time.time() - t0:.1f}s; "
-          f"backfilled ar={st['inferred_ar']} gn={st['inferred_gn']}, cached ar={st['cache_ar']} gn={st['cache_gn']}; "
+          f"backfilled ar={st['inferred_ar']} gn={st['inferred_gn']} ab={st['inferred_ab']},cached ar={st['cache_ar']} gn={st['cache_gn']}; "
           f"requests mb={st['mb_calls']} (hits {st['mb_hits']}) itunes={st['itunes_calls']} (hits {st['itunes_hits']}); "
           f"cache {len(en.cache['artists'])} artists / {len(en.cache['tracks'])} tracks", file=sys.stderr)
     return 0

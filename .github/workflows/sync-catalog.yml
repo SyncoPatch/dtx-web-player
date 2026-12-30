@@ -2,8 +2,19 @@ name: Sync community catalog
 
 on:
   schedule:
-    - cron: '0 6 * * 1' # Mondays 06:00 UTC
+    - cron: '0 6 * * 1,4' # Mondays & Thursdays 06:00 UTC
+  push:
+    branches: [main]
+    paths:
+      - 'tools/catalog-sync/**'
+      - 'js/data/aliases.json'
+      - 'js/data/cjk-readings.json'
   workflow_dispatch:
+    inputs:
+      only:
+        description: 'Comma-separated source IDs to sync (blank = all)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -17,6 +28,9 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    env:
+      # Secrets can't appear in step `if:` conditions; expose a boolean instead.
+      HAS_INDEX_KEY: ${{ secrets.CATALOG_DEPLOY_KEY != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -25,11 +39,22 @@ jobs:
           python-version: '3.12'
 
       # A source that fails this week keeps last week's songs.
+      # dtx-index first; the app's own gh-pages/catalog is the pre-cutover home,
+      # so the first run against dtx-index still inherits all history.
       - name: Download the previous catalog
-        run: curl -fsSL https://syncopatch.github.io/dtx-web-player/catalog/community.json -o prev-community.json || true
+        run: |
+          curl -fsSL --max-time 30 https://syncopatch.github.io/dtx-index/community.json -o prev-community.json \
+            || curl -fsSL --max-time 30 https://syncopatch.github.io/dtx-web-player/catalog/community.json -o prev-community.json \
+            || rm -f prev-community.json
 
       - name: Build the catalog
-        run: python3 tools/catalog-sync/sync.py --out build-catalog/community.json --prev prev-community.json
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.only || '' }}
+        run: |
+          set -- --out build-catalog/community.json --prev prev-community.json
+          if [ -n "$ONLY" ]; then set -- "$@" --only "$ONLY"; fi
+          python3 tools/catalog-sync/sync.py "$@"
 
       - name: Validate the catalog
         run: |
@@ -54,7 +79,10 @@ jobs:
 
       # Reusing last week's lookups keeps the MusicBrainz / iTunes request count low.
       - name: Download the previous enrichment cache
-        run: curl -fsSL https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json -o build-catalog/enrich-cache.json || true
+        run: |
+          curl -fsSL --max-time 30 https://syncopatch.github.io/dtx-index/enrich-cache.json -o build-catalog/enrich-cache.json \
+            || curl -fsSL --max-time 30 https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json -o build-catalog/enrich-cache.json \
+            || rm -f build-catalog/enrich-cache.json
 
       # A search-index failure must not block publishing the catalog itself.
       - name: Build the search index
@@ -88,8 +116,38 @@ jobs:
                 f"{len(cache.get('tracks', {}))} tracks")
           EOF
 
+      # Preferred: the standalone SyncoPatch/dtx-index Pages repo (root of its
+      # gh-pages), so catalog refreshes never redeploy or rebuild the app.
+      - name: Publish to SyncoPatch/dtx-index
+        id: publish_index
+        if: env.HAS_INDEX_KEY == 'true'
+        continue-on-error: true
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          deploy_key: ${{ secrets.CATALOG_DEPLOY_KEY }}
+          external_repository: SyncoPatch/dtx-index
+          publish_dir: build-catalog
+          publish_branch: gh-pages
+          keep_files: true
+
+      - name: Retry after a dtx-index push race
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        run: sleep 20
+
+      - name: Publish to SyncoPatch/dtx-index (retry)
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          deploy_key: ${{ secrets.CATALOG_DEPLOY_KEY }}
+          external_repository: SyncoPatch/dtx-index
+          publish_dir: build-catalog
+          publish_branch: gh-pages
+          keep_files: true
+
+      # Fallback for forks / before the deploy key exists: this repo's gh-pages/catalog.
       - name: Publish to gh-pages
         id: publish
+        if: env.HAS_INDEX_KEY != 'true'
         continue-on-error: true
         uses: peaceiris/actions-gh-pages@v4
         with:
@@ -102,11 +160,11 @@ jobs:
       # A preview update can push to gh-pages at the same moment; the push is
       # then rejected. Wait and publish again (it re-fetches gh-pages).
       - name: Retry after a gh-pages push race
-        if: steps.publish.outcome == 'failure'
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
         run: sleep 20
 
       - name: Publish to gh-pages (retry)
-        if: steps.publish.outcome == 'failure'
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}

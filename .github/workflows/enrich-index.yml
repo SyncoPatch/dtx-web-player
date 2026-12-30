@@ -1,0 +1,141 @@
+name: Enrich community index
+
+# Daily background pass over the published catalog: more MusicBrainz / iTunes
+# lookups (artist aliases, albums, genres, iTunes previews) than the twice-weekly
+# catalog sync has budget for. Publishes only search-index.json + enrich-cache.json;
+# community.json itself is left to sync-catalog.yml.
+on:
+  schedule:
+    - cron: '0 9 * * *' # daily 09:00 UTC
+  workflow_dispatch:
+    inputs:
+      max_lookups:
+        description: 'Network lookups allowed this run (MusicBrainz + iTunes)'
+        required: false
+        default: '400'
+
+permissions:
+  contents: write
+
+# Same group as sync-catalog.yml: the two never publish over each other.
+concurrency:
+  group: catalog-sync
+  cancel-in-progress: false
+
+jobs:
+  enrich:
+    runs-on: ubuntu-latest
+    env:
+      # Secrets can't appear in step `if:` conditions; expose a boolean instead.
+      HAS_INDEX_KEY: ${{ secrets.CATALOG_DEPLOY_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # dtx-index first; the app's own gh-pages/catalog is the fallback home.
+      - name: Download the published catalog and enrichment cache
+        run: |
+          mkdir -p build-enrich
+          curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/community.json -o community.json \
+            || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/community.json -o community.json
+          curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/enrich-cache.json -o build-enrich/enrich-cache.json \
+            || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json -o build-enrich/enrich-cache.json \
+            || rm -f build-enrich/enrich-cache.json
+
+      # Optional NLP packages give better romaji / pinyin; enrich.py falls back
+      # to js/data/cjk-readings.json without them, so a failed install is fine.
+      - name: Install search enrichment packages
+        continue-on-error: true
+        run: pip install --quiet fugashi unidic-lite pykakasi pypinyin
+
+      - name: Build the search index
+        env:
+          MAX_LOOKUPS: ${{ github.event_name == 'workflow_dispatch' && inputs.max_lookups || '400' }}
+        run: |
+          case "$MAX_LOOKUPS" in ''|*[!0-9]*) echo "max_lookups must be a whole number: $MAX_LOOKUPS"; exit 1;; esac
+          python3 tools/catalog-sync/enrich.py \
+            --catalog community.json \
+            --out build-enrich/search-index.json \
+            --cache build-enrich/enrich-cache.json \
+            --max-lookups "$MAX_LOOKUPS"
+
+      - name: Validate the search index
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          path = 'build-enrich/search-index.json'
+          data = json.load(open(path, encoding='utf-8'))
+          assert data.get('version') == 1, 'search index needs version 1'
+          assert isinstance(data.get('artists'), dict), 'search index needs an artists object'
+          assert isinstance(data.get('songs'), dict) and data['songs'], 'search index needs a non-empty songs object'
+          cache = json.load(open('build-enrich/enrich-cache.json', encoding='utf-8'))
+          assert isinstance(cache.get('tracks'), dict), 'enrich cache needs a tracks object'
+          print(f"search index OK: {len(data['songs'])} songs, {len(data['artists'])} artists, "
+                f"{os.path.getsize(path)} bytes; cache {len(cache.get('artists', {}))} artists / "
+                f"{len(cache.get('tracks', {}))} tracks")
+          EOF
+
+      # Only the two enrichment files: keep_files leaves community.json untouched.
+      - name: Check the publish directory
+        run: |
+          rm -f community.json
+          ls -la build-enrich
+          test "$(ls build-enrich | sort | tr '\n' ' ')" = "enrich-cache.json search-index.json "
+
+      - name: Publish to SyncoPatch/dtx-index
+        id: publish_index
+        if: env.HAS_INDEX_KEY == 'true'
+        continue-on-error: true
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          deploy_key: ${{ secrets.CATALOG_DEPLOY_KEY }}
+          external_repository: SyncoPatch/dtx-index
+          publish_dir: build-enrich
+          publish_branch: gh-pages
+          keep_files: true
+
+      - name: Retry after a dtx-index push race
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        run: sleep 20
+
+      - name: Publish to SyncoPatch/dtx-index (retry)
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          deploy_key: ${{ secrets.CATALOG_DEPLOY_KEY }}
+          external_repository: SyncoPatch/dtx-index
+          publish_dir: build-enrich
+          publish_branch: gh-pages
+          keep_files: true
+
+      # Fallback for forks / before the deploy key exists: this repo's gh-pages/catalog.
+      - name: Publish to gh-pages
+        id: publish
+        if: env.HAS_INDEX_KEY != 'true'
+        continue-on-error: true
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: build-enrich
+          destination_dir: catalog
+          publish_branch: gh-pages
+          keep_files: true
+
+      # A preview update can push to gh-pages at the same moment; the push is
+      # then rejected. Wait and publish again (it re-fetches gh-pages).
+      - name: Retry after a gh-pages push race
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
+        run: sleep 20
+
+      - name: Publish to gh-pages (retry)
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: build-enrich
+          destination_dir: catalog
+          publish_branch: gh-pages
+          keep_files: true

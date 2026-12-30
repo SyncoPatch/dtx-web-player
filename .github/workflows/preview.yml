@@ -28,21 +28,30 @@ jobs:
       - name: Build community catalog for preview
         if: github.event.action != 'closed' && hashFiles('tools/catalog-sync/sync.py') != ''
         continue-on-error: true
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
         run: |
           mkdir -p catalog
           # Reuse the live gh-pages catalog if it exists and this PR didn't
-          # touch tools/catalog-sync/sync.py; otherwise run sync.py (incrementally
+          # touch sync.py / curated-charts.json; otherwise run sync.py (incrementally
           # with --prev) so catalog changes can be previewed end-to-end.
+          # Live catalog: SyncoPatch/dtx-index first, then the pre-cutover
+          # gh-pages/catalog. The preview always serves its own ./catalog/.
           git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
-          if git diff --quiet FETCH_HEAD HEAD -- tools/catalog-sync/sync.py 2>/dev/null \
-             && curl -fsSL --max-time 20 -o catalog/community.json \
-                "https://syncopatch.github.io/dtx-web-player/catalog/community.json"; then
-            echo "Reused live gh-pages catalog/community.json"
+          if git diff --quiet FETCH_HEAD HEAD -- tools/catalog-sync/sync.py tools/catalog-sync/curated-charts.json 2>/dev/null \
+             && { curl -fsSL --max-time 20 -o catalog/community.json \
+                    "https://syncopatch.github.io/dtx-index/community.json" \
+                  || curl -fsSL --max-time 20 -o catalog/community.json \
+                    "https://syncopatch.github.io/dtx-web-player/catalog/community.json"; }; then
+            echo "Reused live catalog community.json"
           else
+            rm -f catalog/community.json
             # Outside the published tree; enrich.py reads it later (--prev-catalog).
             PREV="$RUNNER_TEMP/prev-community.json"
             curl -fsSL --max-time 20 -o "$PREV" \
               "https://syncopatch.github.io/dtx-web-player/pr-preview/pr-${{ github.event.pull_request.number }}/catalog/community.json" \
+              || curl -fsSL --max-time 20 -o "$PREV" \
+                "https://syncopatch.github.io/dtx-index/community.json" \
               || curl -fsSL --max-time 20 -o "$PREV" \
                 "https://syncopatch.github.io/dtx-web-player/catalog/community.json" \
               || true
@@ -76,14 +85,17 @@ jobs:
             exit 0
           fi
           curl -fsSL --max-time 20 -o catalog/enrich-cache.json \
-            "https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json" || rm -f catalog/enrich-cache.json
+            "https://syncopatch.github.io/dtx-index/enrich-cache.json" \
+            || curl -fsSL --max-time 20 -o catalog/enrich-cache.json \
+              "https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json" \
+            || rm -f catalog/enrich-cache.json
           python3 tools/catalog-sync/enrich.py \
             --catalog catalog/community.json \
             --out catalog/search-index.json \
             --cache catalog/enrich-cache.json \
             --prev-catalog "$RUNNER_TEMP/prev-community.json" \
             --max-lookups 40 || rm -f catalog/search-index.json
-          # The cache lives on gh-pages/catalog/ (sync-catalog.yml); previews stay lean.
+          # The cache lives with the live catalog (sync-catalog.yml); previews stay lean.
           rm -f catalog/enrich-cache.json
 
       - name: Check if CORS relay needs deploy

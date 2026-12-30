@@ -18,8 +18,13 @@ It uses only the Python 3.10+ standard library, so there is nothing to install.
 | `mediafire-folder` | GDAmania Backup, o-E, ArkhamG, valencia.01, DM Complete | `mediafire.com/api/1.5/folder/get_content.php`, up to 3 levels deep, 0.15 s between requests, at most 80 requests per source |
 | `fc2-blog` | くだむ, カタクケン, 二夏, SleepGoat | `<blog>/archives.html`, then each post (newest first, 0.2 s apart, Shift-JIS / EUC-JP aware). Posts already in `--prev` are reused without a request; at most 40 new posts per run unless `--full-blogs` |
 | `html-links` | Mametang | one static page (and, with `follow: True`, its same-folder `.html` sub-pages); each archive / file-host link is a song, titled from its link text and table row |
+| `youtube-channel` | 流浪猫の世界, Tako Rice Drum DTX, Shadertheboi, Metal Drum, APPROVED (YouTube, `relinkOnly`) | a channel's uploads: YouTube Data API v3 when `YOUTUBE_API_KEY` is set, else its RSS feed + watch pages (see [YouTube](#youtube-showcases)) |
+| `youtube-playlist` | DTXandBMS | a playlist, same two modes |
+| `youtube-videos` | `yt-curated` (Billkwando, Tako Rice Drum DTX) | single videos listed in `curated-charts.json` |
 
-All sources are listed in `SOURCES` at the top of `sync.py`. To see them:
+Most sources are listed in `SOURCES` at the top of `sync.py`; YouTube channels,
+playlists and single videos are in [`curated-charts.json`](curated-charts.json).
+To see them all:
 
 ```sh
 python3 tools/catalog-sync/sync.py --list
@@ -43,6 +48,11 @@ git-ignored, so a local build is never committed.
 | `--timeout <sec>` | timeout per request (default 30) |
 | `--full-blogs` | FC2 blogs: fetch every post that is not in `--prev` (default: 40 per blog per run). Cached posts are never re-parsed; run without `--prev` to re-parse a whole blog |
 | `--import-links <file>` | a text file of pasted links (a Discord message, for example). Each new Drive folder, Sheet, archive.org item or blogspot blog in it becomes an extra source for this run |
+| `--curated <path>` | the curated YouTube manifest (default `tools/catalog-sync/curated-charts.json`) |
+
+| Environment | Meaning |
+|---|---|
+| `YOUTUBE_API_KEY` | a YouTube Data API v3 key. Without it, YouTube sources use the zero-API fallback |
 
 Every source runs separately. One that fails is reported and the rest still
 run:
@@ -90,19 +100,108 @@ The output is compact JSON in the format that `parseJsonCatalog` in
   matters: it tells the app that a Drive file is a `.rar` / `.7z` it can't
   import directly.
 
-## Weekly publish
+## YouTube showcases
 
-`.github/workflows/sync-catalog.yml` runs every Monday at 06:00 UTC, and
-whenever you start it from **Actions → Sync community catalog → Run
-workflow**. It:
+Many charters only post a chart as a YouTube video, with the download link in
+the description, a pinned comment, or a shared "repo" folder linked from the
+channel's About text. `curated-charts.json` lists them:
 
-1. downloads the live `catalog/community.json` and passes it as `--prev`
-2. builds the catalog and checks that it has songs (and no `sources` array)
-3. publishes it to `gh-pages` under `catalog/`, with `keep_files: true`, so
-   the app and the PR previews are left alone
+```json
+{
+  "version": 1,
+  "channels":  [{ "id": "yt-takorice", "name": "Tako Rice Drum DTX", "handle": "@takoricedrumdtx2199",
+                  "charter": "Tako Rice Drum DTX", "titleFormat": "title-artist" }],
+  "playlists": [{ "id": "yt-dtxandbms", "name": "DTXandBMS", "playlistId": "PL…", "charter": "DTXandBMS" }],
+  "videos":    [{ "videoId": "CRVS4Tk63Xk", "charter": "Tako Rice Drum DTX", "title": "秒針を噛む", "artist": "ずっと真夜中でいいのに。" }],
+  "overrides": [{ "youtube": "<videoId>", "url": "<mirror url>", "title": "…", "artist": "…", "charter": "…",
+                  "pack": "…", "packKind": "pack", "noAudio": true }]
+}
+```
 
-It shares the `pages-production` concurrency group with `deploy.yml`, so the
-two never push to `gh-pages` at the same time.
+- A channel has a `channelId` (`UC…`) or a `handle` (`@name`). `titleFormat`
+  says how its video titles read: `title-artist` ("Title - Artist"),
+  `artist-title`, `title/artist` ("Title / Artist") or `auto`. Tags such as
+  `【DTXMania】`, `【創作譜面】` or `[Drum Chart]` are stripped first, and
+  `Title:` / `Artist:` / BPM / level lines in the description are read too.
+- `relinkOnly: true` (APPROVED's channel): the channel never adds songs of its
+  own; its videos only add YouTube previews to matching downloads from other
+  sources.
+- `videos[]` are kept even when they have no download link, so a hard-to-find
+  chart stays discoverable.
+- `overrides[]` patch songs by YouTube id: a dead link, a better title, a
+  mirror. An override with a `url` and a `title` for a video no source lists
+  adds it.
+
+**Two modes.** With `YOUTUBE_API_KEY` set, a channel costs a handful of quota
+units per run: `channels` (by id or `forHandle`, which also returns the About
+text), `playlistItems` pages (50 per request, at most 500 videos per channel)
+and `videos` batches (50 per request). A video without a link in its
+description gets at most one `commentThreads` lookup for comments written by
+the channel itself (at most 25 lookups per source per run, and never when
+`--prev` already has its link). Without a key, the channel page gives the id and
+About text, the RSS feed (`feeds/videos.xml`, the latest 15 videos) the video
+ids, and each new video's watch page (`ytInitialPlayerResponse`) its
+description: 0.5 s apart, at most 30 per source per run, and videos already in
+`--prev` are reused without a request.
+
+**Links.** `youtube.com/redirect?q=…` links are unwrapped, and short links
+(`tiny.cc`, `bit.ly`, `tinyurl.com`, `t.co`, `goo.gl`, `x.gd`, `ux.nu`, `is.gd`,
+`rb.gy`, `ow.ly`) are expanded by reading their `Location` header (at most 2
+hops, 5 s, the body is never downloaded).
+
+**Shared repo folders.** When the About text links a Drive / MEGA / MediaFire
+/ OneDrive folder, or at least 3 videos link the same folder, that folder is
+walked once with the usual folder reader and every file in it becomes a song;
+each video is matched onto its file by title / artist (adding its YouTube id,
+thumbnail, levels, BPM and date) instead of being listed a second time.
+
+**Relinker.** After every source has run, `relink_orphan_showcases` takes the
+YouTube songs that still have no download link (plus every `relinkOnly`
+video) and looks for exactly one downloadable song anywhere in the catalog with
+the same title and artist (title at least 4 characters, or 2 CJK), or the same
+charter and title. A match gets the video's YouTube id, thumbnail, levels and
+BPM; when it is a re-upload in an archive backup (djlain, GDAmania, DM
+Complete, MEGA folders) its comment says `Relinked from <archive>` (and for the
+djlain / GDAmania / DM Complete backups, the charter becomes the video's
+channel). Showcases that match nothing are dropped, so vlogs and covers without
+a chart never reach the catalog; `videos[]` entries stay.
+
+**"Chart only".** A post or video that says `音源なし`, `譜面のみ`, `BGMなし`,
+`no audio`, `chart only` or `without audio` gets `"noAudio": true`; the app shows
+it as a 🔇 *Chart only* pill.
+
+## Publish (SyncoPatch/dtx-index)
+
+`.github/workflows/sync-catalog.yml` runs on Mondays and Thursdays at 06:00
+UTC, on every push to `main` that changes `tools/catalog-sync/**` (or the
+alias / reading data), and whenever you start it from **Actions → Sync
+community catalog → Run workflow** (the optional `only` input syncs just those
+source ids). It:
+
+1. downloads the live `community.json` and `enrich-cache.json` — from
+   `https://syncopatch.github.io/dtx-index/` first, else the old
+   `…/dtx-web-player/catalog/` — and passes the catalog as `--prev`
+2. builds the catalog (with the `YOUTUBE_API_KEY` secret, if set) and checks
+   that it has songs (and no `sources` array), then the search index
+3. publishes `community.json`, `search-index.json` and `enrich-cache.json`:
+   - with the `CATALOG_DEPLOY_KEY` secret (a deploy key with write access to
+     **SyncoPatch/dtx-index**), to the root of that repo's `gh-pages` branch, so
+     a catalog refresh never redeploys the app
+   - without it (forks, before setup), to this repo's `gh-pages` under
+     `catalog/`, as before
+
+Both publishes use `keep_files: true` and retry once after a push race.
+`deploy.yml` ignores pushes that only touch `tools/`, `tests/`, `docs/` or this
+workflow, and writes `catalogBaseUrl` into `catalog-config.json` (the
+`CATALOG_BASE_URL` repository variable, else
+`https://syncopatch.github.io/dtx-index` when the deploy key exists). The app
+reads the index from there and falls back to its own `./catalog/` if that host
+fails. PR previews never set `catalogBaseUrl`: they always serve their own
+`./catalog/`.
+
+To set up dtx-index: create the public repo `SyncoPatch/dtx-index` with GitHub
+Pages serving its `gh-pages` branch, add an SSH deploy key with write access to
+it, and store the private key as the `CATALOG_DEPLOY_KEY` secret here.
 
 ## Add a source
 
@@ -127,8 +226,9 @@ round. The sheet or folder must be shared as **Anyone with the link**.
 ## Tests
 
 ```sh
-python3 -m unittest tools/catalog-sync/test_sync.py
+python3 -m unittest tools/catalog-sync/test_sync.py tools/catalog-sync/test_enrich.py
 ```
 
-The tests use no network. If `node` is installed, one test also passes the
+The tests use no network (YouTube API, RSS, watch pages and short links are
+faked). If `node` is installed, one test also passes the
 output through the real `parseJsonCatalog`.

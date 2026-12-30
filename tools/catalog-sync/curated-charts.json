@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "channels": [
+    { "id": "yt-rurouneko", "name": "流浪猫の世界", "channelId": "UC9Dh94CrhOpAbVWt0VgCf6A", "charter": "流浪猫の世界", "titleFormat": "auto" },
+    { "id": "yt-takorice", "name": "Tako Rice Drum DTX", "handle": "@takoricedrumdtx2199", "charter": "Tako Rice Drum DTX", "titleFormat": "title-artist" },
+    { "id": "yt-shadertheboi", "name": "Shadertheboi", "handle": "@shadertheboi", "charter": "Shadertheboi", "titleFormat": "auto" },
+    { "id": "yt-metaldrum", "name": "Metal Drum", "channelId": "UCafj00jzic12vE3LUTGOJyw", "charter": "Metal Drum", "titleFormat": "auto" },
+    { "id": "yt-approved", "name": "APPROVED (YouTube)", "channelId": "UCqwVN6h2xbURCMJ_qPu8esA", "charter": "APPROVED", "titleFormat": "title/artist", "relinkOnly": true }
+  ],
+  "playlists": [
+    { "id": "yt-dtxandbms", "name": "DTXandBMS", "playlistId": "PL03HhIsc6jN5q53wTpY3lDZWaBPbqtEDR", "charter": "DTXandBMS" }
+  ],
+  "videos": [
+    { "videoId": "OMvYceCLjzo", "charter": "Billkwando", "title": "Drum Rudiments Exercises" },
+    { "videoId": "CRVS4Tk63Xk", "charter": "Tako Rice Drum DTX", "title": "秒針を噛む", "artist": "ずっと真夜中でいいのに。" }
+  ],
+  "overrides": []
+}

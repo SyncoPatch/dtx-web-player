@@ -215,6 +215,42 @@ button, input, select { touch-action: manipulation; }
 #np-warn { color: #ffb03b; font-size: 12px; }
 
 #canvas-wrap { flex: 1; position: relative; min-height: 0; }
+
+/* Missing-BGM recovery bar (chart-only DTX songs). */
+#player-noaudio-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 20px; font-size: 13px; flex: 0 0 auto;
+  background: #2a2418; border-bottom: 1px solid #4a3c20; color: #ffd68a;
+}
+#player-noaudio-bar[hidden] { display: none; }
+#player-noaudio-msg { flex: 1; min-width: 0; }
+#player-noaudio-bar .noaudio-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+/* YouTube backing dock: a zero-height anchor between the lanes and the controls. */
+#player-yt-dock { position: relative; flex: 0 0 0; height: 0; z-index: 5; }
+.yt-dock-panel {
+  position: absolute; bottom: 12px;
+  right: calc(16px + env(safe-area-inset-right));
+  width: 260px; max-width: calc(100vw - 32px);
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .5); overflow: hidden;
+}
+.yt-dock-head, .yt-dock-ctrl { display: flex; align-items: center; gap: 4px; padding: 6px 8px; }
+.yt-dock-ctrl { padding-top: 0; }
+.yt-dock-ctrl .btn, .yt-dock-head .btn { padding: 3px 6px; }
+.yt-dock-ctrl #yt-sync { margin-left: auto; }
+.yt-dock-title { font-size: 12px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#yt-offset { font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+#player-yt-frame { aspect-ratio: 16 / 9; background: #000; }
+#player-yt-frame iframe { display: block; width: 100%; height: 100%; border: 0; }
+#player-yt-err { display: flex; flex-direction: column; gap: 6px; padding: 8px; font-size: 12px; color: #ffb0a0; line-height: 1.4; }
+#player-yt-err[hidden] { display: none; }
+#player-yt-err .btn { align-self: flex-start; }
+@media (max-width: 640px) {
+  #player-noaudio-bar { padding: 6px 12px; }
+  .yt-dock-panel { width: 210px; right: calc(8px + env(safe-area-inset-right)); bottom: 8px; }
+  .yt-dock-ctrl, .yt-dock-head { flex-wrap: wrap; }
+}
 #chart {
   position: absolute; inset: 0; width: 100%; height: 100%; display: block;
   touch-action: none; /* pointer events stream instead of page pan/zoom */
@@ -298,6 +334,12 @@ button, input, select { touch-action: manipulation; }
 #sync-opts .sync-file, #model-opts .sync-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
 #sync-opts .sync-recording > :last-child, #feet-opts .sync-recording > :last-child, #model-opts .sync-recording > :last-child { display: flex; gap: 4px; flex-shrink: 0; }
 #sync-opts .sync-status { font-size: 12px; color: var(--dim); line-height: 1.4; }
+#sync-opts .sync-subhead { font-size: 12px; font-weight: 600; color: var(--text); margin-top: 4px; }
+#sync-opts .sync-yt-input {
+  flex: 1; min-width: 0; background: var(--panel2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 5px; padding: 4px 6px; font-size: 12px;
+}
+#sync-opts .sync-yt-input:focus { outline: none; border-color: var(--accent); }
 .panel-box .display-row {
   display: flex; align-items: center; gap: 8px;
   font-size: 13px; cursor: pointer;
@@ -629,6 +671,13 @@ input[type="range"] { accent-color: var(--accent); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .cat-charter:hover { color: var(--text); border-color: var(--accent); }
+/* "🔇 Chart only": the download has no song audio. Informational, not a button. */
+.cat-noaudio {
+  flex: 0 0 auto;
+  border: 1px solid var(--border); border-radius: 999px;
+  color: var(--dim); font-size: 11px; padding: 1px 8px; cursor: help;
+  white-space: nowrap;
+}
 .cat-pack {
   align-self: flex-start; max-width: 100%;
   background: none; border: 1px dashed var(--border); border-radius: 999px;
