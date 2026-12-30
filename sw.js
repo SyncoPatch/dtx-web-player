@@ -1,7 +1,7 @@
 // App-shell service worker: cache-first for the static shell so the app
 // loads offline (songs already live in IndexedDB). Bump VERSION on deploys
 // that change any shell file.
-const VERSION = 'dtx-shell-v58';
+const VERSION = 'dtx-shell-v64';
 // onnxruntime's 25 MB wasm is cached on first use instead of with the shell,
 // in its own cache that survives shell updates (named by the vendored version).
 const ORT_CACHE = 'dtx-ort-1.29.0';
@@ -88,7 +88,9 @@ const SHELL = [
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
-    caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()),
+    caches.open(VERSION)
+      .then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' }))))
+      .then(() => self.skipWaiting()),
   );
 });
 

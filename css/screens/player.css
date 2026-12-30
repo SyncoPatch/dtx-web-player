@@ -1197,7 +1197,7 @@
   [data-style="arcade"] .transport,
   [data-style="arcade"] .player-controls {
     --tap-player: 34px;
-    min-height: 42px;
+    min-height: 46px;
     padding: 4px 12px calc(4px + var(--safe-bottom));
     gap: var(--sp-1) var(--sp-3);
     border-top: 1px solid color-mix(in srgb, var(--accent) 60%, transparent);
@@ -1207,21 +1207,23 @@
   [data-style="arcade"][data-mode="light"] .transport {
     background: linear-gradient(0deg, color-mix(in srgb, var(--accent) 8%, var(--surface-1)), var(--surface-1));
   }
-  [data-style="arcade"] #screen-player { --transport-h: 42px; }
-  /* While playing, the single-row desktop dock gets leaner still (and its
-     glow quieter). Two-row / touch transports keep their sizes below. */
+  [data-style="arcade"] #screen-player { --transport-h: 46px; }
+  /* While playing, the single-row desktop dock only quiets its glow — no
+     height/padding change, so Play ↔ Pause causes zero layout shift. */
   @media (min-width: 1100px) and (pointer: fine) {
     [data-style="arcade"] .app[data-playing] .transport,
     [data-style="arcade"] .app[data-playing] .player-controls,
     [data-style="arcade"] #screen-player.is-playing .transport {
-      --tap-player: 32px;
-      min-height: 38px;
-      padding-block: 2px calc(2px + var(--safe-bottom));
       box-shadow: 0 -1px 8px -4px color-mix(in srgb, var(--accent) 45%, transparent);
     }
-    [data-style="arcade"] .app[data-playing] #screen-player { --transport-h: 38px; }
   }
-  [data-style="arcade"] .btn-play { box-shadow: none; }
+  [data-style="arcade"] .btn-play {
+    width: calc(var(--tap-player) + 4px) !important;
+    height: calc(var(--tap-player) + 4px);
+    min-height: calc(var(--tap-player) + 4px) !important;
+    box-shadow: none;
+  }
+  [data-style="arcade"] .btn-play .icon { width: 20px; height: 20px; }
   /* NEX+AGE: dark smoked-steel transport key with a crisp gold edge + icon. */
   [data-style="arcade"]:is([data-mode="dark"], :not([data-mode])) .btn-play {
     --btn-bg: #1d2230;

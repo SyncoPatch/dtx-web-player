@@ -2049,10 +2049,15 @@ export class Player {
       }
       if (disp.hitLine) {
         const hb = skin?.hitBar;
+        // Overhang onto the metallic side rails only exists with Dark: Off;
+        // with the rails hidden (Dark: Half) the bar stays flush to the highway.
+        const over = dark === 'off' ? 6 : 0;
+        const glowOver = dark === 'off' ? 7 : 0;
+        const coreOver = dark === 'off' ? 5 : 0;
         if (hb) {
           // The skin hit bar is a small tile; stretch it across the lanes.
           const h = Math.max(4, Math.min(12, hb.height));
-          g.drawImage(hb, x0 - 6, hitY - h / 2, chartW + 12, h);
+          g.drawImage(hb, x0 - over, hitY - h / 2, chartW + over * 2, h);
         } else if (modern) {
           // Modern Apple Music / Hi-Fi hit line: strictly flush inside the
           // highway [x0+1, x0+chartW-1] with a clean 2px core, soft clipped
@@ -2090,13 +2095,13 @@ export class Player {
             this._hitGradKey = gradKey;
           }
           g.fillStyle = this._hitGrad;
-          g.fillRect(x0 - 7, hitY - halfH, chartW + 14, halfH * 2);
+          g.fillRect(x0 - glowOver, hitY - halfH, chartW + glowOver * 2, halfH * 2);
           if (gitadora) {
             g.fillStyle = hlCore;
-            g.fillRect(x0 - 6, hitY - 1.25, chartW + 12, 2.5);
+            g.fillRect(x0 - over, hitY - 1.25, chartW + over * 2, 2.5);
             g.fillStyle = darkHighway ? '#ffffff' : '#141828';
             g.globalAlpha = darkHighway ? 0.88 : 0.42;
-            g.fillRect(x0 - 5, hitY - 0.5, chartW + 10, 1);
+            g.fillRect(x0 - coreOver, hitY - 0.5, chartW + coreOver * 2, 1);
             g.globalAlpha = 1;
           }
         }
@@ -2443,7 +2448,7 @@ export class Player {
     const gaugeBandH = gitadora ? 34 : 0;
     const padDrawn = new Array(lanes.length).fill(false);
     // Draw the stage pad-shelf background FIRST so skin 7_pads.png sits cleanly on top!
-    if (gitadora && dark !== 'full') {
+    if (gitadora && dark === 'off') {
       const shelfY = disp.reverse ? y0 : hitY + 3;
       const shelfH = Math.max(0, (disp.reverse ? hitY - y0 : y1 - hitY) - 3);
       if (shelfH >= 28) {
