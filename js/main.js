@@ -6450,6 +6450,7 @@ $('cat-yt-close').addEventListener('click', () => stopPreview());
 // ---- catalog: download queue ----
 
 let catQueueState = { items: [], counts: {}, active: false, running: null };
+let catQueueMin = false; // queue collapsed to its floating FAB
 let catQueueByUid = new Map();
 let catBusyArchives = new Set(); // archiveKey of every queued / running / done queue item
 let catQueueRaf = 0;
@@ -6564,11 +6565,25 @@ function paintQueue() {
   const pending = queued + (running ? 1 : 0);
   const finished = items.length - pending;
 
+  const pct = running ? itemPercent(running) : pending ? 0 : 100;
+  if (!items.length) catQueueMin = false; // the next batch starts expanded
   $('cat-queue').hidden = !items.length;
+  $('cat-queue').classList.toggle('is-min', catQueueMin);
+  $('catq-fab').hidden = !catQueueMin;
+  $('catq-panel').hidden = catQueueMin;
+  const ring = $('catq-ring-fg');
+  const circ = 2 * Math.PI * 17;
+  ring.style.strokeDasharray = `${circ}`;
+  ring.style.strokeDashoffset = `${circ * (1 - pct / 100)}`;
+  const badge = $('catq-fab-badge');
+  badge.textContent = String(pending || failed);
+  badge.hidden = !pending && !failed;
+  badge.classList.toggle('has-error', !pending && failed > 0);
+  $('catq-fab').title = pending ? `Show downloads · ${pct}%` : 'Show downloads';
   $('catq-title').textContent = running ? running.entry.title : pending ? 'Starting…' : 'Downloads finished';
   $('catq-phase').textContent = running ? (running.phase ? dlProgressText(running) : 'Connecting…')
     : failed ? `${failed} failed — Retry failed to try again` : '';
-  $('catq-fill').style.width = `${running ? itemPercent(running) : pending ? 0 : 100}%`;
+  $('catq-fill').style.width = `${pct}%`;
   $('catq-counts').textContent = `${queued} queued · ${done} done · ${failed} failed`;
   $('catq-cancel-all').disabled = !pending;
   $('catq-retry').disabled = !failed;
@@ -6804,6 +6819,8 @@ $('catq-toggle').onclick = () => {
 $('catq-cancel-all').onclick = () => catQueue.cancelAll();
 $('catq-retry').onclick = () => catQueue.retryFailed();
 $('catq-clear').onclick = () => catQueue.clearFinished();
+$('catq-min').onclick = () => { catQueueMin = true; paintQueue(); };
+$('catq-fab').onclick = () => { catQueueMin = false; paintQueue(); };
 
 window.addEventListener('beforeunload', (e) => {
   if (!catQueueState.active) return;

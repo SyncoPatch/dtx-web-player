@@ -557,13 +557,23 @@
   #cat-yt-artist { color: var(--text-2); font-weight: var(--fw-regular); }
 
   /* ---- Background download queue -------------------------------------- */
+  /* Floats bottom-right; minimizes to a 44px progress-ring FAB. */
   .cat-queue {
     position: fixed;
     z-index: var(--z-dock);
-    left: calc(var(--nav-w, 0px) + var(--sp-4) + var(--safe-left));
+    left: auto;
+    right: calc(var(--sp-4) + var(--safe-right));
     bottom: calc(var(--sp-4) + var(--safe-bottom));
-    width: min(420px, calc(100vw - var(--nav-w, 0px) - 32px));
+    width: min(440px, calc(100vw - var(--nav-w, 0px) - 32px));
     max-height: 50dvh;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+  }
+  .cat-queue.is-min { width: auto; }
+  .catq-panel {
+    align-self: stretch;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
@@ -574,6 +584,67 @@
     -webkit-backdrop-filter: var(--glass-filter);
     backdrop-filter: var(--glass-filter);
     box-shadow: var(--shadow-3);
+    overflow: hidden;
+  }
+  .catq-panel[hidden] { display: none; }
+  .catq-fab {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    background: var(--glass-strong);
+    -webkit-backdrop-filter: var(--glass-filter);
+    backdrop-filter: var(--glass-filter);
+    box-shadow: var(--shadow-3);
+    color: var(--text);
+    cursor: pointer;
+  }
+  .catq-fab[hidden] { display: none; }
+  .catq-fab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .catq-ring {
+    position: absolute;
+    inset: -1px;
+    width: 44px;
+    height: 44px;
+    transform: rotate(-90deg);
+    pointer-events: none;
+  }
+  .catq-ring-bg { fill: none; stroke: var(--border); stroke-width: 2.5; }
+  .catq-ring-fg {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2.5;
+    stroke-linecap: round;
+    transition: stroke-dashoffset var(--dur-2) var(--ease-out);
+  }
+  .catq-fab-badge {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-contrast);
+    font-size: 10px;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .catq-fab-badge[hidden] { display: none; }
+  .catq-fab-badge.has-error { background: var(--danger); color: #fff; }
+  /* The preview dock (also bottom-right) rides above the queue. */
+  #screen-catalog:has(#cat-queue:not([hidden]):not(.is-min)) #cat-yt-dock {
+    bottom: calc(var(--sp-4) + var(--safe-bottom) + 110px);
+  }
+  #screen-catalog:has(#cat-queue.is-min:not([hidden])) #cat-yt-dock {
+    bottom: calc(var(--sp-4) + var(--safe-bottom) + 56px);
   }
   .catq-head {
     display: flex;
@@ -1026,10 +1097,6 @@
       grid-template-columns: repeat(auto-fill, minmax(min(380px, 100%), 1fr));
       gap: var(--sp-2);
     }
-    /* The queue dock clears the facet pane. */
-    [data-style="studio"] #screen-catalog:has(.cat-workspace #cat-filters):not(.view-packs) .cat-queue {
-      left: calc(248px + var(--sp-4) + var(--safe-left));
-    }
   }
   [data-style="studio"] .cat-card {
     border-radius: var(--radius-sm);
@@ -1181,27 +1248,19 @@
       -webkit-backdrop-filter: var(--arc-blur);
       backdrop-filter: var(--arc-blur);
     }
-    /* The queue joins the flow under the split instead of floating over the
-       showcase's buttons. */
+    /* The queue floats over the right (wheel) half, clear of the showcase. */
     [data-style="arcade"] #screen-catalog:not(.view-packs):has(#cat-arcade-showcase:not([hidden])) .cat-queue {
-      position: relative;
-      left: auto;
-      bottom: auto;
-      flex: 0 0 auto;
-      width: auto;
-      max-height: 30dvh;
-      margin: 0 var(--gutter) var(--sp-3);
-      overflow: hidden;
+      max-width: min(460px, calc(50vw - 28px));
+      bottom: calc(36px + var(--sp-3));
     }
     [data-style="arcade"] #screen-catalog:not(.view-packs):has(#cat-arcade-showcase:not([hidden])) #catq-list {
-      flex: 1 1 auto;
-      min-height: 0;
-      max-height: 16dvh;
+      max-height: 24dvh;
     }
-  }
-  @media (min-width: 820px) and (max-width: 1099px) {
-    [data-style="arcade"] #screen-catalog:not(.view-packs):has(#cat-arcade-showcase:not([hidden])):has(#cat-queue:not([hidden])) #cat-yt-dock {
-      bottom: revert-layer;
+    [data-style="arcade"] #screen-catalog:not(.view-packs):has(#cat-arcade-showcase:not([hidden])):has(#cat-queue:not([hidden]):not(.is-min)) #cat-yt-dock {
+      bottom: calc(36px + var(--sp-3) + 110px);
+    }
+    [data-style="arcade"] #screen-catalog:not(.view-packs):has(#cat-arcade-showcase:not([hidden])):has(#cat-queue.is-min:not([hidden])) #cat-yt-dock {
+      bottom: calc(36px + var(--sp-3) + 56px);
     }
   }
 
@@ -1623,13 +1682,6 @@
     [data-style="arcade"] #cat-list :is(.cat-levels, .cat-actions) { padding-bottom: 6px; }
   }
 
-  /* ---- Tablet / small laptop: preview dock rides above the queue ------ */
-  @media (max-width: 1099px) {
-    #screen-catalog:has(#cat-queue:not([hidden])) #cat-yt-dock {
-      bottom: calc(var(--sp-4) + var(--safe-bottom) + 110px);
-    }
-  }
-
   /* ---- Phone ---------------------------------------------------------- */
   @media (max-width: 640px) {
     .cat-head .screen-title { font-size: var(--fs-xl); }
@@ -1650,8 +1702,12 @@
       width: auto;
       bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--sp-3));
     }
-    #screen-catalog:has(#cat-queue:not([hidden])) #cat-yt-dock {
+    .cat-queue.is-min { left: auto; }
+    #screen-catalog:has(#cat-queue:not([hidden]):not(.is-min)) #cat-yt-dock {
       bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--sp-3) + 120px);
+    }
+    #screen-catalog:has(#cat-queue.is-min:not([hidden])) #cat-yt-dock {
+      bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--sp-3) + 56px);
     }
   }
 }
