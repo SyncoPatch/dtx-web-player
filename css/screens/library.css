@@ -713,7 +713,9 @@
     background: var(--surface-2);
     border-color: var(--border-strong);
   }
-  [data-style="modern"] .song-card.is-previewing {
+  [data-style="modern"] .song-grid[data-view] .song-card.is-previewing,
+  [data-style="modern"] .song-grid[data-view] .song-card.is-previewing:hover,
+  [data-style="modern"] .song-grid[data-view] .song-card.is-previewing:focus-within {
     border-color: var(--accent);
     box-shadow: 0 0 0 2px var(--accent-soft);
   }

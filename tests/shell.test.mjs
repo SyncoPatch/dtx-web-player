@@ -129,7 +129,7 @@ test('design-system files are precached and VERSION bumped', () => {
     assert.ok(existsSync(join(ROOT, f)), `${f} exists`);
     assert.ok(SHELL_SET.has(f), `${f} in SHELL`);
   }
-  assert.match(SW, /const VERSION = 'dtx-shell-v56';/);
+  assert.match(SW, /const VERSION = 'dtx-shell-v57';/);
   for (const f of [
     'assets/arcade-dark-bg.webp', 'assets/arcade-light-bg.webp', 'assets/default-jacket.webp',
     'fonts/barlow-condensed-600.woff2', 'fonts/barlow-condensed-700.woff2',
