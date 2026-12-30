@@ -1,0 +1,655 @@
+/* ==========================================================================
+   Aesthetics — shape, type and personality per [data-style].
+   Colors live in modes.css; this file only references semantic tokens so
+   each aesthetic works in both Dark and Light / High-Contrast.
+   ========================================================================== */
+
+@layer themes {
+  /* ------------------------------------------------------------------------
+     MODERN — Modern Music App (default)
+     Minimal, artwork-forward, frosted glass, generous 14–18px radii.
+     ------------------------------------------------------------------------ */
+  :root,
+  :root[data-style="modern"] {
+    --font-ui: var(--font-sans);
+    --font-display: var(--font-sans);
+    --font-readout: var(--font-sans);
+    --radius-xs: 8px;
+    --radius-sm: 10px;
+    --radius-md: 14px;
+    --radius-lg: 18px;
+    --radius-xl: 24px;
+    --radius-art: 14px;
+    --radius-btn: var(--radius-pill);
+    --radius-input: 12px;
+    --radius-chip: var(--radius-pill);
+    --border-w: 1px;
+    --blur: 18px;
+    --tracking-display: -0.02em;
+    --tracking-label: 0.005em;
+    --label-transform: none;
+    --label-weight: var(--fw-medium);
+    --readout-variant: tabular-nums;
+    --card-min: 172px;
+    --card-pad: var(--sp-3);
+    --chamfer: 0px;
+    --glass-filter: blur(var(--blur)) saturate(var(--glass-sat));
+  }
+
+  /* ------------------------------------------------------------------------
+     STUDIO — Studio DAW / Pro Practice Console
+     Matte graphite, tight hardware radii, tabular mono readouts, compact rows.
+     ------------------------------------------------------------------------ */
+  :root[data-style="studio"] {
+    --font-ui: var(--font-sans);
+    --font-display: var(--font-sans);
+    --font-readout: var(--font-mono);
+    --radius-xs: 3px;
+    --radius-sm: 5px;
+    --radius-md: 6px;
+    --radius-lg: 7px;
+    --radius-xl: 8px;
+    --radius-art: 4px;
+    --radius-btn: 5px;
+    --radius-input: 5px;
+    --radius-chip: 4px;
+    --border-w: 1px;
+    --blur: 0px;
+    --tracking-display: -0.005em;
+    --tracking-label: 0.08em;
+    --label-transform: uppercase;
+    --label-weight: var(--fw-semibold);
+    --readout-variant: tabular-nums slashed-zero;
+    --card-min: 156px;
+    --card-pad: var(--sp-2);
+    --sidebar-w: 220px;
+    --chamfer: 0px;
+    --glass-filter: none;
+    --control-h: 32px;
+    --control-h-sm: 26px;
+    --tap-player: 36px;
+  }
+  @media (pointer: coarse) {
+    :root[data-style="studio"] {
+      --control-h: 44px;
+      --control-h-sm: 38px;
+      --tap-player: 48px;
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     ARCADE — Arcade Drum Cabinet / Rhythm Stage
+     Flat frosted glass, crisp 2–6px architectural corners, Barlow Condensed
+     display type. Konasute / NEX+AGE (dark) · GALAXY WAVE (light).
+     ------------------------------------------------------------------------ */
+  :root[data-style="arcade"] {
+    --font-ui: var(--font-sans);
+    --font-display: "Barlow Condensed", "DIN Condensed", "Arial Narrow", system-ui, sans-serif;
+    --font-readout: var(--font-condensed);
+    --radius-xs: 2px;
+    --radius-sm: 3px;
+    --radius-md: 4px;
+    --radius-lg: 6px;
+    --radius-xl: 6px;
+    --radius-art: 3px;
+    --radius-btn: 3px;
+    --radius-input: 3px;
+    --radius-chip: 2px;
+    --border-w: 1px;
+    --blur: 14px;
+    --tracking-display: 0.02em;
+    --tracking-label: 0.12em;
+    --label-transform: uppercase;
+    --label-weight: var(--fw-bold);
+    --readout-variant: tabular-nums;
+    --card-min: 168px;
+    --card-pad: var(--sp-3);
+    --chamfer: 0px;
+    --glass-filter: blur(var(--blur)) saturate(140%);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Personality rules (component-level flourishes that differ per aesthetic).
+   In the `personality` layer (ordered after components and screens) so these
+   flourishes win over aesthetic-neutral defaults regardless of specificity.
+   -------------------------------------------------------------------------- */
+@layer personality {
+  /* ---- Modern: soft glass + lift on hover ----------------------------- */
+  [data-style="modern"] .card,
+  [data-style="modern"] .song-card {
+    transition: transform var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out),
+      background-color var(--dur-2);
+  }
+  @media (hover: hover) {
+    [data-style="modern"] .song-card:hover {
+      transform: translateY(-2px);
+      box-shadow: var(--shadow-2);
+    }
+  }
+  [data-style="modern"] .song-card .art {
+    box-shadow: var(--art-shadow, var(--shadow-2));
+  }
+  @media (hover: hover) {
+    [data-style="modern"] .card:hover {
+      box-shadow: var(--elev-card, var(--shadow-2));
+    }
+  }
+  /* Frosted chrome: sidebar + screen headers float over content. */
+  [data-style="modern"] .app-nav {
+    box-shadow: 1px 0 0 var(--border);
+    border-right-color: transparent;
+  }
+  [data-style="modern"] .nav-item[aria-current="page"] {
+    font-weight: var(--fw-semibold);
+  }
+
+  /* ---- Modern + Studio: subtle screen fade-in (main.js showScreen) ---- */
+  :is([data-style="modern"], [data-style="studio"], :root:not([data-style])) .screen.is-entering {
+    animation: screen-enter 200ms var(--ease-out) both;
+  }
+  @keyframes screen-enter {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :is([data-style="modern"], [data-style="studio"], :root:not([data-style])) .screen.is-entering {
+      animation-duration: 80ms;
+    }
+  }
+
+  /* ---- Studio: hardware console -------------------------------------- */
+  [data-style="studio"] .btn:not(.btn-ghost),
+  [data-style="studio"] .seg,
+  [data-style="studio"] .field,
+  [data-style="studio"] select {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 0 rgba(0, 0, 0, 0.35);
+  }
+  [data-style="studio"][data-mode="light"] .btn:not(.btn-ghost),
+  [data-style="studio"][data-mode="light"] .seg,
+  [data-style="studio"][data-mode="light"] .field,
+  [data-style="studio"][data-mode="light"] select {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 1px 0 rgba(28, 25, 23, 0.12);
+  }
+  [data-style="studio"] .readout,
+  [data-style="studio"] .time,
+  [data-style="studio"] .song-meta .num,
+  [data-style="studio"] .diff-chip .lv {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums slashed-zero;
+    letter-spacing: 0;
+  }
+  [data-style="studio"] .section-label,
+  [data-style="studio"] .nav-label,
+  [data-style="studio"] .field-label,
+  [data-style="studio"] th {
+    font-size: var(--fs-2xs);
+  }
+  [data-style="studio"] .song-card {
+    border-color: var(--border);
+  }
+  [data-style="studio"] .song-card .art {
+    filter: saturate(0.85);
+  }
+  /* LED-style status dot on active items. */
+  [data-style="studio"] .nav-item[aria-current="page"]::before {
+    content: "";
+    position: absolute;
+    left: 6px;
+    top: 50%;
+    width: 4px;
+    height: 4px;
+    margin-top: -2px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  [data-style="studio"] .meter,
+  [data-style="studio"] input[type="range"] {
+    accent-color: var(--accent);
+  }
+  /* Flat DAW chrome: hairline separators, no blur, no glow. */
+  [data-style="studio"] .app-nav {
+    background: var(--nav-bg);
+    border-color: var(--hairline, var(--border));
+    box-shadow: none;
+  }
+  [data-style="studio"] .screen-header {
+    background: var(--pane-head-bg, var(--surface-1));
+    border-bottom-color: var(--hairline, var(--border));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  [data-style="studio"] .screen-title {
+    font-size: var(--fs-lg);
+    font-weight: var(--fw-semibold);
+  }
+  [data-style="studio"] .screen-body {
+    background: var(--pane-bg, transparent);
+  }
+  /* Recessed LCD readout: <span class="lcd">…</span> or .readout.lcd */
+  [data-style="studio"] .lcd {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 24px;
+    padding: 0 var(--sp-2);
+    border: 1px solid var(--lcd-border);
+    border-radius: var(--radius-xs);
+    background: var(--lcd-bg);
+    box-shadow: var(--lcd-inset);
+    color: var(--lcd-text);
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums slashed-zero;
+    letter-spacing: 0.02em;
+  }
+  [data-style="studio"] .lcd .dim,
+  [data-style="studio"] .lcd small {
+    color: var(--lcd-text-dim);
+  }
+  @media (min-width: 641px) {
+    /* Segmented workspace tabs: LED sits inside the left padding. */
+    [data-style="studio"] .app-nav :is([data-nav="library"], [data-nav="catalog"])[aria-current="page"]::before {
+      left: 7px;
+    }
+  }
+
+  /* ---- Arcade: flat frosted cabinet framing ---------------------------
+     Subtle by design: 1px hairlines, 2–6px corners, no neon glows, no
+     chamfer clip-paths. Frosted glass (--glass-filter) on chrome only.   */
+  [data-style="arcade"] .song-card {
+    background: var(--surface-1);
+    border-color: var(--border);
+  }
+  @media (hover: hover) {
+    [data-style="arcade"] .song-card:hover {
+      border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+      box-shadow: var(--shadow-1);
+    }
+  }
+  [data-style="arcade"] .song-card:focus-visible {
+    border-color: var(--accent);
+  }
+  [data-style="arcade"] .screen-title,
+  [data-style="arcade"] .song-title,
+  [data-style="arcade"] .player-title {
+    font-family: var(--font-display);
+    text-transform: uppercase;
+    letter-spacing: var(--tracking-display);
+  }
+  [data-style="arcade"] .diff-chip {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--diff) 55%, transparent);
+    text-shadow: none;
+  }
+  [data-style="arcade"] .nav-item[aria-current="page"] {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  [data-style="arcade"] .btn-primary {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    box-shadow: none;
+  }
+  @media (hover: hover) {
+    [data-style="arcade"] .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+  }
+  /* NEX+AGE: restrained gold — dark smoked-steel fill, crisp gold edge. */
+  [data-style="arcade"]:is([data-mode="dark"], :not([data-mode])) .btn-primary {
+    background: linear-gradient(180deg, rgba(40, 44, 54, 0.94), rgba(24, 28, 36, 0.96));
+    color: #f4f7fc;
+    border: 1.5px solid #f0c929;
+  }
+  @media (hover: hover) {
+    [data-style="arcade"]:is([data-mode="dark"], :not([data-mode])) .btn-primary:hover {
+      background:
+        linear-gradient(rgba(240, 201, 41, 0.16), rgba(240, 201, 41, 0.16)),
+        linear-gradient(180deg, rgba(40, 44, 54, 0.94), rgba(24, 28, 36, 0.96));
+      border-color: #f0c929;
+    }
+  }
+  [data-style="arcade"] .stage-frame {
+    border: 1px solid var(--border);
+    box-shadow: none;
+  }
+  [data-style="arcade"] .readout,
+  [data-style="arcade"] .time {
+    font-family: var(--font-readout);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.04em;
+  }
+  /* Frosted header over the procedural backdrop. */
+  [data-style="arcade"] .screen-header {
+    background: color-mix(in srgb, var(--bg) 58%, transparent);
+  }
+  [data-style="arcade"] .screen-title {
+    font-weight: var(--fw-bold);
+    letter-spacing: 0.04em;
+  }
+  [data-style="arcade"] .section-label {
+    color: var(--accent);
+  }
+  /* Difficulty strip vars feed chips when present. */
+  [data-style="arcade"] :is(.diff-chip, .cat-lv).bsc { --diff: var(--strip-bsc, var(--diff-bsc)); }
+  [data-style="arcade"] :is(.diff-chip, .cat-lv).adv { --diff: var(--strip-adv, var(--diff-adv)); }
+  [data-style="arcade"] :is(.diff-chip, .cat-lv).ext { --diff: var(--strip-ext, var(--diff-ext)); }
+  [data-style="arcade"] :is(.diff-chip, .cat-lv).mas { --diff: var(--strip-mas, var(--diff-mas)); }
+
+  /* Cabinet header (top bar ≥641px): flat frosted chrome, 1px hairlines. */
+  @media (min-width: 641px) {
+    [data-style="arcade"] .app-nav {
+      background: var(--chrome-bg, var(--nav-bg));
+      -webkit-backdrop-filter: var(--glass-filter);
+      backdrop-filter: var(--glass-filter);
+      border-bottom: 1px solid var(--border);
+      box-shadow: none;
+    }
+    /* Brushed-steel top bevel. */
+    [data-style="arcade"] .app-nav::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      height: 1px;
+      background: var(--neon-edge);
+      pointer-events: none;
+    }
+    [data-style="arcade"] .app-nav :is([data-nav="library"], [data-nav="catalog"]) {
+      background: transparent;
+      border-radius: var(--radius-sm);
+    }
+    /* DRUMS mode badge: a small flat steel tag after the brand. */
+    [data-style="arcade"] .nav-brand::after {
+      content: "DRUMS";
+      flex: none;
+      padding: 1px 6px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-xs);
+      background: rgba(196, 210, 228, 0.08);
+      color: var(--text-2);
+      font-family: var(--font-display);
+      font-size: 11px;
+      font-weight: var(--fw-semibold);
+      line-height: 1.4;
+      letter-spacing: 0.16em;
+    }
+    /* MUSIC SELECT: --chrome-active surface (dark steel in NEX+AGE, amber in
+       GALAXY WAVE) — flat, no skew, no glow. */
+    [data-style="arcade"] .app-nav .nav-item[aria-current="page"],
+    [data-style="arcade"] .app-nav .nav-item[aria-current="page"] .nav-label {
+      color: var(--chrome-active-text, var(--accent-contrast));
+    }
+    [data-style="arcade"] .app-nav .nav-item[aria-current="page"] {
+      background: var(--chrome-active, var(--accent));
+      font-family: var(--font-display);
+      font-weight: var(--fw-bold);
+      letter-spacing: 0.08em;
+      box-shadow: none;
+    }
+    /* NEX+AGE: 1px gold edge + 2px gold bottom indicator (inset, no layout
+       shift), white legend, gold icon. */
+    [data-style="arcade"]:is([data-mode="dark"], :not([data-mode])) .app-nav .nav-item[aria-current="page"] {
+      box-shadow: inset 0 0 0 1px var(--chrome-active-edge), inset 0 -2px 0 var(--chrome-active-edge);
+    }
+    [data-style="arcade"]:is([data-mode="dark"], :not([data-mode])) .app-nav .nav-item[aria-current="page"] .icon {
+      color: var(--chrome-active-edge);
+    }
+    /* GALAXY WAVE: royal indigo-slate frosted chrome with white legend. */
+    [data-style="arcade"][data-mode="light"] .app-nav {
+      border-bottom: 1px solid rgba(20, 24, 64, 0.35);
+      box-shadow: 0 2px 10px rgba(20, 28, 64, 0.10);
+      color: #fff;
+    }
+    [data-style="arcade"][data-mode="light"] .app-nav :is(.nav-item, .nav-brand, .nav-label) {
+      color: rgba(255, 255, 255, 0.90);
+    }
+    [data-style="arcade"][data-mode="light"] .nav-brand::after {
+      border-color: rgba(255, 255, 255, 0.42);
+      background: rgba(255, 255, 255, 0.10);
+      color: #fff;
+    }
+    [data-style="arcade"][data-mode="light"] .app-nav .nav-item[aria-current="page"],
+    [data-style="arcade"][data-mode="light"] .app-nav .nav-item[aria-current="page"] .nav-label {
+      color: var(--chrome-active-text);
+    }
+    [data-style="arcade"][data-mode="light"] .app-nav .nav-item:not([aria-current="page"]):hover {
+      background: rgba(255, 255, 255, 0.10);
+    }
+  }
+  /* GALAXY WAVE: 1px frosted pearl glass instead of hard ink outlines. */
+  [data-style="arcade"][data-mode="light"] .song-card,
+  [data-style="arcade"][data-mode="light"] .card,
+  [data-style="arcade"][data-mode="light"] .stage-frame {
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-2);
+    background-image: none;
+  }
+  [data-style="arcade"][data-mode="light"] .btn:not(.btn-ghost),
+  [data-style="arcade"][data-mode="light"] .field {
+    border: 1px solid var(--border-strong);
+    box-shadow: none;
+    background-image: none;
+  }
+  [data-style="arcade"][data-mode="light"] :is(.popover, dialog.modal) {
+    border: 1px solid var(--border);
+    background-color: var(--glass-strong);
+    -webkit-backdrop-filter: var(--glass-filter);
+    backdrop-filter: var(--glass-filter);
+    box-shadow: var(--shadow-3);
+  }
+  /* select keeps its background-image chevron (components.css) — ink it. */
+  [data-style="arcade"][data-mode="light"] select {
+    border: 1px solid var(--border-strong);
+    box-shadow: none;
+    background-color: var(--input-bg);
+    background-image: linear-gradient(45deg, transparent 50%, #141828 50%),
+      linear-gradient(135deg, #141828 50%, transparent 50%);
+  }
+  [data-style="arcade"][data-mode="light"] :is(.btn, .field, select):focus-visible,
+  [data-style="arcade"][data-mode="light"] .song-card:focus-visible {
+    /* Visually a 2px solid amber border without a 1px layout shift. */
+    border-color: #e07b24;
+    box-shadow: inset 0 0 0 1px #e07b24;
+    outline: none;
+  }
+  [data-style="arcade"][data-mode="light"] .diff-chip {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--diff) 60%, transparent);
+    text-shadow: none;
+  }
+
+  /* ---- Arcade: cabinet corner brackets ---------------------------------
+     Thin 1px brackets (top-right + bottom-left) and a brushed top rim,
+     painted INSIDE showcases + dialogs via an ::after overlay.            */
+  [data-style="arcade"] :is(#lib-arcade-showcase, #cat-arcade-showcase)::after,
+  [data-style="arcade"] dialog.modal::after {
+    --bk: var(--tier, var(--accent));
+    --bk-len: 18px;
+    --bk-w: 1px;
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+    background:
+      linear-gradient(var(--bk), var(--bk)) 100% 0 / var(--bk-len) var(--bk-w) no-repeat,
+      linear-gradient(var(--bk), var(--bk)) 100% 0 / var(--bk-w) var(--bk-len) no-repeat,
+      linear-gradient(var(--bk), var(--bk)) 0 100% / var(--bk-len) var(--bk-w) no-repeat,
+      linear-gradient(var(--bk), var(--bk)) 0 100% / var(--bk-w) var(--bk-len) no-repeat,
+      var(--neon-edge) 50% 0 / 80% 1px no-repeat;
+  }
+  [data-style="arcade"] dialog.modal::after {
+    --bk: var(--accent);
+    --bk-len: 14px;
+  }
+  /* Dialog chrome: flat hairline header, condensed title. */
+  [data-style="arcade"] dialog.modal {
+    border-color: var(--border-strong);
+  }
+  [data-style="arcade"] .modal-header {
+    background: transparent;
+    border-bottom-color: var(--border);
+  }
+  [data-style="arcade"] .modal-header h2 {
+    font-family: var(--font-display);
+    font-weight: var(--fw-bold);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  /* ---- Arcade: procedural stage backdrop behind the menu screens -------
+     ::before paints behind the screen's content (isolated stacking context).
+     A soft scrim over the self-hosted WebP backdrop per mode; the
+     [data-has-menu-skin] rules below replace it with the skin background. */
+  [data-style="arcade"] :is(#screen-select, #screen-catalog) {
+    position: relative;
+    isolation: isolate;
+  }
+  [data-style="arcade"] :is(#screen-select, #screen-catalog)::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+  }
+  [data-style="arcade"]:is([data-mode="dark"], :not([data-mode])) :is(#screen-select, #screen-catalog)::before {
+    background:
+      linear-gradient(180deg, rgba(10, 12, 18, 0.28), rgba(10, 12, 18, 0.52)),
+      url('../../assets/arcade-dark-bg.webp') center / cover no-repeat,
+      #0a0c12;
+  }
+  /* GALAXY WAVE: luminous pearl backdrop. */
+  [data-style="arcade"][data-mode="light"] :is(#screen-select, #screen-catalog)::before {
+    background:
+      url('../../assets/arcade-light-bg.webp') center / cover no-repeat,
+      #f4f6fc;
+  }
+
+  /* ---- Arcade + DTXManiaNX menu skin ----------------------------------
+     main.js sets :root[data-has-menu-skin="true"] and the custom props
+     --skin-menu-bg / --skin-header-img / --skin-footer-img /
+     --skin-status-img / --skin-preimage to url("blob:…") (or removes them).
+     A readability scrim always sits between the art and the UI.           */
+  [data-style="arcade"][data-has-menu-skin="true"] :is(#screen-select, #screen-catalog)::before {
+    background:
+      linear-gradient(180deg, rgba(6, 6, 14, 0.68), rgba(6, 6, 14, 0.82)),
+      var(--skin-menu-bg, none) center / cover no-repeat,
+      var(--bg);
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  [data-style="arcade"][data-mode="light"][data-has-menu-skin="true"] :is(#screen-select, #screen-catalog)::before {
+    background:
+      linear-gradient(180deg, rgba(244, 246, 252, 0.84), rgba(244, 246, 252, 0.92)),
+      var(--skin-menu-bg, none) center / cover no-repeat,
+      var(--bg);
+  }
+  @media (min-width: 641px) {
+    [data-style="arcade"][data-has-menu-skin="true"] .app-nav {
+      background:
+        linear-gradient(180deg, rgba(10, 12, 18, 0.55), rgba(10, 12, 18, 0.78)),
+        var(--skin-header-img, none) center / cover no-repeat,
+        var(--chrome-bg, var(--nav-bg));
+    }
+    /* Indigo scrim keeps the white legend readable over the skin art. */
+    [data-style="arcade"][data-mode="light"][data-has-menu-skin="true"] .app-nav {
+      background:
+        linear-gradient(180deg, rgba(36, 44, 108, 0.82), rgba(36, 44, 108, 0.92)),
+        var(--skin-header-img, none) center / cover no-repeat,
+        var(--chrome-bg);
+    }
+  }
+
+  /* ---- Arcade cabinet footer: key legend bar --------------------------
+     <footer class="arcade-footer" aria-hidden="true">
+       <span class="af-key"><kbd>↑↓</kbd>Select</span> … </footer>
+     A flex child of .app-main (after the screens). Arcade only; hidden on
+     the Player, in Zen and on narrow phones.                              */
+  .arcade-footer { display: none; }
+  @media (min-width: 820px) {
+    [data-style="arcade"] .app:not([data-screen="player"]):not([data-zen]) .arcade-footer {
+      position: relative;
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--sp-5);
+      height: 30px;
+      padding: 0 calc(var(--gutter) + var(--safe-right)) 0 var(--gutter);
+      overflow: hidden;
+      border-top: 1px solid var(--border);
+      background:
+        linear-gradient(180deg, rgba(10, 12, 18, 0.40), rgba(10, 12, 18, 0.60)),
+        var(--skin-footer-img, none) center / cover no-repeat,
+        var(--chrome-bg, var(--nav-bg));
+      -webkit-backdrop-filter: var(--glass-filter);
+      backdrop-filter: var(--glass-filter);
+      color: var(--text-2);
+      font-family: var(--font-display);
+      font-size: var(--fs-2xs);
+      font-weight: var(--fw-bold);
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      user-select: none;
+    }
+  }
+  [data-style="arcade"] .arcade-footer::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 1px;
+    background: var(--neon-edge);
+    pointer-events: none;
+  }
+  [data-style="arcade"] .arcade-footer :is(.af-key, .af-item) {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  [data-style="arcade"] .arcade-footer kbd {
+    display: inline-grid;
+    place-items: center;
+    min-width: 22px;
+    height: 18px;
+    padding: 0 5px;
+    /* NEX+AGE: matte steel keycap, crisp gold hairline. */
+    border: 1px solid rgba(240, 201, 41, 0.70);
+    border-radius: var(--radius-xs);
+    background: rgba(196, 210, 228, 0.08);
+    color: var(--text);
+    font: inherit;
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    box-shadow: none;
+  }
+  /* GALAXY WAVE footer: royal indigo-slate frosted strip, white legend,
+     pearl keycaps with an amber hairline (matches the ≥641px header). */
+  @media (min-width: 820px) {
+    [data-style="arcade"][data-mode="light"] .app:not([data-screen="player"]):not([data-zen]) .arcade-footer {
+      border-top: 1px solid rgba(20, 24, 64, 0.35);
+      background:
+        linear-gradient(180deg, rgba(36, 44, 108, 0.82), rgba(36, 44, 108, 0.92)),
+        var(--skin-footer-img, none) center / cover no-repeat,
+        var(--chrome-bg);
+      color: rgba(255, 255, 255, 0.88);
+    }
+  }
+  [data-style="arcade"][data-mode="light"] .arcade-footer kbd {
+    border-color: rgba(224, 123, 36, 0.85);
+    background: rgba(255, 255, 255, 0.14);
+    color: #fff;
+  }
+
+  /* GALAXY WAVE: indigo section labels, soft amber hover frame. */
+  [data-style="arcade"][data-mode="light"] .section-label {
+    color: var(--accent-2);
+  }
+  @media (hover: hover) {
+    [data-style="arcade"][data-mode="light"] .song-card:hover {
+      border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+      box-shadow: 0 2px 10px rgba(20, 28, 64, 0.10);
+    }
+  }
+}
