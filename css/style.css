@@ -678,6 +678,18 @@ input[type="range"] { accent-color: var(--accent); }
   color: var(--dim); font-size: 11px; padding: 1px 8px; cursor: help;
   white-space: nowrap;
 }
+/* Precomputed chart quality (quality.json): "★ 4.6" for full-mix charts, "🎛 Stem chart" otherwise. */
+.cat-rating {
+  flex: 0 0 auto;
+  border: 1px solid var(--border); border-radius: 999px;
+  color: var(--dim); font-size: 11px; font-weight: 600; padding: 1px 8px; cursor: help;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.cat-rating.q-gold { color: #f2c94c; border-color: rgba(242, 201, 76, 0.55); background: rgba(242, 201, 76, 0.10); }
+.cat-rating.q-good { color: #6fcf97; border-color: rgba(111, 207, 151, 0.5); background: rgba(111, 207, 151, 0.08); }
+.cat-rating.q-mid { color: #a8b4c8; border-color: rgba(168, 180, 200, 0.45); }
+.cat-rating.q-low { color: #d9a07a; border-color: rgba(217, 160, 122, 0.45); }
+.cat-rating.q-stem { color: #9bb7ff; border-color: rgba(155, 183, 255, 0.45); font-weight: 400; }
 .cat-pack {
   align-self: flex-start; max-width: 100%;
   background: none; border: 1px dashed var(--border); border-radius: 999px;

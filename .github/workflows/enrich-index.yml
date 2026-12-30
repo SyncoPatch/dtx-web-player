@@ -44,6 +44,11 @@ jobs:
           curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/enrich-cache.json -o build-enrich/enrich-cache.json \
             || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json -o build-enrich/enrich-cache.json \
             || rm -f build-enrich/enrich-cache.json
+          # Optional: .dtx-harvested #ARTIST / #GENRE from rate-index.yml. Kept
+          # outside build-enrich/ so it is never republished by this workflow.
+          curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/quality.json -o quality.json \
+            || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/quality.json -o quality.json \
+            || rm -f quality.json
 
       # Optional NLP packages give better romaji / pinyin; enrich.py falls back
       # to js/data/cjk-readings.json without them, so a failed install is fine.
@@ -56,11 +61,12 @@ jobs:
           MAX_LOOKUPS: ${{ github.event_name == 'workflow_dispatch' && inputs.max_lookups || '400' }}
         run: |
           case "$MAX_LOOKUPS" in ''|*[!0-9]*) echo "max_lookups must be a whole number: $MAX_LOOKUPS"; exit 1;; esac
-          python3 tools/catalog-sync/enrich.py \
-            --catalog community.json \
+          set -- --catalog community.json \
             --out build-enrich/search-index.json \
             --cache build-enrich/enrich-cache.json \
             --max-lookups "$MAX_LOOKUPS"
+          if [ -f quality.json ]; then set -- "$@" --quality quality.json; fi
+          python3 tools/catalog-sync/enrich.py "$@"
 
       - name: Validate the search index
         run: |
@@ -81,7 +87,7 @@ jobs:
       # Only the two enrichment files: keep_files leaves community.json untouched.
       - name: Check the publish directory
         run: |
-          rm -f community.json
+          rm -f community.json quality.json
           ls -la build-enrich
           test "$(ls build-enrich | sort | tr '\n' ' ')" = "enrich-cache.json search-index.json "
 
@@ -99,7 +105,9 @@ jobs:
 
       - name: Retry after a dtx-index push race
         if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
-        run: sleep 20
+        run: |
+          rm -f /tmp/ssh-auth.sock
+          sleep 20
 
       - name: Publish to SyncoPatch/dtx-index (retry)
         if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'

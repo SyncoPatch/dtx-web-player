@@ -1,0 +1,155 @@
+name: Rate community index
+
+# Daily offline chart quality pass (docs/AUDIO_CONTRACT.md §9): inspects a
+# bounded batch of uncached packages, scores the hardest chart against its BGM,
+# and harvests .dtx header metadata. Publishes only quality.json +
+# quality-cache.json; community.json is left to sync-catalog.yml.
+on:
+  schedule:
+    - cron: '0 12 * * *' # daily 12:00 UTC
+  workflow_dispatch:
+    inputs:
+      max_charts:
+        description: 'Uncached charts to inspect this run (0 = rebuild quality.json from cache only)'
+        required: false
+        default: '80'
+
+permissions:
+  contents: write
+
+# Same group as sync-catalog.yml / enrich-index.yml: they never publish over each other.
+concurrency:
+  group: catalog-sync
+  cancel-in-progress: false
+
+jobs:
+  rate:
+    runs-on: ubuntu-latest
+    env:
+      # Secrets can't appear in step `if:` conditions; expose a boolean instead.
+      HAS_INDEX_KEY: ${{ secrets.CATALOG_DEPLOY_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # ffmpeg is preinstalled on ubuntu-latest; install only if the image changes.
+      - name: Ensure ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      # Small RAR/7z packages are inspected only when 7z is available.
+      - name: Ensure 7z (optional)
+        continue-on-error: true
+        run: |
+          if ! command -v 7z >/dev/null 2>&1 && ! command -v 7zz >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq p7zip-full
+          fi
+
+      # dtx-index first; the app's own gh-pages/catalog is the fallback home.
+      - name: Download the published catalog and quality cache
+        run: |
+          mkdir -p build-quality
+          curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/community.json -o community.json \
+            || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/community.json -o community.json
+          curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/quality-cache.json -o build-quality/quality-cache.json \
+            || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/quality-cache.json -o build-quality/quality-cache.json \
+            || rm -f build-quality/quality-cache.json
+
+      - name: Rate charts
+        env:
+          GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
+          MAX_CHARTS: ${{ github.event_name == 'workflow_dispatch' && inputs.max_charts || '80' }}
+        run: |
+          case "$MAX_CHARTS" in ''|*[!0-9]*) echo "max_charts must be a whole number: $MAX_CHARTS"; exit 1;; esac
+          node tools/catalog-sync/rate.mjs \
+            --catalog community.json \
+            --out build-quality/quality.json \
+            --cache build-quality/quality-cache.json \
+            --max-charts "$MAX_CHARTS"
+
+      - name: Validate the quality index
+        run: |
+          node -e '
+            const fs = require("fs");
+            const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
+            const q = JSON.parse(fs.readFileSync("build-quality/quality.json", "utf8"));
+            if (q.version !== 1) throw new Error("quality.json needs version 1");
+            if (!isObj(q.ratings)) throw new Error("quality.json needs a ratings object");
+            if (!isObj(q.meta)) throw new Error("quality.json needs a meta object");
+            const c = JSON.parse(fs.readFileSync("build-quality/quality-cache.json", "utf8"));
+            if (!isObj(c.entries)) throw new Error("quality-cache.json needs an entries object");
+            const size = fs.statSync("build-quality/quality.json").size;
+            console.log(`quality index OK: ${Object.keys(q.ratings).length} ratings, ${Object.keys(q.meta).length} meta, ${size} bytes; cache ${Object.keys(c.entries).length} entries`);
+          '
+
+      # Only the two quality files: keep_files leaves everything else untouched.
+      - name: Check the publish directory
+        run: |
+          rm -f community.json
+          ls -la build-quality
+          test "$(ls build-quality | sort | tr '\n' ' ')" = "quality-cache.json quality.json "
+
+      - name: Publish to SyncoPatch/dtx-index
+        id: publish_index
+        if: env.HAS_INDEX_KEY == 'true'
+        continue-on-error: true
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          deploy_key: ${{ secrets.CATALOG_DEPLOY_KEY }}
+          external_repository: SyncoPatch/dtx-index
+          publish_dir: build-quality
+          publish_branch: gh-pages
+          keep_files: true
+
+      - name: Retry after a dtx-index push race
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        run: |
+          rm -f /tmp/ssh-auth.sock
+          sleep 20
+
+      - name: Publish to SyncoPatch/dtx-index (retry)
+        if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          deploy_key: ${{ secrets.CATALOG_DEPLOY_KEY }}
+          external_repository: SyncoPatch/dtx-index
+          publish_dir: build-quality
+          publish_branch: gh-pages
+          keep_files: true
+
+      # Fallback for forks / before the deploy key exists: this repo's gh-pages/catalog.
+      - name: Publish to gh-pages
+        id: publish
+        if: env.HAS_INDEX_KEY != 'true'
+        continue-on-error: true
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: build-quality
+          destination_dir: catalog
+          publish_branch: gh-pages
+          keep_files: true
+
+      # A preview update can push to gh-pages at the same moment; the push is
+      # then rejected. Wait and publish again (it re-fetches gh-pages).
+      - name: Retry after a gh-pages push race
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
+        run: sleep 20
+
+      - name: Publish to gh-pages (retry)
+        if: env.HAS_INDEX_KEY != 'true' && steps.publish.outcome == 'failure'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: build-quality
+          destination_dir: catalog
+          publish_branch: gh-pages
+          keep_files: true

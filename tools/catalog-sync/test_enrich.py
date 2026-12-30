@@ -444,6 +444,41 @@ class TestCacheAndLookups(unittest.TestCase):
             self.assertEqual(idx['artists']['vaundy'], {'al': ['バウンディ']})
             self.assertEqual(idx['artists']['goosehouse'], {'al': ['グースハウス']})
 
+    def test_artistless_rhythm_game_originals_skip_title_only_itunes(self):
+        songs = [song('g:1', 'Qwerty', genre='GITADORA GALAXY WAVE'),
+                 song('g:2', 'Qwerty', pack='DanceDanceRevolution A3'),
+                 song('g:3', 'Qwerty', 'Linkin Park', 'GITADORA GALAXY WAVE')]
+        self.assertTrue(enrich.is_rhythm_game_entry(songs[0]))
+        self.assertTrue(enrich.is_rhythm_game_entry(songs[1]))
+        self.assertTrue(enrich.is_rhythm_game_entry(song('g:4', 'X', sourceId='approved3')))
+        self.assertFalse(enrich.is_rhythm_game_entry(song('g:5', 'X', genre='Rock')))
+        t2s = CJK['t2s']
+        cache = {'version': 1, 'artists': {'linkinpark': {'ts': NOW - 10}}, 'tracks': {
+            # A stale title-only hit from an earlier run.
+            enrich.track_key('Qwerty', '', t2s): {'ts': NOW - 10, 'ar': 'LINKIN PARK', 'gn': 'Rock', 'ab': 'Minutes to Midnight'},
+            enrich.track_key('Qwerty', 'Linkin Park', t2s): {'ts': NOW - 10, 'ab': 'Minutes to Midnight'}}}
+        results = {'country=us': {'results': [itunes('QWERTY', 'LINKIN PARK', 'Minutes to Midnight', 'Rock')]}}
+        # Artist-less game originals (separate catalog: Pass 1 would otherwise borrow g:3's artist).
+        http = FakeHTTP(results)
+        idx = enricher(aliases={}, cache=json.loads(json.dumps(cache)), fetch=http).run(
+            {'songs': songs[:2]}, max_lookups=10)
+        self.assertEqual(http.urls, [])                       # nothing queued
+        for uid in ('g:1', 'g:2'):
+            rec = idx['songs'].get(uid, {})
+            self.assertNotIn('ar', rec)                       # stale cached hit dropped
+            self.assertNotIn('ab', rec)
+        # With a real artist: the cached artist+title hit applies...
+        idx = enricher(aliases={}, cache=json.loads(json.dumps(cache)), fetch=FakeHTTP(results)).run(
+            {'songs': songs[2:]}, max_lookups=10)
+        self.assertEqual(idx['songs']['g:3']['ab'], 'Minutes to Midnight')
+        # ...and without it, a normal artist+title lookup runs.
+        http2 = FakeHTTP(results)
+        cache2 = {'version': 1, 'artists': {'linkinpark': {'ts': NOW - 10}}, 'tracks': {}}
+        idx2 = enricher(aliases={}, cache=cache2, fetch=http2).run({'songs': songs[2:]}, max_lookups=10)
+        self.assertEqual(len(http2.urls), 1)
+        self.assertIn('Linkin', http2.urls[0])
+        self.assertEqual(idx2['songs']['g:3']['ab'], 'Minutes to Midnight')
+
     def test_lookups_fill_cache_and_respect_budget(self):
         http = FakeHTTP({
             'musicbrainz.org': {'artists': [{'name': 'Vaundy', 'score': 100, 'sort-name': 'Vaundy',
@@ -589,9 +624,9 @@ class TestCacheAndLookups(unittest.TestCase):
         seen = []
         real = enrich.Enricher.run
 
-        def spy(self_, catalog, max_lookups=0, new_uids=None):
+        def spy(self_, catalog, max_lookups=0, new_uids=None, quality=None):
             seen.append(new_uids)
-            return real(self_, catalog, 0, new_uids)
+            return real(self_, catalog, 0, new_uids, quality=quality)
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             (d / 'c.json').write_text(json.dumps({'songs': old + [new]}), encoding='utf-8')
@@ -624,6 +659,75 @@ class TestCacheAndLookups(unittest.TestCase):
             cache = json.loads((d / 'cache.json').read_text(encoding='utf-8'))
             self.assertEqual(cache, {'version': 1, 'artists': {}, 'tracks': {}})
             self.assertEqual([p.name for p in d.iterdir() if p.suffix == '.tmp'], [])
+
+
+class TestQualityMeta(unittest.TestCase):
+    """--quality: .dtx #ARTIST / #GENRE harvested by rate.mjs (quality.json `meta`)."""
+    SONGS = [
+        song('q:1', 'Midnight Engine'),                                   # nothing listed
+        song('q:2', 'Kept Song', 'Catalog Artist', 'Catalog Genre'),      # never overwritten
+        song('q:3', 'Pack Labelled', 'Band C', 'GITADORA'),               # pack label -> real genre
+        song('q:4', 'Generic Header'),                                    # header genre is generic
+    ]
+    QUALITY = {'version': 1, 'ratings': {}, 'meta': {
+        'q:1': {'ar': ' Header Band ', 'gn': 'Hard Rock', 'bpm': 180},
+        'q:2': {'ar': 'Header Artist', 'gn': 'Header Genre'},
+        'q:3': {'ar': 'Other Band', 'gn': 'J-Rock'},
+        'q:4': {'ar': 'Band D', 'gn': 'DTXMania'},
+    }}
+
+    def test_apply_quality_meta_fills_gaps_only(self):
+        songs = json.loads(json.dumps(self.SONGS))
+        out, recs = enrich.apply_quality_meta(songs, self.QUALITY)
+        self.assertEqual(songs, self.SONGS)                 # inputs are not mutated
+        self.assertEqual(recs, {'q:1': {'ar': 'Header Band', 'gn': 'Hard Rock'},
+                                'q:3': {'gn': 'J-Rock'},
+                                'q:4': {'ar': 'Band D'}})
+        by = {s['uid']: s for s in out}
+        self.assertEqual((by['q:1']['artist'], by['q:1']['genre']), ('Header Band', 'Hard Rock'))
+        self.assertIs(by['q:2'], songs[1])                  # untouched songs are passed through
+        self.assertEqual((by['q:3']['artist'], by['q:3']['genre']), ('Band C', 'J-Rock'))
+        self.assertEqual(by['q:4']['genre'], '')
+        self.assertEqual(enrich.apply_quality_meta(songs, None), (songs, {}))
+        self.assertEqual(enrich.apply_quality_meta(songs, {'meta': []}), (songs, {}))
+
+    def test_run_emits_harvested_artist_and_genre(self):
+        idx = enricher(aliases={}).run({'songs': self.SONGS}, quality=self.QUALITY)
+        self.assertEqual(idx['songs']['q:1']['ar'], 'Header Band')
+        self.assertEqual(idx['songs']['q:1']['gn'], 'Hard Rock')
+        self.assertNotIn('ar', idx['songs'].get('q:2', {}))
+        self.assertNotIn('gn', idx['songs'].get('q:2', {}))
+        self.assertEqual(idx['songs']['q:3']['gn'], 'J-Rock')
+        self.assertNotIn('ar', idx['songs']['q:3'])
+        self.assertEqual(idx['songs']['q:4']['ar'], 'Band D')
+        # Without quality.json nothing is invented.
+        bare = enricher(aliases={}).run({'songs': self.SONGS})
+        self.assertNotIn('ar', bare['songs'].get('q:1', {}))
+
+    def test_harvested_artist_feeds_track_lookups(self):
+        # The cached iTunes hit is keyed by (title, artist): only reachable once #ARTIST is known.
+        cache = {'version': 1, 'artists': {}, 'tracks': {
+            enrich.track_key('Midnight Engine', 'Header Band', CJK['t2s']): {'ts': NOW - 10, 'ab': 'Engines'}}}
+        http = FakeHTTP()
+        idx = enricher(aliases={}, cache=cache, fetch=http).run({'songs': self.SONGS}, quality=self.QUALITY)
+        self.assertEqual(http.urls, [])
+        self.assertEqual(idx['songs']['q:1']['ab'], 'Engines')
+
+    def test_cli_quality_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / 'c.json').write_text(json.dumps({'songs': self.SONGS}), encoding='utf-8')
+            (d / 'q.json').write_text(json.dumps(self.QUALITY), encoding='utf-8')
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = enrich.main(['--catalog', str(d / 'c.json'), '--out', str(d / 'si.json'),
+                                  '--quality', str(d / 'q.json'), '--no-libs'])
+                rc2 = enrich.main(['--catalog', str(d / 'c.json'), '--out', str(d / 'si2.json'),
+                                   '--quality', str(d / 'missing.json'), '--no-libs'])
+            self.assertEqual((rc, rc2), (0, 0))
+            si = json.loads((d / 'si.json').read_text(encoding='utf-8'))
+            self.assertEqual(si['songs']['q:1']['ar'], 'Header Band')
+            si2 = json.loads((d / 'si2.json').read_text(encoding='utf-8'))
+            self.assertNotIn('ar', si2['songs'].get('q:1', {}))
 
 
 @unittest.skipUnless(shutil.which('node'), 'node not installed')

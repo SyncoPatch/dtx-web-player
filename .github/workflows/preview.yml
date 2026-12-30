@@ -76,6 +76,49 @@ jobs:
         continue-on-error: true
         run: pip install --quiet fugashi unidic-lite pykakasi pypinyin
 
+      # quality.json for the preview (rate-index.yml publishes the live one).
+      # Never blocks the preview: the app and enrich.py both work without it.
+      - uses: actions/setup-node@v4
+        if: github.event.action != 'closed' && hashFiles('tools/catalog-sync/rate.mjs') != ''
+        with:
+          node-version: '22'
+
+      - name: Build quality index for preview
+        if: github.event.action != 'closed' && hashFiles('tools/catalog-sync/rate.mjs') != ''
+        continue-on-error: true
+        env:
+          GDRIVE_API_KEY: ${{ secrets.GDRIVE_API_KEY }}
+        run: |
+          if [ ! -s catalog/community.json ]; then
+            echo "No preview catalog; skipping quality index"
+            exit 0
+          fi
+          # Reuse the live quality.json unless this PR touched the rater.
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
+          if git diff --quiet FETCH_HEAD HEAD -- js/quality-core.js tools/catalog-sync/rate.mjs 2>/dev/null \
+             && { curl -fsSL --max-time 20 -o catalog/quality.json \
+                    "https://syncopatch.github.io/dtx-index/quality.json" \
+                  || curl -fsSL --max-time 20 -o catalog/quality.json \
+                    "https://syncopatch.github.io/dtx-web-player/catalog/quality.json"; }; then
+            echo "Reused live quality.json"
+          else
+            rm -f catalog/quality.json
+            if ! command -v ffmpeg >/dev/null 2>&1; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+            fi
+            node tools/catalog-sync/rate.mjs \
+              --catalog catalog/community.json \
+              --out catalog/quality.json \
+              --max-charts 45 \
+              --verbose || rm -f catalog/quality.json
+          fi
+          if [ -f catalog/quality.json ]; then
+            node -e '
+              const q = JSON.parse(require("fs").readFileSync("catalog/quality.json", "utf8"));
+              console.log(`Preview quality index: ${Object.keys(q.ratings || {}).length} ratings, ${Object.keys(q.meta || {}).length} meta`);
+            ' || true
+          fi
+
       - name: Build search index for preview
         if: github.event.action != 'closed' && hashFiles('tools/catalog-sync/enrich.py') != ''
         continue-on-error: true
@@ -89,12 +132,14 @@ jobs:
             || curl -fsSL --max-time 20 -o catalog/enrich-cache.json \
               "https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json" \
             || rm -f catalog/enrich-cache.json
+          set --
+          if [ -f catalog/quality.json ]; then set -- --quality catalog/quality.json; fi
           python3 tools/catalog-sync/enrich.py \
             --catalog catalog/community.json \
             --out catalog/search-index.json \
             --cache catalog/enrich-cache.json \
             --prev-catalog "$RUNNER_TEMP/prev-community.json" \
-            --max-lookups 40 || rm -f catalog/search-index.json
+            --max-lookups 40 "$@" || rm -f catalog/search-index.json
           # The cache lives with the live catalog (sync-catalog.yml); previews stay lean.
           rm -f catalog/enrich-cache.json
 
