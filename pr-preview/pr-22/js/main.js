@@ -128,6 +128,7 @@ function useCatalogQualityIndex(data) {
   catQualityIndex = data;
   applyQualityIndex(catEntries, data);
   catPacks = buildPacks(catEntries); // harvested artists / levels feed packs too
+  paintCatViewTabs();
   if (catalogVisible()) {
     paintCatalog();
     if (catView === 'packs') paintPacks();
