@@ -1,0 +1,1182 @@
+/* ==========================================================================
+   Catalog screen (#screen-catalog) — browse & download community charts.
+
+   .screen-header     back · title + #cat-status · Songs/Packs .seg tabs ·
+                      Sources & Directory · Refresh · #cat-bar toolbars
+                      (songs: search, Filters toggle + badge, Sort, ↑↓, Group;
+                       packs: #cat-packs-bar)
+   .cat-workspace     [ .cat-filters-slot > #cat-filters | .screen-body ]
+                      modern/arcade: slot stacks above the scrolling body;
+                      studio ≥1024px: 2-pane DAW browser, filters pinned left
+   #cat-filters       .filter-drawer (Source, Charter, Level, Library,
+                      Availability, Rating)
+   #cat-pack-banner   active pack filter
+   .cat-batch         selection / batch download / destination
+   #cat-list          .cat-grid of .cat-card (+ .cat-group-head rows)
+   #cat-packs-list    .cat-grid of .cat-pack-card
+   #cat-yt-dock       visible YouTube preview dock (.yt-dock, AUDIO_CONTRACT §7)
+   #cat-queue         background download queue (sequential, §7)
+   #catalog-sources-dialog  sources & community directory (.modal)
+   ========================================================================== */
+
+@layer screens {
+  #screen-catalog .screen-header {
+    row-gap: var(--sp-3);
+  }
+  .cat-head {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-3);
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .cat-head .screen-title {
+    flex: none;
+    margin: 0;
+  }
+  .cat-status {
+    min-width: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-views .cat-view.active {
+    background: var(--surface-1);
+    color: var(--text);
+    box-shadow: var(--shadow-1);
+  }
+  .cat-toolbar {
+    width: 100%;
+  }
+  .cat-packs-bar .catp-dest { margin-left: auto; }
+  #cat-sort-dir {
+    font-size: var(--fs-md);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .cat-pack-banner {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2) var(--sp-3);
+    margin-bottom: var(--sp-3);
+    padding: var(--sp-2) var(--sp-3);
+    border: var(--border-w) solid color-mix(in srgb, var(--accent) 45%, var(--border));
+    border-radius: var(--radius-md);
+    background: var(--accent-soft);
+    font-size: var(--fs-sm);
+  }
+  .cat-pack-label {
+    min-width: 0;
+    font-weight: var(--fw-bold);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-pack-meta {
+    flex: 1;
+    min-width: 0;
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cat-batch {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-3);
+  }
+  .cat-batch .cat-dest { margin-left: auto; }
+
+  /* ---- Result grids ---------------------------------------------------- */
+  .cat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
+    gap: var(--sp-3);
+    align-content: start;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  /* Room for the fixed queue / preview docks under the last row. */
+  #screen-catalog .screen-body { padding-bottom: calc(var(--sp-8) + 120px); }
+
+  /* ---- Filters slot: always between the header and the results -------- */
+  #screen-catalog .cat-filters-slot {
+    flex: 0 0 auto;
+    position: relative;
+    z-index: calc(var(--z-sticky) - 1);
+    width: 100%;
+    max-width: var(--content-max);
+    margin: 0 auto;
+    padding: 0 var(--gutter);
+  }
+  #screen-catalog .cat-workspace {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  /* A tall open drawer scrolls itself so results stay visible below. */
+  #screen-catalog :is(.cat-filters-slot, .screen-filters-slot) #cat-filters[data-open] > .filter-inner {
+    max-height: min(46dvh, 440px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  #screen-catalog.view-packs :is(.cat-filters-slot, .screen-filters-slot):has(> #cat-filters) {
+    display: none;
+  }
+
+  .cat-card {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: var(--sp-2) var(--sp-3);
+    align-content: start;
+    min-width: 0;
+    padding: var(--sp-3);
+    border: var(--border-w) solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface-1);
+    contain: content;
+    transition: border-color var(--dur-1), background-color var(--dur-1);
+  }
+  .cat-card:hover { border-color: var(--border-strong); }
+  .cat-card.no-side { grid-template-columns: minmax(0, 1fr); }
+  .cat-card.no-side .cat-side { display: none; }
+  .cat-card.selected {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 7%, var(--surface-1));
+  }
+  .cat-card.installed { opacity: 0.78; }
+  .cat-side {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+  .cat-side input[type="checkbox"] { cursor: pointer; }
+  .cat-banner {
+    display: block;
+    width: 76px;
+    height: 44px;
+    object-fit: cover;
+    border-radius: var(--radius-xs);
+    background: var(--surface-3);
+  }
+  .cat-main {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .cat-title {
+    font-weight: var(--fw-semibold);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-sub {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px var(--sp-2);
+    min-width: 0;
+    font-size: var(--fs-sm);
+  }
+  .cat-artist {
+    min-width: 0;
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-sub .cat-match-hint { margin-left: auto; max-width: 45%; }
+  .cat-charter,
+  .cat-noaudio,
+  .cat-rating,
+  .cat-pack {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    min-height: 20px;
+    padding: 0 var(--sp-2);
+    border: var(--border-w) solid var(--border);
+    border-radius: var(--radius-chip, var(--radius-pill));
+    color: var(--text-2);
+    font-size: var(--fs-2xs);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-charter,
+  .cat-pack { cursor: pointer; }
+  .cat-charter:hover,
+  .cat-pack:hover { color: var(--text); border-color: var(--accent); }
+  .cat-pack { align-self: flex-start; border-style: dashed; }
+  .cat-noaudio,
+  .cat-rating { cursor: help; }
+  .cat-rating { font-weight: var(--fw-semibold); font-variant-numeric: tabular-nums; }
+  .cat-rating.q-gold { color: #f2c94c; border-color: rgba(242, 201, 76, 0.55); background: rgba(242, 201, 76, 0.10); }
+  .cat-rating.q-good { color: #6fcf97; border-color: rgba(111, 207, 151, 0.5); background: rgba(111, 207, 151, 0.08); }
+  .cat-rating.q-mid { color: var(--text-2); }
+  .cat-rating.q-low { color: #d9a07a; border-color: rgba(217, 160, 122, 0.45); }
+  .cat-rating.q-stem { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); font-weight: var(--fw-regular); }
+  [data-mode="light"] .cat-rating.q-gold { color: #8a6100; border-color: #c9a227; }
+  [data-mode="light"] .cat-rating.q-good { color: #1d7a45; border-color: #3aa76d; }
+  [data-mode="light"] .cat-rating.q-low { color: #9a4a14; }
+  .cat-meta {
+    font-size: var(--fs-xs);
+    color: var(--text-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-levels {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .cat-lv {
+    --diff: var(--accent);
+    padding: 1px 6px;
+    border-radius: var(--radius-chip, var(--radius-pill));
+    background: color-mix(in srgb, var(--diff) 16%, transparent);
+    border: var(--border-w) solid color-mix(in srgb, var(--diff) 40%, transparent);
+    color: var(--diff);
+    font-size: var(--fs-2xs);
+    font-weight: var(--fw-bold);
+    font-variant-numeric: tabular-nums;
+  }
+  .cat-lv.bsc { --diff: var(--diff-bsc); }
+  .cat-lv.adv { --diff: var(--diff-adv); }
+  .cat-lv.ext { --diff: var(--diff-ext); }
+  .cat-lv.mas { --diff: var(--diff-mas); }
+  .cat-lv.real { --diff: var(--ok); }
+  [data-mode="light"] .cat-lv { background: var(--diff); color: #000; border-color: transparent; }
+  .cat-actions {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+  .cat-push {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-width: 0;
+  }
+  .cat-badge { font-size: var(--fs-xs); color: var(--ok); white-space: nowrap; }
+  .cat-prog {
+    min-width: 0;
+    font-size: var(--fs-xs);
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-err {
+    min-width: 0;
+    max-width: 32ch;
+    font-size: var(--fs-xs);
+    color: var(--danger);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Grouped results: a full-width header per group. */
+  .cat-group-head {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-width: 0;
+    margin-top: var(--sp-3);
+    padding: var(--sp-2) var(--sp-1);
+    border-bottom: 1px solid var(--border);
+  }
+  .cat-group-head:first-child { margin-top: 0; }
+  .cat-group-toggle {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex: 0 1 auto;
+    min-width: 0;
+    min-height: var(--tap-min);
+  }
+  .cat-group-chev { flex: none; width: 1em; color: var(--text-3); }
+  .cat-group-title {
+    font-weight: var(--fw-bold);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-group-counts {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-xs);
+    color: var(--text-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-group-dl { flex: none; }
+  .cat-group-head.collapsed { opacity: 0.85; }
+
+  /* Pack cards */
+  .cat-pack-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    min-width: 0;
+    padding: var(--sp-3);
+    border: var(--border-w) solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface-1);
+    contain: content;
+  }
+  .cat-pack-card.installed { opacity: 0.8; }
+  .cat-pack-head { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+  .cat-pack-title {
+    flex: 1;
+    min-width: 0;
+    font-weight: var(--fw-bold);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-pack-kind {
+    flex: none;
+    padding: 1px var(--sp-2);
+    border: var(--border-w) solid var(--border);
+    border-radius: var(--radius-chip, var(--radius-pill));
+    color: var(--text-2);
+    font-size: var(--fs-2xs);
+  }
+  .cat-pack-stats,
+  .cat-pack-samples {
+    font-size: var(--fs-xs);
+    color: var(--text-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cat-pack-samples { color: var(--text-3); }
+  .cat-pack-acts { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: 2px; }
+
+  /* ---- YouTube preview dock (visible iframe, AUDIO_CONTRACT §7) ------- */
+  .cat-yt-dock .cat-yt-head { gap: var(--sp-2); }
+  .cat-yt-meta {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-xs);
+    line-height: 1.3;
+  }
+  .cat-yt-meta > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #cat-yt-title { font-weight: var(--fw-semibold); }
+  #cat-yt-artist { color: var(--text-2); font-weight: var(--fw-regular); }
+
+  /* ---- Background download queue -------------------------------------- */
+  .cat-queue {
+    position: fixed;
+    z-index: var(--z-dock);
+    left: calc(var(--nav-w, 0px) + var(--sp-4) + var(--safe-left));
+    bottom: calc(var(--sp-4) + var(--safe-bottom));
+    width: min(420px, calc(100vw - var(--nav-w, 0px) - 32px));
+    max-height: 50dvh;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border: var(--border-w) solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: var(--glass-strong);
+    -webkit-backdrop-filter: var(--glass-filter);
+    backdrop-filter: var(--glass-filter);
+    box-shadow: var(--shadow-3);
+  }
+  .catq-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2) var(--sp-3);
+  }
+  .catq-now {
+    flex: 1 1 200px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  #catq-title {
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-semibold);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #catq-phase,
+  #catq-counts {
+    font-size: var(--fs-xs);
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .catq-bar {
+    height: 4px;
+    border-radius: var(--radius-pill);
+    background: var(--surface-3);
+    overflow: hidden;
+  }
+  #catq-fill {
+    height: 100%;
+    width: 0;
+    background: var(--accent);
+    transition: width var(--dur-2) var(--ease-out);
+  }
+  .catq-actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+  #catq-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 32dvh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  #catq-list li {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 32px;
+    padding: 2px var(--sp-1);
+    border-radius: var(--radius-xs);
+    font-size: var(--fs-sm);
+  }
+  #catq-list li:hover { background: var(--hover); }
+  #catq-list .catq-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #catq-list .catq-st { font-size: var(--fs-xs); color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #catq-list .st-error .catq-st { color: var(--danger); }
+  #catq-list .st-done .catq-st,
+  #catq-list .st-skipped .catq-st { color: var(--ok); }
+  #catq-list .st-running .catq-st { color: var(--accent); }
+
+  /* ---- Sources & Community Directory dialog --------------------------- */
+  #catalog-sources-dialog h3 {
+    margin: var(--sp-5) 0 var(--sp-2);
+    font-size: var(--fs-xs);
+    font-weight: var(--label-weight, var(--fw-semibold));
+    letter-spacing: var(--tracking-label);
+    text-transform: uppercase;
+    color: var(--text-3);
+  }
+  #catalog-sources-dialog .panel-note { margin-bottom: var(--sp-2); }
+  .cats-tabs { margin-bottom: var(--sp-3); }
+  #cats-add,
+  #cats-gdrive,
+  #cats-relay { display: flex; flex-direction: column; gap: var(--sp-2); }
+  #cats-add-msg.error,
+  .cats-stat.error { color: var(--danger); }
+  #cats-gdrive-stat.warn,
+  #cats-relay-stat.warn { color: var(--warn); }
+  .cats-gdrive-row { display: flex; align-items: center; gap: var(--sp-2); }
+  .cats-gdrive-row input { flex: 1; min-width: 0; }
+  #cats-list,
+  .catd-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+  }
+  #cats-list li,
+  .catd-list li {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 48px;
+    padding: var(--sp-2) var(--sp-3);
+    border: var(--border-w) solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+    font-size: var(--fs-sm);
+  }
+  #cats-list li.off { opacity: 0.6; }
+  .cats-info,
+  .catd-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .cats-name { font-weight: var(--fw-semibold); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cats-stat,
+  .catd-note { font-size: var(--fs-xs); color: var(--text-2); overflow-wrap: anywhere; }
+  .catd-name { overflow-wrap: anywhere; }
+  .catd-kind {
+    flex: none;
+    padding: 1px 6px;
+    border: var(--border-w) solid var(--border);
+    border-radius: var(--radius-xs);
+    color: var(--text-2);
+    font-size: var(--fs-2xs);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  #cats-directory .search { margin-bottom: var(--sp-2); }
+  #catd-inactive-wrap summary {
+    margin: var(--sp-5) 0 var(--sp-2);
+    font-size: var(--fs-xs);
+    letter-spacing: var(--tracking-label);
+    text-transform: uppercase;
+    color: var(--text-3);
+    cursor: pointer;
+  }
+
+  /* Packs view hides songs-only controls (main.js toggles .view-packs). */
+  #screen-catalog.view-packs .cat-songs-only { display: none !important; }
+
+  @media (pointer: coarse) {
+    .cat-charter,
+    .cat-pack { min-height: 30px; padding-inline: var(--sp-3); font-size: var(--fs-xs); }
+    .cat-side input[type="checkbox"] { width: 24px; height: 24px; }
+    #cat-search,
+    #catd-search,
+    #catp-search { font-size: 16px; } /* no iOS focus zoom */
+  }
+
+  /* ---- Studio: 2-pane DAW sound browser (facets left, results right) -- */
+  @media (min-width: 1024px) {
+    [data-style="studio"] #screen-catalog .cat-workspace {
+      display: grid;
+      grid-template-columns: 248px minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+    [data-style="studio"] #screen-catalog.view-packs .cat-workspace {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace > :is(.cat-filters-slot, .screen-filters-slot) {
+      grid-column: 1;
+      grid-row: 1;
+      min-height: 0;
+      max-width: none;
+      margin: 0;
+      padding: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      border-right: var(--border-w) solid var(--hairline, var(--border));
+      background: var(--pane-bg, var(--surface-1));
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace > .screen-body {
+      grid-column: 2;
+      grid-row: 1;
+      min-height: 0;
+    }
+    [data-style="studio"] #screen-catalog.view-packs .cat-workspace > .screen-body {
+      grid-column: 1;
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace #cat-filters {
+      grid-template-rows: 1fr !important;
+      min-height: 0;
+      overflow-y: auto;
+      border-right: var(--border-w) solid var(--hairline, var(--border));
+      background: var(--pane-bg, var(--surface-1));
+      transition: none;
+    }
+    /* Filters live directly in the grid (no slot wrapper). */
+    [data-style="studio"] #screen-catalog .cat-workspace > #cat-filters {
+      grid-column: 1;
+      grid-row: 1;
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace > :is(.cat-filters-slot, .screen-filters-slot) #cat-filters {
+      border-right: 0;
+      background: transparent;
+      overflow: visible;
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace #cat-filters > .filter-inner {
+      overflow: visible;
+      max-height: none;
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace #cat-filters .filter-grid {
+      flex-direction: column;
+      flex-wrap: nowrap;
+      align-items: stretch;
+      gap: 0;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace #cat-filters .filter-group {
+      gap: var(--sp-1);
+      padding: var(--sp-3);
+      border-bottom: 1px solid var(--hairline, var(--border));
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace #cat-filters :is(select, input:not([type="checkbox"]):not([type="radio"])) {
+      width: 100%;
+      min-width: 0;
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace #cat-filters .filter-range input {
+      flex: 1;
+      width: auto;
+      min-width: 0;
+    }
+    [data-style="studio"] #screen-catalog .cat-workspace #cat-filters .filter-actions {
+      margin: 0;
+      padding: var(--sp-3);
+    }
+    /* Facets are permanently open: no toggle needed. */
+    [data-style="studio"] #screen-catalog:has(.cat-workspace #cat-filters) #btn-cat-filters {
+      display: none;
+    }
+    /* Results as a dense browser list on the right. */
+    [data-style="studio"] #screen-catalog .cat-workspace .cat-grid {
+      grid-template-columns: repeat(auto-fill, minmax(min(380px, 100%), 1fr));
+      gap: var(--sp-2);
+    }
+    /* The queue dock clears the facet pane. */
+    [data-style="studio"] #screen-catalog:has(.cat-workspace #cat-filters):not(.view-packs) .cat-queue {
+      left: calc(248px + var(--sp-4) + var(--safe-left));
+    }
+  }
+  [data-style="studio"] .cat-card {
+    border-radius: var(--radius-sm);
+    border-color: var(--hairline, var(--border));
+    padding: var(--sp-2) var(--sp-3);
+  }
+  [data-style="studio"] .cat-card:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
+
+  /* ---- Arcade: flat frosted-glass song bars --------------------------
+     Glass tokens (--surface-1/2, --border, --accent gold/amber) are scoped
+     to the arcade .cat-workspace in library.css. */
+  [data-style="arcade"] .cat-card {
+    position: relative;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    background: var(--surface-1);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    box-shadow: none;
+    color: var(--text);
+    transition: transform var(--dur-2) var(--ease-out), margin-left var(--dur-2) var(--ease-out),
+      border-color var(--dur-1), background-color var(--dur-1);
+  }
+  /* Skin "5_bar score.png" behind the bar text. */
+  [data-style="arcade"][data-has-menu-skin="true"] .cat-card {
+    background: var(--skin-bar-score, none) center / 100% 100% no-repeat, var(--surface-1);
+  }
+  /* 3px right-edge accent stripe. */
+  [data-style="arcade"] .cat-card::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 3px;
+    pointer-events: none;
+    background: var(--border-strong);
+  }
+  [data-style="arcade"] .cat-card > * { position: relative; z-index: 1; }
+  @media (hover: hover) {
+    [data-style="arcade"] .cat-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
+  }
+  [data-style="arcade"] .cat-card.selected {
+    border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
+  }
+  [data-style="arcade"] .cat-title {
+    font-family: var(--font-ui, var(--font-sans));
+    font-size: 15px;
+    font-weight: var(--fw-semibold);
+    color: var(--text);
+  }
+  [data-style="arcade"] .cat-artist { font-size: 12px; color: var(--text-2); }
+  [data-style="arcade"] .cat-lv {
+    min-width: 54px;
+    padding: 1px 8px;
+    border: 1px solid color-mix(in srgb, var(--diff) 55%, transparent);
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--diff) 16%, transparent);
+    box-shadow: none;
+    color: var(--text);
+    font-family: var(--arc-num, var(--font-display));
+    font-size: 16px;
+    font-weight: 700;
+    text-align: center;
+    text-shadow: none;
+  }
+
+  /* ==== Arcade: split-screen music select ===============================
+     .cat-workspace > [ .cat-filters-slot | #cat-arcade-showcase | .screen-body ]
+     (an optional .cat-split wrapper around showcase + body is flattened).
+     Without a visible showcase the catalog keeps its stacked layout.       */
+  #cat-arcade-showcase { display: none; }
+  .cat-split { display: contents; }
+  /* <820px: stacked flex strip; ≥820px: the 120px | 1fr grid (library.css). */
+  [data-style="arcade"] #screen-catalog:not(.view-packs) #cat-arcade-showcase:not([hidden]) {
+    display: flex;
+  }
+  @media (min-width: 820px) {
+    [data-style="arcade"] #screen-catalog:not(.view-packs) #cat-arcade-showcase:not([hidden]) {
+      display: grid;
+      grid-template-columns: 120px minmax(0, 1fr);
+      align-items: stretch;
+      gap: 14px;
+      padding: 14px 18px;
+      container-type: inline-size;
+    }
+  }
+
+  @media (min-width: 820px) {
+    /* 40px utility rail (shared rail rules live in library.css): back ·
+       status · Songs/Packs · search/filters/sort/group · Sources · Refresh. */
+    [data-style="arcade"] #screen-catalog .screen-header .cat-head { flex: 0 1 auto; min-width: 0; max-width: 200px; }
+    [data-style="arcade"] #screen-catalog .screen-header .cat-status { font-size: 10px; letter-spacing: 0.06em; }
+    [data-style="arcade"] #screen-catalog .screen-header .cat-views { flex: none; }
+    [data-style="arcade"] #screen-catalog .screen-header .cat-toolbar { order: 1; flex: 1 1 auto; width: auto; min-width: 0; }
+    [data-style="arcade"] #screen-catalog .screen-header .screen-actions { order: 2; flex: none; }
+
+    /* Full-bleed split: monitor (50%) | framed frosted-glass wheel (50%). */
+    [data-style="arcade"] #screen-catalog:not(.view-packs) .cat-workspace:has(#cat-arcade-showcase:not([hidden])) {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr);
+      grid-template-areas: "filters filters" "show body";
+      column-gap: 0;
+      flex: 1 1 auto;
+      min-height: 0;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+    }
+    [data-style="arcade"] #screen-catalog:not(.view-packs) .cat-workspace:has(#cat-arcade-showcase:not([hidden])) .cat-filters-slot {
+      grid-area: filters;
+      max-width: none;
+    }
+    [data-style="arcade"] #screen-catalog:not(.view-packs) .cat-workspace #cat-arcade-showcase:not([hidden]) {
+      grid-area: show;
+      min-height: 0;
+      margin: 0;
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+    }
+    [data-style="arcade"] #screen-catalog:not(.view-packs) .cat-workspace:has(#cat-arcade-showcase:not([hidden])) .screen-body {
+      grid-area: body;
+      min-height: 0;
+      max-width: none;
+      margin: 0;
+      overflow-x: hidden;
+      padding: 12px 14px var(--sp-6) 24px;
+      border-left: 1px solid var(--border);
+      background: var(--arc-wheel-bg);
+      -webkit-backdrop-filter: var(--arc-blur);
+      backdrop-filter: var(--arc-blur);
+    }
+    /* The queue joins the flow under the split instead of floating over the
+       showcase's buttons. */
+    [data-style="arcade"] #screen-catalog:not(.view-packs):has(#cat-arcade-showcase:not([hidden])) .cat-queue {
+      position: relative;
+      left: auto;
+      bottom: auto;
+      flex: 0 0 auto;
+      width: auto;
+      max-height: 30dvh;
+      margin: 0 var(--gutter) var(--sp-3);
+      overflow: hidden;
+    }
+    [data-style="arcade"] #screen-catalog:not(.view-packs):has(#cat-arcade-showcase:not([hidden])) #catq-list {
+      flex: 1 1 auto;
+      min-height: 0;
+      max-height: 16dvh;
+    }
+  }
+  @media (min-width: 820px) and (max-width: 1099px) {
+    [data-style="arcade"] #screen-catalog:not(.view-packs):has(#cat-arcade-showcase:not([hidden])):has(#cat-queue:not([hidden])) #cat-yt-dock {
+      bottom: revert-layer;
+    }
+  }
+
+  /* ---- Showcase monitor (mirrors #lib-arcade-showcase) ----------------
+     Tier palette, glass panels and the skin status-panel hook live in
+     library.css. */
+  [data-style="arcade"] #cat-arcade-showcase { min-width: 0; }
+
+  /* Jacket (.arc-jacket.art-jacket.arcade-cat-jacket): banner / cover image,
+     else the skin preimage or default disc; a broken image falls back. */
+  .arcade-cat-jacket > .arcade-cat-banner { z-index: 0; }
+
+  /* Standby (no entry). */
+  .arcade-cat-hint {
+    font-family: var(--font-display);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-bold);
+    letter-spacing: 0.18em;
+    color: var(--text-3);
+    animation: cat-arc-blink 1.6s steps(2, jump-none) infinite;
+  }
+  @keyframes cat-arc-blink { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) { .arcade-cat-hint { animation: none; } }
+
+  /* Rating emblem · charter · pack · chart-only badges. */
+  .arcade-cat-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    min-width: 0;
+    margin-top: 5px;
+  }
+  .arcade-cat-status .arcade-pills { justify-content: flex-start; }
+  #cat-arcade-showcase .cat-rating:is(.q-gold, .q-good) {
+    border-color: color-mix(in srgb, var(--arc-gold, #f0c929) 60%, transparent);
+    background: color-mix(in srgb, var(--arc-gold, #f0c929) 10%, transparent);
+  }
+  #cat-arcade-showcase :is(.cat-charter, .cat-pack, .cat-rating, .cat-noaudio) {
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    min-height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 2px;
+    font-family: var(--arc-num, var(--font-display));
+    font-size: var(--fs-xs);
+    letter-spacing: 0.04em;
+    text-shadow: none;
+  }
+  #cat-arcade-showcase .cat-pack { border-style: dashed; }
+  #cat-arcade-showcase .cat-rating {
+    font-size: 15px;
+    font-weight: 700;
+  }
+
+  /* Difficulty tier deck: either .arc-deck/.arc-tile (shared with the
+     library) or the card's .cat-levels cloned in. */
+  #cat-arcade-showcase .cat-levels {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  #cat-arcade-showcase .cat-levels .cat-lv {
+    display: grid;
+    place-items: center;
+    min-height: 44px;
+    padding: 6px 2px;
+    border-radius: 3px;
+    font-family: var(--arc-num, var(--font-display));
+    font-size: var(--fs-lg);
+    font-weight: 700;
+    text-align: center;
+  }
+
+  /* Catalog deck: same flat glass rows as the library. Tiles are read-outs,
+     not radios: no hover change, the hardest carries the gold frame. */
+  [data-style="arcade"] #cat-arcade-showcase .arc-tile { cursor: default; }
+  [data-style="arcade"] #cat-arcade-showcase .arc-tile:not(.is-active):hover {
+    border-color: var(--border);
+    background: var(--surface-1);
+  }
+  .arcade-diff-deck.is-empty { display: flex; justify-content: center; }
+  .arcade-diff-none {
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px dashed var(--border);
+    border-radius: 3px;
+    font-family: var(--font-display);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-bold);
+    letter-spacing: 0.16em;
+    color: var(--text-3);
+  }
+
+  /* ▶ PREVIEW · ⬇ DOWNLOAD (.arc-play.arcade-cat-preview / .arcade-cat-download) */
+  #cat-arcade-showcase .arcade-cat-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+    gap: 8px;
+  }
+  /* Flat 42px bars: ▶ PREVIEW is frosted glass, ⬇ DOWNLOAD the confirm bar
+     like ▶ PLAY — smoked steel + 2px gold edge (dark, see library.css) /
+     solid indigo (light). */
+  #cat-arcade-showcase :is(.arcade-cat-preview, .arcade-cat-download) {
+    text-decoration: none;
+    gap: 8px;
+    min-width: 0;
+    font-size: 16px;
+    white-space: nowrap;
+  }
+  #cat-arcade-showcase .arcade-cat-preview {
+    border: 1px solid var(--border-strong);
+    background: var(--surface-1);
+    -webkit-backdrop-filter: var(--arc-blur);
+    backdrop-filter: var(--arc-blur);
+    color: var(--text);
+  }
+  #cat-arcade-showcase .arcade-cat-preview:hover { background: var(--surface-2); filter: none; }
+  #cat-arcade-showcase .arcade-cat-preview:is([aria-pressed="true"], .is-on) {
+    border: 2px solid var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+  }
+  #cat-arcade-showcase .arcade-cat-download.is-external {
+    border: 1px solid var(--accent);
+    background: transparent;
+    color: var(--text);
+  }
+  #cat-arcade-showcase :is(.arcade-cat-preview, .arcade-cat-download) .btn-label { overflow: hidden; text-overflow: ellipsis; }
+  #cat-arcade-showcase :is(.arcade-cat-preview, .arcade-cat-download):is(:disabled, [aria-disabled="true"], .is-installed, .is-busy) {
+    opacity: 0.45;
+    filter: saturate(0.4);
+    cursor: default;
+  }
+  #cat-arcade-showcase .arcade-cat-download.is-busy { opacity: 0.8; font-size: 14px; letter-spacing: 0.08em; }
+
+  /* ---- Stepped catalog wheel ------------------------------------------ */
+  [data-style="arcade"] #screen-catalog #cat-list {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  [data-style="arcade"] #screen-catalog #cat-list { gap: 5px; }
+  [data-style="arcade"] #cat-list .cat-card {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "side main acts";
+    align-items: center;
+    gap: 12px;
+    min-height: 54px;
+    padding: 5px 14px 5px 5px;
+    cursor: pointer;
+  }
+  [data-style="arcade"] #cat-list .cat-card:is(:hover, :focus-within):not(.is-active) { transform: translateX(-2px); }
+  [data-style="arcade"] #cat-list .cat-lv.bsc { --diff: var(--arc-tier-bsc); }
+  [data-style="arcade"] #cat-list .cat-lv.adv { --diff: var(--arc-tier-adv); }
+  [data-style="arcade"] #cat-list .cat-lv.ext { --diff: var(--arc-tier-ext); }
+  [data-style="arcade"] #cat-list .cat-lv.mas { --diff: var(--arc-tier-mas); }
+  [data-style="arcade"] #cat-list .cat-lv.real { --diff: var(--arc-tier-real); }
+  [data-style="arcade"] #cat-list .cat-card.no-side {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "main acts";
+  }
+  [data-style="arcade"] #cat-list .cat-side {
+    grid-area: side;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+  /* 42×42 square jacket: the banner cropped, else the default disc art. */
+  [data-style="arcade"] #cat-list .cat-banner,
+  [data-style="arcade"] #cat-list .cat-side:not(:has(.cat-banner))::after {
+    width: 42px;
+    height: 42px;
+    border-radius: 2px;
+    box-shadow: 0 0 0 1px var(--border);
+  }
+  [data-style="arcade"] #cat-list .cat-banner { object-fit: cover; }
+  [data-style="arcade"] #cat-list .cat-side:not(:has(.cat-banner))::after {
+    content: "";
+    display: block;
+    background: url("../../assets/default-jacket.webp") center / cover no-repeat, var(--arc-jacket-base, #171b24);
+  }
+  /* Selected bar: 50×50 jacket. */
+  [data-style="arcade"] #cat-list .cat-card.is-active .cat-banner,
+  [data-style="arcade"] #cat-list .cat-card.is-active .cat-side:not(:has(.cat-banner))::after {
+    width: 50px;
+    height: 50px;
+  }
+  /* Compact flat Download button. */
+  [data-style="arcade"] #cat-list .cat-push :is(button, a) {
+    border-radius: 3px;
+    font-family: var(--arc-num, var(--font-display));
+    font-weight: 700;
+    letter-spacing: 0.06em;
+  }
+  [data-style="arcade"] #cat-list .cat-main {
+    grid-area: main;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: var(--sp-3);
+    row-gap: 2px;
+    align-items: center;
+  }
+  [data-style="arcade"] #cat-list .cat-main > * { grid-column: 1; }
+  [data-style="arcade"] #cat-list .cat-main > .cat-levels {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    flex-wrap: nowrap;
+  }
+  [data-style="arcade"] #cat-list .cat-actions {
+    grid-area: acts;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+  }
+  [data-style="arcade"] #cat-list .cat-push { margin-left: 0; }
+  /* Selected into the showcase: protrudes 12px left, 64px tall, framed in
+     the razor-sharp 2px gold (dark) / amber (light) selection cursor. */
+  [data-style="arcade"] #cat-list .cat-card.is-active {
+    z-index: 1;
+    min-height: 64px;
+    margin-left: -12px;
+    padding: 4px 13px 4px 4px;
+    border: 2px solid var(--accent);
+    background: var(--surface-2);
+    box-shadow: none;
+    transform: none;
+  }
+  [data-style="arcade"][data-has-menu-skin="true"] #cat-list .cat-card.is-active {
+    background: var(--skin-bar-selected, none) center / 100% 100% no-repeat, var(--surface-2);
+  }
+  [data-style="arcade"] #cat-list .cat-card.is-active::after { background: var(--accent); }
+  [data-style="arcade"] #cat-list .cat-card.is-active .cat-title { font-weight: var(--fw-bold); }
+
+  /* Group headers as flat FOLDER bars. */
+  [data-style="arcade"] #cat-list .cat-group-head {
+    padding: 4px 12px 4px 8px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 3px;
+    background: var(--surface-1);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
+  [data-style="arcade"] #cat-list .cat-group-toggle::before {
+    content: "FOLDER";
+    flex: none;
+    padding: 1px 6px;
+    border: 1px solid var(--border-strong);
+    border-radius: 2px;
+    color: var(--text-2);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.16em;
+  }
+  [data-style="arcade"] #cat-list .cat-group-title {
+    font-family: var(--arc-num, var(--font-display));
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  [data-style="arcade"] #cat-list .cat-group-counts { color: var(--text-2); }
+
+  /* With the showcase present the bars stay compact: the monitor carries
+     charter, pack, meta, preview and the full level deck. */
+  [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-card :is(.cat-meta, .cat-pack, .cat-charter) {
+    display: none;
+  }
+  [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-lv:not(:last-child) {
+    display: none;
+  }
+  [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-actions > :not(.cat-push) {
+    display: none;
+  }
+
+  /* Packs view: flat frosted-glass pack grid. */
+  [data-style="arcade"] .cat-pack-card {
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    background: var(--surface-1);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+  }
+  [data-style="arcade"] .cat-pack-title {
+    font-family: var(--arc-num, var(--font-display));
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+  }
+
+  /* ---- Narrow: showcase collapses to a compact strip over the wheel --- */
+  @media (max-width: 819px) {
+    [data-style="arcade"] #screen-catalog:not(.view-packs) #cat-arcade-showcase:not([hidden]) {
+      flex: 0 0 auto;
+      gap: var(--sp-2);
+      max-height: 44dvh;
+      margin: var(--sp-2) var(--gutter) 0;
+      padding: var(--sp-3);
+      overflow-x: hidden;
+      overflow-y: auto;
+    }
+    [data-style="arcade"] #screen-catalog #cat-arcade-showcase:is(:empty, :has(.arc-empty)) { display: none; }
+    #cat-arcade-showcase .arc-title { font-size: var(--fs-lg); -webkit-line-clamp: 2; }
+    #cat-arcade-showcase :is(.arc-meta, .arc-tile-name) { display: none; }
+    #cat-arcade-showcase .cat-levels .cat-lv { min-height: 36px; font-size: var(--fs-sm); }
+    #cat-arcade-showcase :is(.arcade-cat-preview, .arcade-cat-download) { min-height: 44px; font-size: var(--fs-md); letter-spacing: 0.12em; }
+    #cat-arcade-showcase .arcade-cat-status .arcade-pills { display: none; }
+    [data-style="arcade"] #screen-catalog:not(.view-packs) #cat-arcade-showcase:not([hidden]) {
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      background: var(--surface-1);
+      -webkit-backdrop-filter: var(--arc-blur);
+      backdrop-filter: var(--arc-blur);
+    }
+    [data-style="arcade"] #cat-list .cat-card { gap: var(--sp-2); padding-inline: 5px var(--sp-2); }
+    [data-style="arcade"] #cat-list .cat-card.is-active { margin-left: 0; }
+    [data-style="arcade"] #cat-list .cat-card.is-active .cat-banner,
+    [data-style="arcade"] #cat-list .cat-card.is-active .cat-side:not(:has(.cat-banner))::after { width: 48px; height: 48px; }
+  }
+  @media (max-width: 819px) and (max-height: 520px) {
+    #cat-arcade-showcase .arc-jacket-wrap { display: none; }
+    #cat-arcade-showcase .arc-frame { grid-template-columns: minmax(0, 1fr); }
+  }
+  /* Phone: actions drop under the title so the bar never overflows. */
+  @media (max-width: 640px) {
+    [data-style="arcade"] #cat-list .cat-card {
+      grid-template-columns: auto minmax(0, 1fr);
+      grid-template-areas: "side main" "acts acts";
+    }
+    [data-style="arcade"] #cat-list .cat-card.no-side {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas: "main" "acts";
+    }
+    [data-style="arcade"] #cat-list .cat-actions { flex-wrap: wrap; justify-content: flex-start; }
+  }
+
+  /* ---- Tablet / small laptop: preview dock rides above the queue ------ */
+  @media (max-width: 1099px) {
+    #screen-catalog:has(#cat-queue:not([hidden])) #cat-yt-dock {
+      bottom: calc(var(--sp-4) + var(--safe-bottom) + 110px);
+    }
+  }
+
+  /* ---- Phone ---------------------------------------------------------- */
+  @media (max-width: 640px) {
+    .cat-head .screen-title { font-size: var(--fs-xl); }
+    #screen-catalog .screen-actions .btn-label,
+    .cat-toolbar .filter-toggle .btn-label,
+    .cat-toolbar .toolbar-label { display: none; }
+    .cat-toolbar .search { flex-basis: 100%; order: -1; max-width: none; }
+    .cat-toolbar .toolbar-field { flex: 1; }
+    .cat-toolbar .toolbar-field select { width: 100%; }
+    .cat-packs-bar .catp-dest { margin-left: 0; }
+    .cat-batch .cat-dest { margin-left: 0; flex-basis: 100%; }
+    .cat-batch .cat-dest select { flex: 1; }
+    .cat-group-head { flex-wrap: wrap; }
+    .cat-group-counts { flex-basis: 100%; order: 3; }
+    .cat-queue {
+      left: var(--sp-3);
+      right: var(--sp-3);
+      width: auto;
+      bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--sp-3));
+    }
+    #screen-catalog:has(#cat-queue:not([hidden])) #cat-yt-dock {
+      bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--sp-3) + 120px);
+    }
+  }
+}
