@@ -220,7 +220,6 @@
         </button>
         <div id="cat-head" class="cat-head">
           <h1 class="screen-title">Catalog</h1>
-          <span id="cat-status" class="cat-status"></span>
         </div>
         <div id="cat-views" class="seg cat-views" role="tablist" aria-label="Catalog view">
           <button id="cat-view-songs" class="cat-view active" type="button" role="tab" aria-selected="true" aria-controls="cat-list">Songs</button>
@@ -369,9 +368,10 @@
           </button>
         </div>
         <div class="cat-batch cat-songs-only">
+          <span id="cat-status" class="cat-status"></span>
           <button id="cat-sel-vis" class="btn btn-sm" type="button">Select visible</button>
-          <button id="cat-sel-clear" class="btn btn-sm btn-ghost" type="button" disabled>Clear selection</button>
-          <button id="cat-dl-sel" class="btn btn-sm btn-primary" type="button" disabled>Download selected</button>
+          <button id="cat-sel-clear" class="btn btn-sm btn-ghost" type="button" hidden disabled>Clear</button>
+          <button id="cat-dl-sel" class="btn btn-sm btn-primary" type="button" hidden disabled>Download selected</button>
           <button id="cat-dl-filtered" class="btn btn-sm" type="button" disabled>Download filtered</button>
           <label class="toolbar-field cat-dest"><span class="toolbar-label">Import into</span>
             <select id="cat-dest" aria-label="Import into">
