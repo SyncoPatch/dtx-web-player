@@ -1254,6 +1254,26 @@ test('lookupItunesPreview rejects unrelated tracks and wrong artists', async () 
   assert.equal(await lookupItunesPreview({ title: 'Gurenge', artist: 'LiSA' }, { fetchFn: f3.fn }), null);
 });
 
+test('lookupItunesPreview skips artist-less rhythm-game originals', async () => {
+  const { fn, urls } = itunesFetch({ us: [tr('QWERTY', 'LINKIN PARK')] });
+  for (const entry of [
+    { title: 'Qwerty', genre: 'GITADORA GALAXY WAVE' },
+    { title: 'Qwerty', pack: 'DanceDanceRevolution A3' },
+    { title: 'Qwerty', artist: 'Various Artists', sourceName: 'GFDM pack' },
+    { title: 'Qwerty', sourceId: 'approved-2' },
+  ]) {
+    assert.equal(await lookupItunesPreview(entry, { fetchFn: fn }), null, JSON.stringify(entry));
+  }
+  assert.equal(urls.length, 0);
+  // With an explicit artist the lookup proceeds as usual.
+  const url = await lookupItunesPreview({ title: 'Qwerty', artist: 'Linkin Park', genre: 'GITADORA GALAXY WAVE' }, { fetchFn: fn });
+  assert.equal(url, 'https://audio.itunes.apple.com/QWERTY.m4a');
+  assert.equal(urls.length, 1);
+  // Non-game entries without an artist still search by title.
+  const f2 = itunesFetch({ us: [tr('Qwerty', 'Someone')] });
+  assert.equal(await lookupItunesPreview({ title: 'Qwerty', genre: 'Rock' }, { fetchFn: f2.fn }), 'https://audio.itunes.apple.com/Qwerty.m4a');
+});
+
 test('lookupItunesPreview asks the JP store for CJK titles, then falls back to US', async () => {
   const { fn, urls } = itunesFetch({ jp: [tr('別の曲', '誰か')], us: [tr('怪獣の花唄', 'Vaundy')] });
   const url = await lookupItunesPreview({ title: '怪獣の花唄', artist: 'Vaundy' }, { fetchFn: fn });

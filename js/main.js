@@ -122,7 +122,6 @@ function loadCatalogSearchIndex(forceRefresh = false) {
 // the browser never analyzes catalog audio itself.
 let catQualityIndex = null;
 let catQualityLoading = null;
-const CAT_QUALITY_TTL = 12 * 3600 * 1000;
 
 function useCatalogQualityIndex(data) {
   catQualityIndex = data;
@@ -140,12 +139,12 @@ function loadCatalogQualityIndex(forceRefresh = false) {
   if (catQualityIndex && !forceRefresh) return Promise.resolve();
   catQualityLoading = (async () => {
     try {
-      let cachedAt = 0;
+      // Hydrate from IDB right away, then always revalidate over the network: the browser's
+      // HTTP cache (ETag / 304) keeps that cheap, and newly published ratings show up.
       if (!forceRefresh && !catQualityIndex) {
         const c = await getCatalogCache('quality-index').catch(() => null);
-        if (c?.data?.ratings) { useCatalogQualityIndex(c.data); cachedAt = c.fetchedAt || 0; }
+        if (c?.data?.ratings && Object.keys(c.data.ratings).length > 0) useCatalogQualityIndex(c.data);
       }
-      if (!forceRefresh && cachedAt && Date.now() - cachedAt < CAT_QUALITY_TTL) return;
       await loadCatalogConfig();
       const opts = { cache: forceRefresh ? 'no-cache' : 'default' };
       const base = catalogBaseUrlNow();
@@ -158,7 +157,10 @@ function loadCatalogQualityIndex(forceRefresh = false) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (!data || typeof data !== 'object' || data.version !== 1 || !data.ratings) return;
-      putCatalogCache('quality-index', { fetchedAt: Date.now(), data }).catch((err) => console.warn('quality index cache write failed', err));
+      // Never persist an empty placeholder: it would mask ratings published later.
+      if (Object.keys(data.ratings).length > 0) {
+        putCatalogCache('quality-index', { fetchedAt: Date.now(), data }).catch((err) => console.warn('quality index cache write failed', err));
+      }
       useCatalogQualityIndex(data);
     } catch (err) {
       console.warn('catalog quality index load failed', err);

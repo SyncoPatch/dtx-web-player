@@ -342,6 +342,22 @@ PACK_RE = re.compile(r'\b(gitadora|drummania|guitar ?freaks|gf ?dm|dtx ?mania|dt
                      r'|vol|volume|backup|archive|folder|charts?|customs?|misc|others?|unknown|none)\b')
 
 
+# Rhythm-game / BEMANI / Touhou / BMS originals (mirrors RHYTHM_GAME_RE in js/catalog.js).
+# Without a listed artist, a title-only iTunes match for these is almost always an unrelated
+# pop song ("Qwerty" from GITADORA -> LINKIN PARK), so they wait for a harvested #ARTIST.
+RHYTHM_GAME_RE = re.compile(
+    r"\bapproved|gitadora|drum\s*mania|guitar\s*freaks|gfdm|gf\s*/\s*dm|dance\s*dance\s*revolution|\bddr\b"
+    r"|bemani|beatmania|\biidx\b|sound\s*voltex|\bsdvx\b|jubeat|\bpop['’]?n(?:\b|music)|reflec\s*beat"
+    r"|nostalgia|museca|dancerush|maimai|chunithm|ongeki|taiko|touhou|東方|\bbms\b", re.I)
+
+
+def is_rhythm_game_entry(song):
+    if _s(song.get('sourceId')).lower().startswith('approved'):
+        return True
+    text = ' '.join(_s(song.get(f)) for f in ('genre', 'pack', 'sourceName', 'charter', 'sourceId'))
+    return bool(RHYTHM_GAME_RE.search(unicodedata.normalize('NFKC', text)))
+
+
 def is_real_genre(genre, song=None):
     g = fold(genre)
     if not g or g in GENERIC_GENRES or PACK_RE.search(g):
@@ -936,7 +952,10 @@ class Enricher:
             uid = _s(s.get('uid') or s.get('id'))
             if uid:
                 by_uid[uid] = s
-                apply_track(s, recs[uid], self.cache['tracks'].get(track_cache_key(s, recs[uid])))
+                r = recs[uid]
+                if not artist_of(s, r) and is_rhythm_game_entry(s):
+                    continue    # never trust a title-only hit for a rhythm-game original
+                apply_track(s, r, self.cache['tracks'].get(track_cache_key(s, r)))
 
         # Pass 4b: network lookups
         if max_lookups > 0:
@@ -1063,6 +1082,8 @@ class Enricher:
             no_artist = not artist_of(s, r)
             if no_artist and not eligible_title(self.key(s.get('title'))):
                 continue        # never guess an artist for a short title
+            if no_artist and is_rhythm_game_entry(s):
+                continue        # wait for the .dtx #ARTIST (--quality) instead of a title-only guess
             if no_artist:
                 prio = 0
             elif not (is_real_genre(s.get('genre'), s) or r.get('gn')):

@@ -444,6 +444,41 @@ class TestCacheAndLookups(unittest.TestCase):
             self.assertEqual(idx['artists']['vaundy'], {'al': ['バウンディ']})
             self.assertEqual(idx['artists']['goosehouse'], {'al': ['グースハウス']})
 
+    def test_artistless_rhythm_game_originals_skip_title_only_itunes(self):
+        songs = [song('g:1', 'Qwerty', genre='GITADORA GALAXY WAVE'),
+                 song('g:2', 'Qwerty', pack='DanceDanceRevolution A3'),
+                 song('g:3', 'Qwerty', 'Linkin Park', 'GITADORA GALAXY WAVE')]
+        self.assertTrue(enrich.is_rhythm_game_entry(songs[0]))
+        self.assertTrue(enrich.is_rhythm_game_entry(songs[1]))
+        self.assertTrue(enrich.is_rhythm_game_entry(song('g:4', 'X', sourceId='approved3')))
+        self.assertFalse(enrich.is_rhythm_game_entry(song('g:5', 'X', genre='Rock')))
+        t2s = CJK['t2s']
+        cache = {'version': 1, 'artists': {'linkinpark': {'ts': NOW - 10}}, 'tracks': {
+            # A stale title-only hit from an earlier run.
+            enrich.track_key('Qwerty', '', t2s): {'ts': NOW - 10, 'ar': 'LINKIN PARK', 'gn': 'Rock', 'ab': 'Minutes to Midnight'},
+            enrich.track_key('Qwerty', 'Linkin Park', t2s): {'ts': NOW - 10, 'ab': 'Minutes to Midnight'}}}
+        results = {'country=us': {'results': [itunes('QWERTY', 'LINKIN PARK', 'Minutes to Midnight', 'Rock')]}}
+        # Artist-less game originals (separate catalog: Pass 1 would otherwise borrow g:3's artist).
+        http = FakeHTTP(results)
+        idx = enricher(aliases={}, cache=json.loads(json.dumps(cache)), fetch=http).run(
+            {'songs': songs[:2]}, max_lookups=10)
+        self.assertEqual(http.urls, [])                       # nothing queued
+        for uid in ('g:1', 'g:2'):
+            rec = idx['songs'].get(uid, {})
+            self.assertNotIn('ar', rec)                       # stale cached hit dropped
+            self.assertNotIn('ab', rec)
+        # With a real artist: the cached artist+title hit applies...
+        idx = enricher(aliases={}, cache=json.loads(json.dumps(cache)), fetch=FakeHTTP(results)).run(
+            {'songs': songs[2:]}, max_lookups=10)
+        self.assertEqual(idx['songs']['g:3']['ab'], 'Minutes to Midnight')
+        # ...and without it, a normal artist+title lookup runs.
+        http2 = FakeHTTP(results)
+        cache2 = {'version': 1, 'artists': {'linkinpark': {'ts': NOW - 10}}, 'tracks': {}}
+        idx2 = enricher(aliases={}, cache=cache2, fetch=http2).run({'songs': songs[2:]}, max_lookups=10)
+        self.assertEqual(len(http2.urls), 1)
+        self.assertIn('Linkin', http2.urls[0])
+        self.assertEqual(idx2['songs']['g:3']['ab'], 'Minutes to Midnight')
+
     def test_lookups_fill_cache_and_respect_budget(self):
         http = FakeHTTP({
             'musicbrainz.org': {'artists': [{'name': 'Vaundy', 'score': 100, 'sort-name': 'Vaundy',

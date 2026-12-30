@@ -1632,6 +1632,20 @@ const VARIANT_PENALTY = 4;
 const GENERIC_ARTISTS = new Set(['variousartists', 'various', 'unknown', 'unknownartist', 'va', 'na', 'none']);
 const variantText = (parts) => parts.map((x) => String(x ?? '')).join(' ').normalize('NFKC');
 
+// Rhythm-game / BEMANI / Touhou / BMS originals (mirrors RHYTHM_GAME_RE in
+// tools/catalog-sync/enrich.py). With no artist, a title-only iTunes match for these is almost
+// always an unrelated pop song (GITADORA "Qwerty" -> LINKIN PARK).
+const RHYTHM_GAME_RE = new RegExp(
+  "\\bapproved|gitadora|drum\\s*mania|guitar\\s*freaks|gfdm|gf\\s*/\\s*dm|dance\\s*dance\\s*revolution|\\bddr\\b"
+  + "|bemani|beatmania|\\biidx\\b|sound\\s*voltex|\\bsdvx\\b|jubeat|\\bpop['’]?n(?:\\b|music)|reflec\\s*beat"
+  + '|nostalgia|museca|dancerush|maimai|chunithm|ongeki|taiko|touhou|東方|\\bbms\\b', 'i');
+
+function isRhythmGameEntry(entry) {
+  if (String(entry?.sourceId ?? '').trim().toLowerCase().startsWith('approved')) return true;
+  const text = ['genre', 'pack', 'sourceName', 'charter', 'sourceId'].map((f) => String(entry?.[f] ?? '')).join(' ');
+  return RHYTHM_GAME_RE.test(text.normalize('NFKC'));
+}
+
 function isGenericArtist(artist) {
   const k = matchKey(artist).replace(/ /g, '');
   return !k || GENERIC_ARTISTS.has(k);
@@ -1730,6 +1744,8 @@ export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = nul
   const title = String(entry?.title || '').trim();
   if (!title) return null;
   const artist = String(entry?.artist || '').trim();
+  const hasArtist = artist && !isGenericArtist(artist);
+  if (!hasArtist && isRhythmGameEntry(entry)) return null; // no title-only guess for game originals
   const base = { title, artist, comment: entry?.comment, album: entry?.album };
   const artAl = (Array.isArray(artistAliases) ? artistAliases : []).map((a) => String(a ?? '').trim()).filter(Boolean);
   const pickOpts = { artistAliases: artAl };
