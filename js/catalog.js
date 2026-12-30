@@ -1320,7 +1320,17 @@ export function difficultyTier(level) {
   return DIFFICULTY_TIERS.find((t) => Number(level) < t.max) || DIFFICULTY_TIERS[DIFFICULTY_TIERS.length - 1];
 }
 
-export const CATALOG_GROUPS = ['', 'pack', 'album', 'artist', 'song', 'charter', 'genre', 'difficulty'];
+// 0.5-wide level bucket: lv-0 (0.00–0.49) … lv-19 (9.50–10.00), clamped to 0–10.
+export function difficultyHalfStep(level) {
+  if (level == null || !Number.isFinite(Number(level))) return { key: 'unrated', label: 'Unrated' };
+  const lv = Math.max(0, Math.min(10, Number(level)));
+  const idx = Math.min(19, Math.floor(lv * 2));
+  const lo = (idx * 0.5).toFixed(2);
+  const hi = idx === 19 ? '10.00' : (idx * 0.5 + 0.49).toFixed(2);
+  return { key: `lv-${idx}`, label: `Lv ${lo}–${hi}` };
+}
+
+export const CATALOG_GROUPS = ['', 'pack', 'album', 'artist', 'song', 'charter', 'genre', 'level05', 'difficulty'];
 
 // entry -> { key, label, kind } of its group; key '' is the "none" bucket.
 const GROUPERS = {
@@ -1342,6 +1352,10 @@ const GROUPERS = {
   },
   charter: (e) => (e.charter ? { key: charterKey(e.charter), label: e.charter, kind: 'charter' } : { key: '', label: 'Unknown charter', kind: 'charter' }),
   genre: (e) => (e.genre ? { key: nameKey(e.genre), label: e.genre, kind: 'genre' } : { key: '', label: 'No genre / game', kind: 'genre' }),
+  level05: (e) => {
+    const t = difficultyHalfStep(e.level);
+    return { key: t.key, label: t.label, kind: 'difficulty' };
+  },
   difficulty: (e) => {
     const t = difficultyTier(e.level);
     return { key: t.key, label: t.label, kind: 'difficulty' };
@@ -1351,7 +1365,8 @@ const GROUPERS = {
 // Filtered + sorted entries -> [{ key, label, kind, downloadableCount, installedCount,
 // totalBytes, entries }]. Entries keep their order inside a group; groups follow their first
 // entry (so the active sort decides), the "none" bucket last. Difficulty tiers keep their
-// canonical order (Beginner → Master, reversed for sortDir 'desc'), Unrated last.
+// canonical order (Beginner → Master, reversed for sortDir 'desc'), Unrated last; so do
+// the 0.5-step buckets (level05: lv-0 → lv-19).
 // groupBy '' -> one flat group (key '') of everything.
 export function groupCatalogEntries(entries, groupBy = '', matcher = null, { sortDir = 'asc' } = {}) {
   const list = entries || [];
@@ -1369,8 +1384,10 @@ export function groupCatalogEntries(entries, groupBy = '', matcher = null, { sor
     if (e.size > 0) out.totalBytes += e.size;
   }
   let out = [...groups.values()];
-  if (groupBy === 'difficulty') {
-    const order = DIFFICULTY_TIERS.map((t) => t.key);
+  if (groupBy === 'difficulty' || groupBy === 'level05') {
+    const order = groupBy === 'level05'
+      ? Array.from({ length: 20 }, (_, i) => `lv-${i}`)
+      : DIFFICULTY_TIERS.map((t) => t.key);
     if (sortDir === 'desc') order.reverse();
     order.push(UNRATED.key);
     out.sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));

@@ -7,7 +7,7 @@ import {
   isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
   downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, lookupItunesPreview,
-  packKeyOf, buildPacks, groupCatalogEntries, difficultyTier, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
+  packKeyOf, buildPacks, groupCatalogEntries, difficultyTier, difficultyHalfStep, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
 } from '../js/catalog.js';
 import fs from 'node:fs';
 import { createSearchEngine } from '../js/search.js';
@@ -1370,7 +1370,7 @@ test('groupCatalogEntries: every mode, counts, order and the empty bucket', () =
     pe('3', { title: 'Song A (EXTREME)', artist: 'band', charter: 'Y', genre: 'rock', album: 'lp', level: 2, size: 5, sourceId: 'src2' }),
     pe('4', { title: 'Song C', artist: 'Band', charter: 'X', genre: 'Pop', level: 6, pack: 'Pk', packKind: 'pack' }),
   ];
-  assert.deepEqual(CATALOG_GROUPS, ['', 'pack', 'album', 'artist', 'song', 'charter', 'genre', 'difficulty']);
+  assert.deepEqual(CATALOG_GROUPS, ['', 'pack', 'album', 'artist', 'song', 'charter', 'genre', 'level05', 'difficulty']);
   const view = (by, m = null, o) => groupCatalogEntries(entries, by, m, o).map((g) => [g.label, g.entries.map((e) => e.uid).join('')]);
 
   // flat
@@ -1399,4 +1399,35 @@ test('groupCatalogEntries: every mode, counts, order and the empty bucket', () =
   const rev = groupCatalogEntries([...entries].reverse(), 'charter').map((g) => g.label);
   assert.deepEqual(rev, ['X', 'Y', 'Unknown charter']);
   assert.deepEqual(groupCatalogEntries([], 'pack'), []);
+});
+
+test('difficultyHalfStep buckets levels in 0.5 steps', () => {
+  const b = (lv) => { const t = difficultyHalfStep(lv); return [t.key, t.label]; };
+  assert.deepEqual(b(0), ['lv-0', 'Lv 0.00–0.49']);
+  assert.deepEqual(b(0.49), ['lv-0', 'Lv 0.00–0.49']);
+  assert.deepEqual(b(0.5), ['lv-1', 'Lv 0.50–0.99']);
+  assert.deepEqual(b(6.99), ['lv-13', 'Lv 6.50–6.99']);
+  assert.deepEqual(b(7.0), ['lv-14', 'Lv 7.00–7.49']);
+  assert.deepEqual(b(9.5), ['lv-19', 'Lv 9.50–10.00']);
+  assert.deepEqual(b(10.0), ['lv-19', 'Lv 9.50–10.00']);
+  assert.deepEqual(b(null), ['unrated', 'Unrated']);
+});
+
+test('groupCatalogEntries level05: ordered by value, reversed for desc, Unrated last', () => {
+  const entries = [
+    pe('1', { title: 'A', level: 7.2 }),
+    pe('2', { title: 'B', level: null }),
+    pe('3', { title: 'C', level: 0.3 }),
+    pe('4', { title: 'D', level: 9.8 }),
+    pe('5', { title: 'E', level: 7.4 }),
+    pe('6', { title: 'F', level: 6.99 }),
+  ];
+  const view = (o) => groupCatalogEntries(entries, 'level05', null, o).map((g) => [g.label, g.entries.map((e) => e.uid).join('')]);
+  assert.deepEqual(view({ sortDir: 'asc' }), [
+    ['Lv 0.00–0.49', '3'], ['Lv 6.50–6.99', '6'], ['Lv 7.00–7.49', '15'], ['Lv 9.50–10.00', '4'], ['Unrated', '2'],
+  ]);
+  assert.deepEqual(view({ sortDir: 'desc' }), [
+    ['Lv 9.50–10.00', '4'], ['Lv 7.00–7.49', '15'], ['Lv 6.50–6.99', '6'], ['Lv 0.00–0.49', '3'], ['Unrated', '2'],
+  ]);
+  assert.equal(groupCatalogEntries(entries, 'level05')[0].kind, 'difficulty');
 });
