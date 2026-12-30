@@ -250,6 +250,10 @@ export class Player {
 
     this.onFrame = null; // (player) called every rendered frame
     this.onEnded = null;
+    this.onPlay = null;  // ({ startOffset, preRollSec, playSpeed }) external backing hook (AUDIO_CONTRACT §8)
+    this.onPause = null; // ({ pausedAt, keepOutput })
+    this.onSeek = null;  // (time)
+    this.onSpeed = null; // (playSpeed)
     this.onStretchProgress = null; // (0..1) while preparing time-stretch
     this.onLoopChange = null; // (loop | null) after loop edits
     this.onTabZoom = null; // (zoom) after wheel/pinch zoom on the strip
@@ -628,6 +632,11 @@ export class Player {
 
     this._schedTimer = setInterval(() => this._tick(), TICK_MS);
     this._tick();
+    this.onPlay?.({
+      startOffset: this.startOffset,
+      preRollSec: plan ? plan.seconds / this.playSpeed : 0,
+      playSpeed: this.playSpeed,
+    });
   }
 
   // keepOutput: an internal pause that play() follows right away (seek, loop
@@ -642,6 +651,7 @@ export class Player {
     clearInterval(this._schedTimer);
     this._schedTimer = null;
     this.stopAudio();
+    this.onPause?.({ pausedAt: this.pausedAt, keepOutput });
     if (!keepOutput) this._releaseOutput();
   }
 
@@ -666,7 +676,18 @@ export class Player {
     this.pausedAt = Math.max(0, Math.min(t, this.duration));
     this._tabScroll = 0;
     this._resetPointers(this.pausedAt);
+    this.onSeek?.(this.pausedAt);
     if (wasPlaying) this.play();
+  }
+
+  // Gently shift the running playback clock by deltaSongSec (positive advances
+  // song time) for external backing-track drift correction (AUDIO_CONTRACT §8).
+  // Clamped to +-0.5 s and ignored while paused or counting in.
+  nudgeClock(deltaSongSec) {
+    if (!this.playing || this.countingIn || !Number.isFinite(deltaSongSec)) return;
+    const clamped = Math.max(-0.5, Math.min(0.5, deltaSongSec));
+    this.ctxStart -= clamped / this.playSpeed;
+    if (clamped < 0) this._resetPointers(this.time);
   }
 
   // True if changing to speed v involves (re)stretching audio — callers can
@@ -686,6 +707,7 @@ export class Player {
     const t = this.countingIn ? this._countIn.start : this.time;
     if (wasPlaying) this.pause({ keepOutput: true });
     this.playSpeed = v;
+    this.onSpeed?.(this.playSpeed);
     const gen = this._stretchGen + 1;
     await this._prepareStretched();
     if (this._stretchGen !== gen) return; // superseded by a newer change
