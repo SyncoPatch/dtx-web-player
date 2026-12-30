@@ -1219,6 +1219,54 @@ class TestPacks(unittest.TestCase):
         (out2,) = sync.dedupe([(folder, 'gdrive-folder'), (own, 'google-sheet')])
         self.assertEqual((out2['pack'], out2['packKind']), ('Mine', 'pack'))
 
+    def test_shared_archive_packs(self):
+        # yuunagi pattern: a single-tab sheet where several rows link to one packed ZIP
+        lantern = 'https://drive.google.com/file/d/1LANTERNxxxxxxxxxxxxxxxxxxxxxxxxx/view?usp=sharing'
+        ray = 'https://drive.google.com/file/d/1RAYyyyyyyyyyyyyyyyyyyyyyyyyyyyyy/view?usp=sharing'
+        source = src('yuunagi')
+        rows = [{'title': t, 'url': lantern, 'filename': 'Magic Lantern releases.zip' if i == 1 else None}
+                for i, t in enumerate(['光の中へ', '青い春と西の空', '月並みに輝け', 'Lantern Four'])]
+        rows += [{'title': 'ray', 'url': ray, 'filename': 'ray.zip'},
+                 {'title': 'ray (short ver.)', 'url': ray},
+                 {'title': 'Solo', 'url': DRIVE_A},
+                 {'title': 'Solo Two', 'url': DRIVE_B},
+                 {'title': 'Solo Two', 'url': DRIVE_B}]  # a duplicate row is no pack
+        songs = sync.unique_uids(sync.tag_shared_archive_packs([sync.make_song(r, source) for r in rows]))
+        by = {}
+        for s in songs:
+            by.setdefault(s['title'], []).append(s)
+        for t in ['光の中へ', '青い春と西の空', '月並みに輝け', 'Lantern Four']:
+            self.assertEqual((by[t][0]['pack'], by[t][0]['packKind']), ('Magic Lantern releases', 'pack'))
+        self.assertEqual((by['ray'][0]['pack'], by['ray'][0]['packKind']), ('ray', 'pack'))
+        self.assertEqual(by['ray (short ver.)'][0]['pack'], 'ray')
+        self.assertNotIn('pack', by['Solo'][0])
+        self.assertNotIn('pack', by['Solo Two'][0])
+        self.assertEqual(len({s['uid'] for s in songs}), len(songs))
+        # a raw Drive folder listing of the single-song file still merges with its sheet row
+        listing = sync.make_song({'title': 'solo v2', 'url': DRIVE_A, 'filename': 'Solo.zip', 'size': 1234},
+                                 src('raelin30'))
+        # the same packed song listed by another source merges too
+        again = sync.make_song({'title': '光の中へ', 'url': lantern, 'size': 99}, src('raelin30'))
+        out = sync.dedupe([(s, 'google-sheet') for s in songs] + [(listing, 'gdrive-folder'),
+                                                                   (again, 'gdrive-folder')])
+        titles = [s['title'] for s in out]
+        self.assertEqual(sorted(titles), sorted(['光の中へ', '青い春と西の空', '月並みに輝け', 'Lantern Four',
+                                                 'ray', 'ray (short ver.)', 'Solo', 'Solo Two']))
+        solo = next(s for s in out if s['title'] == 'Solo')
+        self.assertEqual((solo['sourceId'], solo['filename'], solo['size']), ('yuunagi', 'Solo.zip', 1234))
+        hikari = next(s for s in out if s['title'] == '光の中へ')
+        self.assertEqual((hikari['sourceId'], hikari['size'], hikari['pack']), ('yuunagi', 99, 'Magic Lantern releases'))
+
+    def test_build_tags_shared_archives(self):
+        sources = [{'id': 'sheet', 'name': 'Sheet', 'type': 'fake'}]
+        tsuku = 'https://drive.google.com/file/d/1TSUKUzzzzzzzzzzzzzzzzzzzzzzzzzzz/view?usp=sharing'
+
+        def fake(source, timeout):
+            return [{'title': f'Song {i}', 'url': tsuku, 'filename': 'Tsukuyomi collection.zip'} for i in range(9)]
+        cat = sync.build_catalog(sources, fetchers={'fake': fake}, log=lambda *_: None)
+        self.assertEqual(len(cat['songs']), 9)
+        self.assertEqual({(s['pack'], s['packKind']) for s in cat['songs']}, {('Tsukuyomi collection', 'pack')})
+
 
 if __name__ == '__main__':
     unittest.main()

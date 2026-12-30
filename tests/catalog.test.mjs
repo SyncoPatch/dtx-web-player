@@ -8,6 +8,7 @@ import {
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
   downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, lookupItunesPreview,
   packKeyOf, buildPacks, groupCatalogEntries, difficultyTier, difficultyHalfStep, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
+  dedupeDownloadList, filterPacks,
 } from '../js/catalog.js';
 import fs from 'node:fs';
 import { createSearchEngine } from '../js/search.js';
@@ -888,6 +889,20 @@ test('createDownloadQueue: duplicates and installed songs are skipped', async ()
   assert.equal(q.getState().counts.skipped, 1);
 });
 
+test('createDownloadQueue: a song an earlier item installed (packed ZIP) is skipped when its turn comes', async () => {
+  const installed = new Set();
+  const ran = [];
+  const q = createDownloadQueue({
+    runItem: async (e) => { ran.push(e.uid); await tick(); installed.add('a').add('b'); }, // the ZIP held both
+    isInstalled: (e) => installed.has(e.uid),
+  });
+  q.enqueue([E('a'), E('b'), E('c')]);
+  await q.whenIdle();
+  assert.deepEqual(ran, ['a', 'c']);
+  assert.deepEqual(q.getState().items.map((i) => [i.uid, i.status]), [['a', 'done'], ['b', 'skipped'], ['c', 'done']]);
+  assert.equal(q.getState().running, null);
+});
+
 test('createDownloadQueue: cancel a queued item, the running one, or all', async () => {
   const ran = [];
   const q = createDownloadQueue({
@@ -1312,6 +1327,85 @@ test('buildPacks keeps multi-song packs with counts and sizes', () => {
   assert.equal(buildPacks(single).size, 0);
   // … but one source's explicit pack of the same song twice still is a pack
   assert.equal(buildPacks(single.map((e) => ({ ...e, pack: 'Pk', sourceId: 'x' }))).size, 1);
+});
+
+// yuunagi pattern: several sheet rows (songs) all linking to one packed ZIP.
+const TSUKU = 'https://drive.google.com/file/d/1TSUKUzzzzzzzzzzzzzzzzzzzzzzzzzzz/view?usp=sharing';
+const packEntries = () => [
+  ...['光の中へ', '青い春と西の空', '月並みに輝け', 'Four', 'Five'].map((t, i) => pe(`t${i}`, {
+    title: t, artist: 'Tsukuyomi', pack: 'Tsukuyomi collection', packKind: 'pack', url: TSUKU, downloadUrl: TSUKU,
+    size: 180 << 20, charter: 'yuunagi', sourceId: 'yuunagi',
+  })),
+  pe('g1', { title: 'Game One', pack: 'GITADORA GALAXY WAVE', packKind: 'game', size: 10, charter: 'A' }),
+  pe('g2', { title: 'Game Two', pack: 'GITADORA GALAXY WAVE', packKind: 'game', size: 20, charter: 'B' }),
+  pe('g3', { title: 'Game Three', pack: 'GITADORA GALAXY WAVE', packKind: 'game', direct: false, downloadUrl: null }),
+  pe('a1', { title: 'Paranoid Android', album: 'OK Computer', artist: 'Radiohead', charter: '' }),
+  pe('a2', { title: 'Karma Police', album: 'OK Computer', artist: 'Radiohead', charter: '' }),
+];
+
+test('buildPacks: archiveCount, sharedArchive, sampleTitles, shared ZIP size counted once', () => {
+  const packs = buildPacks(packEntries());
+  const tsuku = [...packs.values()].find((p) => p.label === 'Tsukuyomi collection');
+  assert.deepEqual([tsuku.totalCount, tsuku.directCount, tsuku.archiveCount, tsuku.sharedArchive],
+    [5, 5, 1, true]);
+  assert.equal(tsuku.totalBytes, 180 << 20); // one ZIP, not 5 × 180 MB
+  assert.deepEqual(tsuku.sampleTitles, ['光の中へ', '青い春と西の空', '月並みに輝け']);
+  const game = [...packs.values()].find((p) => p.kind === 'game');
+  assert.deepEqual([game.totalCount, game.directCount, game.archiveCount, game.sharedArchive, game.totalBytes],
+    [3, 2, 2, false, 30]);
+  assert.deepEqual(game.sampleTitles, ['Game One', 'Game Two', 'Game Three']);
+  // duplicate titles are sampled once
+  const dup = buildPacks([pe('x', { pack: 'P', title: 'Same' }), pe('y', { pack: 'P', title: 'same' }), pe('z', { pack: 'P', title: 'Other' })]);
+  assert.deepEqual([...dup.values()][0].sampleTitles, ['Same', 'Other']);
+});
+
+test('dedupeDownloadList: one entry per archive, order kept', () => {
+  const list = packEntries();
+  const out = dedupeDownloadList(list);
+  assert.deepEqual(out.map((e) => e.uid), ['t0', 'g1', 'g2', 'g3', 'a1', 'a2']);
+  // a Drive view link and its download link are the same archive
+  const viaFile = dedupeDownloadList([pe('p', { downloadUrl: TSUKU }),
+    pe('q', { downloadUrl: 'https://drive.usercontent.google.com/download?id=1TSUKUzzzzzzzzzzzzzzzzzzzzzzzzzzz&export=download' })]);
+  assert.deepEqual(viaFile.map((e) => e.uid), ['p']);
+  assert.deepEqual(dedupeDownloadList([]), []);
+  assert.deepEqual(dedupeDownloadList(null), []);
+});
+
+test('filterPacks: kind / query filters, live library status, sorts', () => {
+  const packs = buildPacks(packEntries());
+  const labels = (opts) => filterPacks(packs, opts).map((p) => p.label);
+  assert.deepEqual(labels(), ['Tsukuyomi collection', 'GITADORA GALAXY WAVE', 'Radiohead — OK Computer']); // most songs
+  assert.deepEqual(labels({ sort: 'name' }), ['GITADORA GALAXY WAVE', 'Radiohead — OK Computer', 'Tsukuyomi collection']);
+  // charter: single-charter packs by name, mixed / none last
+  assert.deepEqual(labels({ sort: 'charter' }), ['Tsukuyomi collection', 'GITADORA GALAXY WAVE', 'Radiohead — OK Computer']);
+  // size: biggest first, unknown size last
+  assert.deepEqual(labels({ sort: 'size' }), ['Tsukuyomi collection', 'GITADORA GALAXY WAVE', 'Radiohead — OK Computer']);
+  assert.deepEqual(labels({ sort: 'bogus' }), labels({ sort: 'songs' }));
+  assert.deepEqual(labels({ kind: 'game' }), ['GITADORA GALAXY WAVE']);
+  assert.deepEqual(labels({ kind: 'album' }), ['Radiohead — OK Computer']);
+  assert.deepEqual(labels({ kind: 'folder' }), []);
+  assert.deepEqual(labels({ query: 'tsukuyomi' }), ['Tsukuyomi collection']);  // pack label
+  assert.deepEqual(labels({ query: '月並み' }), ['Tsukuyomi collection']);      // a song inside
+  assert.deepEqual(labels({ query: 'karma' }), ['Radiohead — OK Computer']);
+  assert.deepEqual(labels({ query: 'YUUNAGI' }), ['Tsukuyomi collection']);    // charter
+  assert.deepEqual(labels({ query: 'radiohead', kind: 'game' }), []);
+  assert.deepEqual(labels({ query: 'nothing like this' }), []);
+  // iterables work as well as the Map
+  assert.equal(filterPacks([...packs.values()]).length, 3);
+
+  const fresh = filterPacks(packs).find((p) => p.label === 'Tsukuyomi collection');
+  assert.deepEqual([fresh.installedCount, fresh.remainingCount, fresh.remainingArchives], [0, 5, 1]);
+  const matcher = buildInstalledMatcher([{ title: '光の中へ', artist: 'Tsukuyomi' }, { title: 'Game One', artist: '' }]);
+  const live = filterPacks(packs, { matcher });
+  const t = live.find((p) => p.label === 'Tsukuyomi collection');
+  assert.deepEqual([t.installedCount, t.remainingCount, t.remainingArchives], [1, 4, 1]);
+  assert.deepEqual(t.remainingEntries.map((e) => e.uid), ['t1', 't2', 't3', 't4']);
+  const g = live.find((p) => p.kind === 'game');
+  assert.deepEqual([g.installedCount, g.remainingCount, g.remainingArchives], [1, 1, 1]); // g3 is external
+  // the whole ZIP imported: every song links to it
+  const all = buildInstalledMatcher([{ title: 'x', catalog: { uid: 'other', url: TSUKU } }]);
+  const done = filterPacks(packs, { matcher: all }).find((p) => p.label === 'Tsukuyomi collection');
+  assert.deepEqual([done.installedCount, done.remainingCount, done.remainingArchives], [5, 0, 0]);
 });
 
 test('filterCatalog: pack filter, sortDir, bpm / pack sorts and missing values last', () => {

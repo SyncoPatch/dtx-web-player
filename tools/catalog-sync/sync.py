@@ -481,6 +481,47 @@ def make_song(f, source):
     return {k: v for k, v in s.items() if v not in (None, '', {})}
 
 
+def archive_key(s):
+    """The archive a song downloads from: its Drive fileId, else a direct file link, else None."""
+    url = s.get('url')
+    fid = drive_file_id(url)
+    if fid:
+        return fid
+    return url if url and is_file_link(url) else None
+
+
+def tag_shared_archive_packs(songs):
+    """Songs of one source that share one archive (one ZIP holding several distinct songs, e.g. a
+    sheet with 9 rows all linking to "Tsukuyomi collection.zip") -> each gets that archive as its
+    pack (unless it already has one). Mutates and returns `songs`."""
+    groups = {}
+    for s in songs:
+        key = archive_key(s)
+        if key:
+            groups.setdefault(key, []).append(s)
+    for key, group in groups.items():
+        if len(group) < 2 or len({norm_text(s.get('title')) for s in group}) < 2:
+            continue
+        name = ''
+        for s in group:
+            fn = s.get('filename') or link_filename(str(s.get('url') or '')) or ''
+            name = ARCHIVE_EXT_RE.sub('', fn).strip()
+            if name:
+                break
+        if not name:
+            name = next((str(s.get(k) or '').strip() for k in ('folder', 'genre') for s in group
+                         if str(s.get(k) or '').strip()), '')
+        if not name:
+            continue
+        kind = pack_kind_of(name)
+        kind = kind if kind in ('game', 'album') else 'pack'
+        for s in group:
+            if not s.get('pack'):
+                s['pack'] = name
+                s['packKind'] = kind
+    return songs
+
+
 def unique_uids(songs):
     seen = {}
     for s in songs:
@@ -2138,13 +2179,23 @@ def richness(song, stype):
 def dedupe(songs_with_type):
     """[(song, source type)] -> songs; one per Google Drive fileId, keeping the
     richest metadata (Sheet / Blogger over a raw Drive folder listing) and filling
-    its missing filename / size / banner etc. from the others."""
+    its missing filename / size / banner etc. from the others.
+    A packed archive (one fileId that some source lists under >= 2 distinct titles) keeps one
+    song per (fileId, title) instead, so every song inside it survives."""
+    titles = {}
+    for song, _ in songs_with_type:
+        fid = drive_file_id(song.get('url'))
+        if fid:
+            titles.setdefault((song.get('sourceId'), fid), set()).add(norm_text(song.get('title')))
+    packed = {fid for (_, fid), t in titles.items() if len(t) >= 2}
     out, by_fid = [], {}
     for song, stype in songs_with_type:
         fid = drive_file_id(song.get('url'))
         if not fid:
             out.append([song, stype])
             continue
+        if fid in packed:
+            fid = (fid, norm_text(song.get('title')))
         if fid not in by_fid:
             by_fid[fid] = len(out)
             out.append([song, stype])
@@ -2217,7 +2268,7 @@ def build_catalog(sources, fetchers=FETCHERS, timeout=DEFAULT_TIMEOUT, prev_song
                 raw = fetcher(src, timeout, prev_songs=prev_by.get(src['id'], []))
             else:
                 raw = fetcher(src, timeout)
-            songs = unique_uids([make_song(f, src) for f in raw if f.get('title')])
+            songs = unique_uids(tag_shared_archive_packs([make_song(f, src) for f in raw if f.get('title')]))
             collected += [(s, stype) for s in songs]
             status.append({'id': src['id'], 'name': src['name'], 'type': stype, 'count': len(songs), 'ok': True,
                            'error': None})

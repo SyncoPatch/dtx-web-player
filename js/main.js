@@ -20,6 +20,7 @@ import {
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
   applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex,
   lookupItunesPreview, packKeyOf, buildPacks, groupCatalogEntries, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
+  dedupeDownloadList, filterPacks, songKey as catSongKey, archiveKey,
 } from './catalog.js';
 import { createSearchEngine } from './search.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
@@ -73,6 +74,8 @@ function useCatalogSearchIndex(data) {
   searchEngine.setSearchIndex(data);
   applySearchIndex(catEntries, data);
   catPacks = buildPacks(catEntries); // albums from the index make packs too
+  paintCatViewTabs();
+  if (catalogVisible() && catView === 'packs') paintPacks();
   fillCatSelects();
   if (catalogVisible()) paintCatalog();
 }
@@ -3634,14 +3637,28 @@ const entryRichness = (e) => (e.direct ? 4 : 0) + Object.keys(e.levels || {}).le
 
 // One entry per song across sources: same uid or same Google Drive file.
 // The richer entry wins; its blanks are filled from the other.
+// A packed archive (one Drive file a source lists under >= 2 different titles, e.g. a
+// "Tsukuyomi collection.zip" holding 9 songs) merges per file + title instead.
 function mergeCatalogEntries(lists) {
+  const fileIdOf = (e) => (e?.uid && e.host === 'gdrive' && e.url ? resolveDownloadUrl(e.url).fileId : null);
+  const packed = new Set();
+  for (const list of lists) {
+    const titles = new Map(); // fileId -> Set of song keys
+    for (const e of list || []) {
+      const fid = fileIdOf(e);
+      if (!fid) continue;
+      if (!titles.has(fid)) titles.set(fid, new Set());
+      titles.get(fid).add(catSongKey(e.title));
+    }
+    for (const [fid, t] of titles) if (t.size >= 2) packed.add(fid);
+  }
   const out = [];
   const at = new Map();
   for (const e of lists.flat()) {
     if (!e?.uid) continue;
-    const fileId = e.host === 'gdrive' && e.url ? resolveDownloadUrl(e.url).fileId : null;
+    const fileId = fileIdOf(e);
     const keys = ['u:' + e.uid];
-    if (fileId) keys.push('gd:' + fileId);
+    if (fileId) keys.push(packed.has(fileId) ? `gd:${fileId}:${catSongKey(e.title)}` : 'gd:' + fileId);
     const i = keys.map((k) => at.get(k)).find((v) => v != null);
     if (i == null) {
       const idx = out.push(e) - 1;
@@ -3680,7 +3697,11 @@ function rebuildCatalog() {
   catByUid = new Map(catEntries.map((e) => [e.uid, e]));
   for (const uid of catSel) if (!catByUid.has(uid)) catSel.delete(uid);
   fillCatSelects();
-  if (catalogVisible()) paintCatalog();
+  paintCatViewTabs();
+  if (catalogVisible()) {
+    paintCatalog();
+    if (catView === 'packs') paintPacks();
+  }
   paintCatStatus();
   if ($('catalog-sources-dialog').open) paintSourcesList();
 }
@@ -3753,7 +3774,9 @@ function paintSortDir() {
 }
 
 const catBusy = (uid) => ['queued', 'running', 'done'].includes(catQueueByUid.get(uid)?.status);
-const catCanDownload = (e) => e.direct && !!e.downloadUrl && !isEntryInstalled(e, catMatcher) && !catBusy(e.uid);
+// A packed ZIP shared by several songs is busy for all of them while any one is in flight.
+const catBusyEntry = (e) => catBusy(e.uid) || (!!archiveKey(e) && catBusyArchives.has(archiveKey(e)));
+const catCanDownload = (e) => e.direct && !!e.downloadUrl && !isEntryInstalled(e, catMatcher) && !catBusyEntry(e);
 
 function catEmptyText() {
   if (catLoading.size && !catEntries.length) return 'Loading song lists…';
@@ -3872,10 +3895,18 @@ function paintGroupHead(view) {
   view.counts.textContent = [`${n} song${n === 1 ? '' : 's'}`, dl ? `${dl} downloadable` : '',
     inLib ? `${inLib} in library` : '', g.totalBytes ? fmtSize(g.totalBytes) : ''].filter(Boolean).join(' · ');
   if (view.btn) {
-    view.btn.textContent = `⬇ Download ${view.btn.dataset.kind} (${dl})`;
+    const zips = dl ? dedupeDownloadList(g.entries.filter(catCanDownload)).length : 0;
+    view.btn.textContent = catDlText(view.btn.dataset.kind, dl, zips);
     view.btn.disabled = !dl;
     view.btn.title = dl ? `Queue the ${dl} downloadable song${dl === 1 ? '' : 's'} of “${g.label}”` : 'Nothing left to download here';
   }
+}
+
+// "⬇ Download pack (3)", or "⬇ Download 1 ZIP (9 songs)" when the songs share one archive.
+function catDlText(noun, songs, archives) {
+  if (archives === 1 && songs > 1) return `⬇ Download 1 ZIP (${songs} songs)`;
+  if (archives && archives < songs) return `⬇ Download ${noun} (${archives} ZIPs · ${songs} songs)`;
+  return `⬇ Download ${noun} (${songs})`;
 }
 
 // The cards of an expanded group (and its "Show more" row); [] when collapsed.
@@ -3931,19 +3962,150 @@ function paintPackBanner() {
   $('cat-pack-label').title = p.label;
   $('cat-pack-meta').textContent = [PACK_KIND_LABELS[p.kind] || 'Pack', p.charter, `${p.totalCount} songs`,
     p.totalBytes ? fmtSize(p.totalBytes) : ''].filter(Boolean).join(' · ');
-  const n = p.entries.reduce((k, e) => k + (catCanDownload(e) ? 1 : 0), 0);
-  $('cat-pack-dl').textContent = `⬇ Download pack (${n})`;
-  $('cat-pack-dl').disabled = !n;
+  const dl = p.entries.filter(catCanDownload);
+  $('cat-pack-dl').textContent = catDlText('pack', dl.length, dedupeDownloadList(dl).length);
+  $('cat-pack-dl').disabled = !dl.length;
 }
 
 const CAT_DEST_TEXT = { current: 'the current box', charter: 'a box per charter', source: 'a box per source', pack: 'a box per pack / album' };
 
-// Queue a batch (filtered list, a pack, a group): one at a time (AUDIO_CONTRACT §7), confirmed above 5.
+// Queue a batch (filtered list, a pack, a group): one archive each (songs packed in one ZIP
+// download once), one at a time (AUDIO_CONTRACT §7), confirmed above 5 archives.
 function downloadCatList(list, what = '') {
   if (!list.length) return;
+  const archives = dedupeDownloadList(list);
   const where = CAT_DEST_TEXT[$('cat-dest').value] || 'the current box';
-  if (list.length > 5 && !confirm(`Download ${list.length} songs${what ? ` from ${what}` : ''} into ${where}?\n\nThey download one at a time in the background; you can keep playing meanwhile.`)) return;
-  enqueueCatalog(list);
+  const n = archives.length;
+  const count = n === list.length ? `${n} songs` : `${n} archive${n === 1 ? '' : 's'} (${list.length} songs)`;
+  if (n > 5 && !confirm(`Download ${count}${what ? ` from ${what}` : ''} into ${where}?\n\nThey download one at a time in the background; you can keep playing meanwhile.`)) return;
+  enqueueCatalog(archives);
+}
+
+// ---- catalog: pack browser (Songs / Packs view) ----
+
+const CAT_PACKS_PAGE = 40;     // pack cards per page (AUDIO_CONTRACT §7: keep the DOM light)
+let catView = 'songs';         // 'songs' | 'packs' (session only)
+let catPacksFiltered = [];     // filterPacks(catPacks, …) while the Packs view is open
+let catPacksShown = CAT_PACKS_PAGE;
+const catPackCards = new Map(); // pack id -> { p, li, stats, btn } of rendered cards
+
+function paintCatViewTabs() {
+  const packs = catView === 'packs';
+  for (const [id, on] of [['cat-view-songs', !packs], ['cat-view-packs', packs]]) {
+    $(id).classList.toggle('active', on);
+    $(id).setAttribute('aria-selected', String(on));
+  }
+  $('cat-view-packs').textContent = catPacks.size ? `Packs (${catPacks.size.toLocaleString()})` : 'Packs';
+}
+
+function setCatView(view) {
+  catView = view === 'packs' ? 'packs' : 'songs';
+  const packs = catView === 'packs';
+  $('screen-catalog').classList.toggle('view-packs', packs);
+  $('cat-packs-bar').hidden = !packs;
+  $('cat-packs-list').hidden = !packs;
+  $('catp-dest').value = $('cat-dest').value;
+  paintCatViewTabs();
+  if (packs) catPacksRepaint();
+  else { catPackCards.clear(); $('cat-packs-list').replaceChildren(); }
+}
+
+function paintPacks() {
+  catPacksFiltered = filterPacks(catPacks, {
+    query: $('catp-search').value, kind: $('catp-kind').value, sort: $('catp-sort').value, matcher: catMatcher,
+  });
+  catPackCards.clear();
+  const list = $('cat-packs-list');
+  list.replaceChildren();
+  if (!catPacksFiltered.length) {
+    list.append(libNote('lib-empty', catPacks.size ? 'No packs match.' : catLoading.size ? 'Loading song lists…' : 'No packs in the loaded song lists.'));
+  }
+  appendPackPage(0);
+}
+
+const catPacksRepaint = () => { catPacksShown = CAT_PACKS_PAGE; paintPacks(); $('cat-packs-list').scrollTop = 0; };
+
+function appendPackPage(from) {
+  const list = $('cat-packs-list');
+  list.querySelector(':scope > .lib-more')?.remove();
+  const frag = document.createDocumentFragment();
+  for (const p of catPacksFiltered.slice(from, catPacksShown)) frag.append(packCard(p));
+  if (catPacksFiltered.length > catPacksShown) {
+    frag.append(moreRow(`Show more packs (${catPacksFiltered.length - catPacksShown} left)`, () => {
+      const start = catPacksShown;
+      catPacksShown += CAT_PACKS_PAGE;
+      appendPackPage(start);
+    }));
+  }
+  list.append(frag);
+}
+
+function packCard(p) {
+  const li = document.createElement('li');
+  li.className = 'cat-pack-card';
+  const head = document.createElement('div');
+  head.className = 'cat-pack-head';
+  const title = document.createElement('span');
+  title.className = 'cat-pack-title';
+  title.textContent = `${PACK_ICONS[p.kind] || '📦'} ${p.label}`;
+  title.title = p.label;
+  const kind = document.createElement('span');
+  kind.className = 'cat-pack-kind';
+  kind.textContent = p.sharedArchive && p.kind === 'pack' ? 'Packed ZIP' : PACK_KIND_LABELS[p.kind] || 'Pack';
+  head.append(title, kind);
+  const stats = document.createElement('div');
+  stats.className = 'cat-pack-stats';
+  li.append(head, stats);
+  const more = p.totalCount - p.sampleTitles.length;
+  if (p.sampleTitles.length) {
+    const samples = document.createElement('div');
+    samples.className = 'cat-pack-samples';
+    samples.textContent = p.sampleTitles.join(' · ') + (more > 0 ? ` +${more} more` : '');
+    samples.title = p.entries.slice(0, 30).map((e) => e.title).join('\n') + (p.entries.length > 30 ? '\n…' : '');
+    li.append(samples);
+  }
+  const acts = document.createElement('div');
+  acts.className = 'cat-pack-acts';
+  const browse = smallBtn('Browse songs', () => browsePack(p.id), { title: `List the songs of “${p.label}”` });
+  const btn = smallBtn('', () => downloadCatList(p.entries.filter(catCanDownload), `“${p.label}”`), { cls: 'primary' });
+  acts.append(browse, btn);
+  li.append(acts);
+  const view = { p, li, stats, btn };
+  catPackCards.set(p.id, view);
+  paintPackCard(view);
+  return li;
+}
+
+// Stats and the download button follow the queue / library.
+function paintPackCard(view) {
+  const { p, li, stats, btn } = view;
+  let inLib = 0, busy = 0;
+  const dl = [];
+  for (const e of p.entries) {
+    if (isEntryInstalled(e, catMatcher)) inLib++;
+    else if (catCanDownload(e)) dl.push(e);
+    else if (catBusyEntry(e)) busy++;
+  }
+  const zips = dedupeDownloadList(dl).length;
+  const n = p.totalCount;
+  const archives = p.sharedArchive ? '1 packed ZIP'
+    : p.archiveCount > 1 && p.archiveCount < n ? `${p.archiveCount} ZIPs` : '';
+  stats.textContent = [p.charter, `${n} song${n === 1 ? '' : 's'}`, archives, inLib ? `${inLib} in library` : '',
+    busy ? `${busy} queued` : '', p.totalBytes ? fmtSize(p.totalBytes) : ''].filter(Boolean).join(' · ');
+  const all = inLib === n;
+  li.classList.toggle('installed', all);
+  btn.disabled = !dl.length;
+  btn.textContent = dl.length ? catDlText('pack', dl.length, zips)
+    : all ? 'In library ✓' : busy ? 'Queued…' : inLib ? 'Rest is external' : 'External links only';
+  btn.title = dl.length ? `Queue the ${dl.length} downloadable song${dl.length === 1 ? '' : 's'} of “${p.label}”`
+    : 'Nothing left to download here';
+}
+
+// "Browse songs": the Songs view, filtered to this pack only.
+function browsePack(id) {
+  for (const k of ['cat-search', 'cat-source', 'cat-charter', 'cat-lvl-min', 'cat-lvl-max', 'cat-status-flt']) $(k).value = '';
+  setCatView('songs');
+  setPackFilter(id);
 }
 
 // Render cards [from, catShown) and the "Show more" row.
@@ -3967,6 +4129,7 @@ function recountCatFiltered() {
   paintCatBatch();
   paintPackBanner();
   for (const v of catGroupView.values()) paintGroupHead(v);
+  for (const v of catPackCards.values()) paintPackCard(v);
 }
 
 function paintCatBatch() {
@@ -4134,13 +4297,14 @@ function paintCardActs(c) {
   const st = it?.status || null;
   const installed = isEntryInstalled(e, catMatcher);
   const inLib = installed || st === 'done' || st === 'skipped';
-  const sig = [inLib, st, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
+  const archBusy = !inLib && !st && catBusyEntry(e); // a sibling's download covers this song's archive
+  const sig = [inLib, st, archBusy, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
   if (sig === c.sig) {
     if (c.prog && st === 'running') c.prog.textContent = dlProgressText(it.phase ? it : null);
     return;
   }
   c.sig = sig;
-  const selectable = e.direct && !!e.downloadUrl && !inLib && st !== 'queued' && st !== 'running';
+  const selectable = e.direct && !!e.downloadUrl && !inLib && !archBusy && st !== 'queued' && st !== 'running';
   c.cb.hidden = !selectable;
   if (!selectable) catSel.delete(e.uid);
   c.cb.checked = catSel.has(e.uid);
@@ -4160,6 +4324,12 @@ function paintCardActs(c) {
     prog.textContent = st === 'queued' ? 'Queued' : dlProgressText(it.phase ? it : null);
     if (st === 'running') c.prog = prog;
     push.append(prog, smallBtn('Cancel', () => catQueue.cancelItem(e.uid)));
+  } else if (archBusy) {
+    const prog = document.createElement('span');
+    prog.className = 'cat-prog';
+    prog.textContent = 'Queued';
+    prog.title = 'Its packed ZIP is already being downloaded for another song';
+    push.append(prog);
   } else if (inLib) {
     const badge = document.createElement('span');
     badge.className = 'cat-badge';
@@ -4382,6 +4552,7 @@ $('cat-yt-close').addEventListener('click', () => stopPreview());
 
 let catQueueState = { items: [], counts: {}, active: false, running: null };
 let catQueueByUid = new Map();
+let catBusyArchives = new Set(); // archiveKey of every queued / running / done queue item
 let catQueueRaf = 0;
 let catQueueSig = '';
 
@@ -4391,6 +4562,12 @@ const catQueue = createDownloadQueue({
   onChange: (st) => {
     catQueueState = st;
     catQueueByUid = new Map(st.items.map((i) => [i.uid, i]));
+    catBusyArchives = new Set();
+    for (const i of st.items) {
+      if (!['queued', 'running', 'done'].includes(i.status)) continue;
+      const k = archiveKey(i.entry);
+      if (k) catBusyArchives.add(k);
+    }
     if (!catQueueRaf) catQueueRaf = requestAnimationFrame(() => { catQueueRaf = 0; paintQueue(); });
   },
 });
@@ -4444,7 +4621,7 @@ async function runCatalogDownload(entry, { signal, onProgress }) {
 
 function enqueueCatalog(entries) {
   const dest = { mode: $('cat-dest').value, box: libraryBox() };
-  const list = entries.filter((e) => e?.direct && e.downloadUrl).map((e) => ({ ...e, dest }));
+  const list = dedupeDownloadList(entries.filter((e) => e?.direct && e.downloadUrl)).map((e) => ({ ...e, dest }));
   const added = catQueue.enqueue(list);
   for (const uid of added) catSel.delete(uid);
   paintCatBatch();
@@ -4556,6 +4733,7 @@ async function openCatalog() {
   resetCatPaging();
   catMatcher = buildInstalledMatcher(libSongs);
   paintCatalog();
+  if (catView === 'packs') catPacksRepaint();
   paintCatStatus();
   paintQueue();
   loadSearchDictionaries();
@@ -4617,6 +4795,33 @@ $('cat-pack-dl').onclick = () => {
   const p = catPackFilter && catPacks.get(catPackFilter);
   if (p) downloadCatList(p.entries.filter(catCanDownload), `“${p.label}”`);
 };
+
+$('cat-view-songs').onclick = () => setCatView('songs');
+$('cat-view-packs').onclick = () => setCatView('packs');
+let catpSearchTimer = null;
+$('catp-search').addEventListener('input', () => {
+  clearTimeout(catpSearchTimer);
+  catpSearchTimer = setTimeout(catPacksRepaint, 150);
+});
+$('catp-search').addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  e.stopPropagation();
+  if ($('catp-search').value) { $('catp-search').value = ''; catPacksRepaint(); } else $('catp-search').blur();
+});
+for (const id of ['catp-kind', 'catp-sort']) $(id).addEventListener('input', catPacksRepaint);
+$('catp-clear').onclick = () => {
+  $('catp-search').value = '';
+  $('catp-kind').value = '';
+  catPacksRepaint();
+};
+// One destination for both views.
+$('catp-dest').value = $('cat-dest').value;
+$('catp-dest').addEventListener('change', () => {
+  $('cat-dest').value = $('catp-dest').value;
+  catPrefs.dest = $('cat-dest').value;
+  saveCatPrefs();
+});
+$('cat-dest').addEventListener('change', () => { $('catp-dest').value = $('cat-dest').value; });
 
 $('cat-sel-vis').onclick = () => {
   for (const c of catCards.values()) {
