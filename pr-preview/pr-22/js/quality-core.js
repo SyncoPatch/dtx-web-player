@@ -240,6 +240,28 @@ export function scoreToStars(score) {
 
 // ---- 2. Audio mode detection ----
 
+const EXPLICIT_DRUM_STEM_RE = /(?:^|\/)(?:drums\d*|drum[-_ ]?(?:stem|track|only|part)\d*)\.(?:ogg|wav|mp3|flac|m4a|opus|xa)$/i;
+const BROAD_DRUM_STEM_RE = /(?:^|\/)(?:drums?\d*|!?(?:snare|kick|cymbal|tom)s?)\.(?:ogg|wav|mp3|flac|m4a|opus|xa)$/i;
+const MIN_STEM_BYTES = 500 * 1024; // >= 500 KB distinguishes full-song stem tracks from short one-shot WAVs
+
+function hasSeparateDrumStem(archiveFiles, bgmResolved, chartPath, fileSizes = null) {
+  if (!Array.isArray(archiveFiles) || !archiveFiles.length) return false;
+  const chartDir = dirname(normPath(chartPath || ''));
+  const bgmNorm = bgmResolved ? normPath(bgmResolved) : '';
+  for (const raw of archiveFiles) {
+    const p = normPath(raw);
+    if (!p || p === bgmNorm) continue;
+    if (chartDir && !p.startsWith(chartDir + '/')) continue;
+    if (fileSizes && fileSizes.has(p)) {
+      const sz = Number(fileSizes.get(p)) || 0;
+      if (sz >= MIN_STEM_BYTES && BROAD_DRUM_STEM_RE.test(p)) return true;
+    } else if (EXPLICIT_DRUM_STEM_RE.test(p)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function detectAudioMode({
   dtx,
   bgmSamples = null,
@@ -247,6 +269,7 @@ export function detectAudioMode({
   bgmDurationS = null,
   syncStats = null,
   uniqueDrumWavs = null,
+  separateDrumStem = false,
 } = {}) {
   const drumWavs = uniqueDrumWavs ?? countUniqueDrumWavs(dtx);
   const bgmDur = bgmDurationS != null ? bgmDurationS : (bgmSamples ? bgmSamples.length / SR : 0);
@@ -254,9 +277,18 @@ export function detectAudioMode({
   const firstT = notes.length ? notes[0].time : 0;
   const chartDur = Math.max(0, (dtx?.chartEnd || 0) - firstT);
 
-  if ((!bgmSamples || bgmDur < 20) && drumWavs < 25) return 'static';
+  if ((!bgmSamples || bgmDur < 20) && drumWavs < 25 && !separateDrumStem) return 'static';
+  if (separateDrumStem) return 'stem';
   if (drumWavs >= 35) return 'stem';
-  if (drumWavs >= 15 && bgmDur >= 20 && syncStats && syncStats.peakZ < 2.2) return 'stem';
+  // Multi-sample keysound kit (15..34 WAVs, e.g. official GITADORA FUZZ-UP / GALAXY WAVE)
+  // paired with a drumless BGM shows weak correlation or chaotic lag/drift against BGM.
+  const noBgmDrumLock = Boolean(
+    syncStats && (
+      syncStats.peakZ < 2.2
+      || (syncStats.peakZ < 2.85 && (syncStats.score < 20 || Math.abs(syncStats.lagMs) > 180 || syncStats.driftMs > 150))
+    ),
+  );
+  if (drumWavs >= 15 && bgmDur >= 20 && noBgmDrumLock) return 'stem';
   if (bgmSamples && bgmDur >= 20 && (chartDur <= 0 || bgmDur >= 0.45 * chartDur)) return 'full-mix';
   if (drumWavs >= 25) return 'stem';
   return 'static';
@@ -853,6 +885,7 @@ export function evaluateChartQuality({
   bgmDurationS = null,
   bgmFound = null,
   archiveFiles = [],
+  fileSizes = null,
   chartPath = '',
   features = null,
 } = {}) {
@@ -876,6 +909,9 @@ export function evaluateChartQuality({
     syncRes = scoreSync(dtx, feat, bgmStartS);
   }
 
+  const bgmChip = findBgmChip(dtx);
+  const separateDrumStem = hasSeparateDrumStem(archiveFiles, bgmChip?.file, chartPath, fileSizes);
+
   const mode = detectAudioMode({
     dtx,
     bgmSamples,
@@ -883,6 +919,7 @@ export function evaluateChartQuality({
     bgmDurationS: bgmDur,
     syncStats: syncRes,
     uniqueDrumWavs,
+    separateDrumStem,
   });
 
   if (mode === 'full-mix' && feat && syncRes) {
