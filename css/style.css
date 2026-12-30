@@ -629,6 +629,13 @@ input[type="range"] { accent-color: var(--accent); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .cat-charter:hover { color: var(--text); border-color: var(--accent); }
+/* "🔇 Chart only": the download has no song audio. Informational, not a button. */
+.cat-noaudio {
+  flex: 0 0 auto;
+  border: 1px solid var(--border); border-radius: 999px;
+  color: var(--dim); font-size: 11px; padding: 1px 8px; cursor: help;
+  white-space: nowrap;
+}
 .cat-pack {
   align-self: flex-start; max-width: 100%;
   background: none; border: 1px dashed var(--border); border-radius: 999px;

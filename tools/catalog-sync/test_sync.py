@@ -1268,5 +1268,459 @@ class TestPacks(unittest.TestCase):
         self.assertEqual({(s['pack'], s['packKind']) for s in cat['songs']}, {('Tsukuyomi collection', 'pack')})
 
 
+# ---- YouTube showcases, curated-charts.json, relinker ----
+
+YT_CH = {'id': 'yt-test', 'name': 'Test Channel', 'type': 'youtube-channel', 'handle': '@testdtx', 'charter': 'Tester',
+         'titleFormat': 'auto'}
+SHARED = 'https://drive.google.com/drive/folders/1SHAREDxxxxxxxxxxxxxxxxxxxxxxxxxx'
+UC = 'UCabcdefghijklmnopqrstuv'
+
+
+def vid(n):
+    return f'vid{n:08d}'  # 11 chars
+
+
+class FakeYouTubeApi:
+    """Answers googleapis.com/youtube/v3 URLs from canned data; records every request."""
+
+    def __init__(self, videos, about='', comments=None, uploads='UUtest'):
+        self.videos, self.about, self.comments, self.uploads = videos, about, comments or {}, uploads
+        self.calls = []
+
+    def __call__(self, url):
+        import urllib.parse as up
+        u = up.urlparse(url)
+        q = {k: v[0] for k, v in up.parse_qs(u.query).items()}
+        endpoint = u.path.rsplit('/', 1)[-1]
+        self.calls.append((endpoint, q))
+        assert q['key'] == 'KEY'
+        if endpoint == 'channels':
+            return {'items': [{'id': UC, 'snippet': {'description': self.about},
+                               'contentDetails': {'relatedPlaylists': {'uploads': self.uploads}}}]}
+        if endpoint == 'playlistItems':
+            ids = [v['id'] for v in self.videos]
+            start = int(q.get('pageToken') or 0)
+            page = ids[start:start + 2]  # 2 per page, so paging is exercised
+            nxt = start + 2 if start + 2 < len(ids) else None
+            return {'items': [{'contentDetails': {'videoId': i}} for i in page],
+                    **({'nextPageToken': str(nxt)} if nxt else {})}
+        if endpoint == 'videos':
+            want = q['id'].split(',')
+            return {'items': [{'id': v['id'], 'snippet': {'title': v['title'], 'description': v.get('description', ''),
+                                                          'publishedAt': '2026-05-01T00:00:00Z', 'channelId': UC}}
+                              for v in self.videos if v['id'] in want]}
+        if endpoint == 'commentThreads':
+            return {'items': [{'snippet': {'topLevelComment': {'snippet': c}}} for c in self.comments.get(q['videoId'], [])]}
+        raise AssertionError(url)
+
+
+class TestYouTubeTitles(unittest.TestCase):
+    def test_bracket_tags(self):
+        self.assertEqual(sync.yt_title_artist('【Drum Chart】 Unravel / TK from 凛として時雨'), ('Unravel', 'TK from 凛として時雨'))
+        self.assertEqual(sync.yt_title_artist('【DTXMania】残響散歌 / Aimer【創作譜面】'), ('残響散歌', 'Aimer'))
+        self.assertEqual(sync.yt_title_artist('[DTXMania XG] Song A / Band B [Drum Chart]'), ('Song A', 'Band B'))
+        self.assertEqual(sync.yt_title_artist('【譜面配布】 夜に駆ける - YOASOBI', 'title-artist'), ('夜に駆ける', 'YOASOBI'))
+        # A band name in brackets is not a tag.
+        self.assertEqual(sync.yt_title_artist('ワタリドリ / [Alexandros]'), ('ワタリドリ', '[Alexandros]'))
+
+    def test_formats(self):
+        self.assertEqual(sync.yt_title_artist('秒針を噛む - ずっと真夜中でいいのに。', 'title-artist'),
+                         ('秒針を噛む', 'ずっと真夜中でいいのに。'))
+        self.assertEqual(sync.yt_title_artist('Metallica - Battery', 'artist-title'), ('Battery', 'Metallica'))
+        self.assertEqual(sync.yt_title_artist('#12. Song / Artist (DTX)', 'title/artist'), ('#12. Song', 'Artist'))
+        self.assertEqual(sync.yt_title_artist('Metallica - Battery'), ('Battery', 'Metallica'))  # auto: Artist - Title
+        self.assertEqual(sync.yt_title_artist('ずっと真夜中でいいのに。「秒針を噛む」'), ('秒針を噛む', 'ずっと真夜中でいいのに。'))
+        self.assertEqual(sync.yt_title_artist('Song X | Band Y | DTXMania'), ('Song X', 'Band Y'))
+        self.assertEqual(sync.yt_title_artist('Battery by Metallica [DTX]'), ('Battery', 'Metallica'))
+        self.assertEqual(sync.yt_title_artist('Drum Rudiments Exercises'), ('Drum Rudiments Exercises', ''))
+
+    def test_no_audio(self):
+        for t in ('音源なし', '※音源無し', '譜面のみ配布', 'BGMなし', 'Download (no audio)', 'chart only!', 'without audio'):
+            self.assertTrue(sync.detect_no_audio(t), t)
+        for t in ('Audio included', 'no audiophile', 'chartreuse only', ''):
+            self.assertFalse(sync.detect_no_audio(t), t)
+
+    def test_video_song_description(self):
+        v = {'id': vid(1), 'title': '【DTXMania】 Song / Artist', 'publishedAt': '2026-05-01T00:00:00Z',
+             'description': 'Title: Real Song\nBPM 180\nBSC: 2.10 ADV: 4.50 EXT: 6.80 MAS: 8.20\n音源なし\n'
+                            f'DL: {DRIVE_A}'}
+        s = sync.make_song(sync.yt_video_song(v, YT_CH), YT_CH)
+        self.assertEqual((s['title'], s['artist'], s['bpm']), ('Real Song', 'Artist', 180))
+        self.assertEqual(s['levels'], {'bsc': 2.1, 'adv': 4.5, 'ext': 6.8, 'mas': 8.2})
+        self.assertEqual((s['url'], s['youtube'], s['noAudio']), (DRIVE_A, vid(1), True))
+        self.assertEqual(s['bannerUrl'], f'https://i.ytimg.com/vi/{vid(1)}/mqdefault.jpg')
+        self.assertEqual(s['charter'], 'Tester')
+        self.assertNotIn('noAudio', sync.make_song(sync.yt_video_song({**v, 'description': ''}, YT_CH), YT_CH))
+
+
+class TestLinkResolution(unittest.TestCase):
+    def setUp(self):
+        sync._short_memo.clear()
+
+    def test_redirect_unwrap(self):
+        wrapped = ('https://www.youtube.com/redirect?event=video_description&redir_token=x&q='
+                   'https%3A%2F%2Fmega.nz%2Ffile%2FAbCdEfGh%23key&v=abc')
+        self.assertEqual(sync.extract_links(f'DL → {wrapped}'), ['https://mega.nz/file/AbCdEfGh#key'])
+
+    def test_two_hop_shortener(self):
+        hops = {'http://tiny.cc/dtxrepo-shadertheboi': 'https://tiny.cc/dtxrepo-shadertheboi',
+                'https://tiny.cc/dtxrepo-shadertheboi': SHARED + '?usp=sharing'}
+        calls = []
+
+        def resolve(u):
+            calls.append(u)
+            return hops.get(u)
+        links = sync.extract_links('All my charts: http://tiny.cc/dtxrepo-shadertheboi', resolve)
+        self.assertEqual(links, [SHARED + '?usp=sharing'])
+        self.assertEqual(sync.cloud_folder(links[0])['url'], SHARED)
+        sync.extract_links('again http://tiny.cc/dtxrepo-shadertheboi', resolve)
+        self.assertEqual(len(calls), 2)  # memoised
+        self.assertEqual(sync.expand_short_url('https://example.com/x', resolve), 'https://example.com/x')
+
+    def test_redirect_inspector_reads_location_only(self):
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(301)
+                self.send_header('Location', SHARED)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=srv.handle_request, daemon=True).start()
+        try:
+            self.assertEqual(sync._redirect_location(f'http://127.0.0.1:{srv.server_port}/x'), SHARED)
+        finally:
+            srv.server_close()
+
+    def test_cloud_folders(self):
+        self.assertEqual(sync.cloud_folder('https://drive.google.com/drive/u/0/folders/1SHAREDxxxxxxxxxxxxxxxxxxxxxxxxxx?usp=x')['url'],
+                         SHARED)
+        self.assertEqual(sync.cloud_folder('https://mega.nz/folder/ntkynI4T#lQqyYxVFap5bs1itkNgvZg')['kind'], 'mega')
+        self.assertEqual(sync.cloud_folder('https://www.mediafire.com/folder/6t77lz17wacvl/DTX')['id'], '6t77lz17wacvl')
+        self.assertEqual(sync.cloud_folder('https://1drv.ms/f/s!abc')['kind'], 'onedrive')
+        self.assertIsNone(sync.cloud_folder(DRIVE_A))
+        self.assertIsNone(sync.cloud_folder('https://mega.nz/file/AbCdEfGh#key'))
+
+
+class TestYouTubeApi(unittest.TestCase):
+    def setUp(self):
+        sync._short_memo.clear()
+
+    def test_channel_handle_comments_and_prev(self):
+        api = FakeYouTubeApi([
+            {'id': vid(1), 'title': 'Song One / Band', 'description': f'DL {DRIVE_A}'},
+            {'id': vid(2), 'title': 'Song Two / Band', 'description': 'link in the comments'},
+            {'id': vid(3), 'title': 'Song Three / Band', 'description': 'no link'},
+            {'id': vid(4), 'title': 'Channel update vlog', 'description': ''},
+        ], comments={vid(2): [{'authorChannelId': {'value': 'UCsomeoneelse'}, 'textOriginal': 'https://example.com/fake.zip'},
+                              {'authorChannelId': {'value': UC}, 'textOriginal': 'Download: https://mega.nz/file/MEGAfile1#k'}]})
+        prev = [sync.make_song({'id': vid(3), 'title': 'Song Three', 'youtube': vid(3),
+                                'url': 'https://www.mediafire.com/file/abcdefgh123/s3.zip/file'}, YT_CH)]
+        raw = sync.fetch_youtube(YT_CH, 5, prev_songs=prev, api_key='KEY', get_json=api, get_text=None)
+        by = {r['youtube']: r for r in raw}
+        self.assertEqual(api.calls[0], ('channels', {'part': 'snippet,contentDetails', 'forHandle': '@testdtx', 'key': 'KEY'}))
+        self.assertEqual(sum(1 for c in api.calls if c[0] == 'playlistItems'), 2)
+        self.assertEqual(by[vid(1)]['url'], DRIVE_A)
+        self.assertEqual(by[vid(2)]['url'], 'https://mega.nz/file/MEGAfile1#k')  # creator comment, not the stranger's
+        self.assertEqual(by[vid(3)]['url'], 'https://www.mediafire.com/file/abcdefgh123/s3.zip/file')  # from --prev
+        self.assertIsNone(by[vid(4)]['url'])
+        looked_up = [c[1]['videoId'] for c in api.calls if c[0] == 'commentThreads']
+        self.assertEqual(looked_up, [vid(2), vid(4)])  # never vid(1) (has a link) or vid(3) (cached)
+        self.assertEqual(by[vid(1)]['title'], 'Song One')
+
+    def test_comment_budget(self):
+        api = FakeYouTubeApi([{'id': vid(i), 'title': f'S{i}', 'description': ''} for i in range(30)])
+        sync.fetch_youtube(YT_CH, 5, api_key='KEY', get_json=api)
+        self.assertEqual(sum(1 for c in api.calls if c[0] == 'commentThreads'), sync.YT_COMMENT_BUDGET)
+
+    def test_playlist_and_curated_videos(self):
+        api = FakeYouTubeApi([{'id': 'CRVS4Tk63Xk', 'title': '秒針を噛む - ずっと真夜中でいいのに。 【DTX】', 'description': ''}])
+        curated = sync.curated_sources(sync.load_curated())
+        vids = next(s for s in curated if s['id'] == 'yt-curated')
+        raw = sync.fetch_youtube(vids, 5, api_key='KEY', get_json=api)
+        by = {r['youtube']: r for r in raw}
+        self.assertEqual((by['CRVS4Tk63Xk']['title'], by['CRVS4Tk63Xk']['artist'], by['CRVS4Tk63Xk']['charter']),
+                         ('秒針を噛む', 'ずっと真夜中でいいのに。', 'Tako Rice Drum DTX'))
+        # Not returned by the API (private / removed): still listed from the manifest.
+        self.assertEqual(by['OMvYceCLjzo']['title'], 'Drum Rudiments Exercises')
+        pl = next(s for s in curated if s['id'] == 'yt-dtxandbms')
+        sync.fetch_youtube(pl, 5, api_key='KEY', get_json=api)
+        self.assertIn(('playlistItems', {'part': 'contentDetails', 'playlistId': 'PL03HhIsc6jN5q53wTpY3lDZWaBPbqtEDR',
+                                         'maxResults': '50', 'key': 'KEY'}), api.calls)
+
+
+FEED = '''<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+ <entry><yt:videoId>{a}</yt:videoId><yt:channelId>{uc}</yt:channelId><title>New Song / New Band</title>
+  <published>2026-12-01T00:00:00+00:00</published><media:group><media:description>feed text</media:description></media:group></entry>
+ <entry><yt:videoId>{b}</yt:videoId><yt:channelId>{uc}</yt:channelId><title>Old Song / Old Band</title>
+  <published>2025-01-01T00:00:00+00:00</published></entry>
+</feed>'''
+
+
+def watch_page(v, title, desc):
+    pr = {'videoDetails': {'videoId': v, 'title': title, 'shortDescription': desc, 'channelId': UC},
+          'microformat': {'playerMicroformatRenderer': {'publishDate': '2026-12-01'}}}
+    return f'<html><script>var ytInitialPlayerResponse = {json.dumps(pr)};var meta = {{}};</script></html>'
+
+
+class TestYouTubeZeroApi(unittest.TestCase):
+    def setUp(self):
+        sync._short_memo.clear()
+
+    def test_rss_watch_page_and_prev(self):
+        channel_page = ('<html><meta property="og:description" content="fallback">'
+                        f'<script>{{"metadata":{{"channelMetadataRenderer":{{"title":"T","description":"My charts \\u2192 none yet",'
+                        f'"externalId":"{UC}"}}}}}}</script></html>')
+        pages = {
+            'https://www.youtube.com/@testdtx': channel_page,
+            f'https://www.youtube.com/feeds/videos.xml?channel_id={UC}': FEED.format(a=vid(1), b=vid(2), uc=UC),
+            f'https://www.youtube.com/watch?v={vid(1)}': watch_page(vid(1), 'New Song / New Band', f'DL: {DRIVE_B}\nchart only'),
+        }
+        got = []
+
+        def get_text(u):
+            got.append(u)
+            return pages[u]
+        prev = [sync.make_song({'id': vid(2), 'title': 'Old Song', 'artist': 'Old Band', 'youtube': vid(2), 'url': DRIVE_A},
+                               YT_CH)]
+        raw = sync.fetch_youtube(YT_CH, 5, prev_songs=prev, api_key='', get_text=get_text, delay=0)
+        by = {r['youtube']: r for r in raw}
+        self.assertEqual(by[vid(1)]['url'], DRIVE_B)
+        self.assertTrue(by[vid(1)]['noAudio'])
+        self.assertEqual(by[vid(1)]['addedAt'], '2026-12-01')
+        self.assertEqual(by[vid(2)]['url'], DRIVE_A)  # reused, no watch page
+        self.assertNotIn(f'https://www.youtube.com/watch?v={vid(2)}', got)
+        self.assertEqual(sync.parse_yt_channel_page(channel_page), (UC, 'My charts → none yet'))
+
+    def test_watch_cap_and_feed_fallback(self):
+        entries = ''.join(f'<entry><yt:videoId>{vid(i)}</yt:videoId><title>S{i} / B</title></entry>' for i in range(40))
+        feed = ('<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">'
+                f'{entries}</feed>')
+        n = {'watch': 0}
+
+        def get_text(u):
+            if 'feeds' in u:
+                return feed
+            n['watch'] += 1
+            raise sync.HTTPStatusError('429', 429)
+        src_ = {**YT_CH, 'handle': None, 'channelId': UC, 'type': 'youtube-playlist', 'playlistId': 'PLx'}
+        raw = sync.fetch_youtube(src_, 5, api_key='', get_text=get_text, delay=0)
+        self.assertEqual(n['watch'], sync.YT_FEED_MAX_NEW)
+        self.assertEqual(len(raw), sync.YT_FEED_MAX_NEW)  # titles from the feed when a watch page fails
+        self.assertEqual(raw[0]['title'], 'S0')
+
+
+class TestSharedRepoFolder(unittest.TestCase):
+    def setUp(self):
+        sync._short_memo.clear()
+        self.saved = dict(sync.FOLDER_WALKERS)
+        self.walks = []
+
+        def walk(s, timeout):
+            self.walks.append(s)
+            return [
+                {'id': 'f1', 'title': 'Song One', 'artist': 'Band', 'url': drive('1FILE1'), 'filename': 'Band - Song One.zip'},
+                {'id': 'f2', 'title': 'Song Two', 'artist': 'Band', 'url': drive('1FILE2'), 'filename': 'Band - Song Two.zip'},
+                {'id': 'f3', 'title': 'Unshowcased', 'artist': 'Band', 'url': drive('1FILE3')},
+            ]
+        sync.FOLDER_WALKERS['gdrive'] = walk
+
+    def tearDown(self):
+        sync.FOLDER_WALKERS.clear()
+        sync.FOLDER_WALKERS.update(self.saved)
+
+    def test_about_link_via_shortener(self):
+        api = FakeYouTubeApi([
+            {'id': vid(1), 'title': '[DTXMania] Song One / Band', 'description': 'BPM 150\nEXT: 7.20 MAS: 8.40'},
+            {'id': vid(2), 'title': 'Band - Song Two', 'description': ''},
+            {'id': vid(3), 'title': 'Cover only / Somebody', 'description': ''},
+        ], about='Every chart: http://tiny.cc/dtxrepo-shadertheboi')
+        hops = {'http://tiny.cc/dtxrepo-shadertheboi': SHARED}
+        raw = sync.fetch_youtube({**YT_CH, 'handle': '@shadertheboi'}, 5, api_key='KEY', get_json=api, resolve=hops.get)
+        self.assertEqual(len(self.walks), 1)
+        self.assertEqual(self.walks[0]['folderId'], '1SHAREDxxxxxxxxxxxxxxxxxxxxxxxxxx')
+        by_title = {r['title']: r for r in raw}
+        self.assertEqual(sorted(by_title), ['Cover only', 'Song One', 'Song Two', 'Unshowcased'])
+        one = by_title['Song One']
+        self.assertEqual((one['youtube'], one['bpm'], one['url']), (vid(1), '150', drive('1FILE1')))
+        self.assertEqual(one['levels'], {'ext': '7.20', 'mas': '8.40'})
+        self.assertEqual(by_title['Song Two']['youtube'], vid(2))  # "Artist - Title" auto order
+        self.assertNotIn('youtube', by_title['Unshowcased'])
+        self.assertIsNone(by_title['Cover only'].get('url'))  # a showcase for the relinker
+        self.assertNotIn('_folder', one)
+
+    def test_three_videos_same_folder(self):
+        desc = f'Charts: {SHARED}?usp=sharing'
+        api = FakeYouTubeApi([{'id': vid(1), 'title': 'Song One / Band', 'description': desc},
+                              {'id': vid(2), 'title': 'Song Two / Band', 'description': desc},
+                              {'id': vid(3), 'title': 'Unshowcased / Band', 'description': desc}])
+        raw = sync.fetch_youtube(YT_CH, 5, api_key='KEY', get_json=api)
+        self.assertEqual(len(self.walks), 1)
+        self.assertEqual(len(raw), 3)  # one entry per file, not file + video duplicates
+        self.assertTrue(all(r.get('youtube') for r in raw))
+
+    def test_two_videos_do_not_walk(self):
+        desc = f'Charts: {SHARED}'
+        api = FakeYouTubeApi([{'id': vid(1), 'title': 'A / B', 'description': desc},
+                              {'id': vid(2), 'title': 'C / D', 'description': desc}])
+        raw = sync.fetch_youtube(YT_CH, 5, api_key='KEY', get_json=api)
+        self.assertEqual(self.walks, [])
+        self.assertTrue(all(not r.get('url') for r in raw))
+
+
+def drive(fid):
+    return f'https://drive.google.com/file/d/{fid}xxxxxxxxxxxxxxxxxxxxxxxxxxx/view'
+
+
+class TestRelinker(unittest.TestCase):
+    def setUp(self):
+        self.djlain = {'id': 'djlain-1', 'name': 'djlain Archive (raredtxgda)', 'charter': 'djlain Archive'}
+        self.metal = {'id': 'yt-metaldrum', 'name': 'Metal Drum', 'charter': 'Metal Drum'}
+        self.approved_yt = {'id': 'yt-approved', 'name': 'APPROVED (YouTube)', 'charter': 'APPROVED', 'relinkOnly': True}
+        self.cur = {'id': 'yt-curated', 'name': 'Curated YouTube charts'}
+
+    def build(self, items, curated=None):
+        sources = [self.djlain, self.metal, self.approved_yt, self.cur, src('approved')]
+        return sync.relink_orphan_showcases(items, curated, relink_only={s['id'] for s in sources if s.get('relinkOnly')},
+                                            log=lambda *_: None)
+
+    def test_relink_drop_keep(self):
+        archive = sync.make_song({'title': 'Raining Blood', 'artist': 'Slayer', 'url': 'https://archive.org/download/raredtxgda/x.zip'},
+                                 self.djlain)
+        blog = sync.make_song({'title': '紅蓮華', 'artist': 'LiSA', 'url': DRIVE_A}, src('approved'))
+        show = sync.make_song({'id': vid(1), 'title': 'Raining Blood', 'artist': 'SLAYER', 'youtube': vid(1),
+                               'bannerUrl': sync.yt_thumb(vid(1)), 'levels': {'ext': 8.5}, 'bpm': 210}, self.metal)
+        approved_show = sync.make_song({'id': vid(2), 'title': '紅蓮華', 'artist': 'LiSA', 'youtube': vid(2),
+                                        'url': 'https://approvedtx.blogspot.com/x.html'}, self.approved_yt)
+        vlog = sync.make_song({'id': vid(3), 'title': 'Channel update', 'youtube': vid(3)}, self.metal)
+        approved_unmatched = sync.make_song({'id': vid(4), 'title': 'Nothing / Nobody', 'youtube': vid(4)}, self.approved_yt)
+        curated = sync.make_song({'id': 'OMvYceCLjzo', 'title': 'Drum Rudiments Exercises', 'youtube': 'OMvYceCLjzo'},
+                                 self.cur)
+        out = self.build([(archive, 'archive-org'), (blog, 'blogspot'), (show, 'youtube-channel'),
+                          (approved_show, 'youtube-channel'), (vlog, 'youtube-channel'),
+                          (approved_unmatched, 'youtube-channel'), (curated, 'youtube-videos')])
+        songs = [s for s, _ in out]
+        self.assertEqual([s['title'] for s in songs], ['Raining Blood', '紅蓮華', 'Drum Rudiments Exercises'])
+        a = songs[0]
+        self.assertEqual((a['youtube'], a['bpm'], a['levels']), (vid(1), 210, {'ext': 8.5}))
+        self.assertEqual(a['bannerUrl'], sync.yt_thumb(vid(1)))
+        self.assertEqual(a['charter'], 'Metal Drum')
+        self.assertEqual(a['comment'], 'Relinked from djlain Archive (raredtxgda)')
+        self.assertEqual(songs[1]['youtube'], vid(2))  # relinkOnly channel enriches the blog entry
+        self.assertEqual(songs[1]['charter'], 'APPROVED')
+
+    def test_charter_title_key_and_ambiguity(self):
+        a1 = sync.make_song({'title': 'Intro', 'artist': 'X', 'charter': 'Metal Drum', 'url': drive('1A1')}, src('raelin30'))
+        a2 = sync.make_song({'title': 'Intro', 'artist': 'Y', 'url': drive('1A2')}, src('raelin30'))
+        a3 = sync.make_song({'title': 'Intro', 'artist': 'Y', 'url': drive('1A3')}, src('nero'))
+        show_short = sync.make_song({'id': vid(1), 'title': 'Intro', 'youtube': vid(1)}, self.metal)  # charter key
+        show_amb = sync.make_song({'id': vid(2), 'title': 'Intro', 'artist': 'Y', 'youtube': vid(2)},
+                                  {**self.metal, 'charter': 'Other'})
+        out = self.build([(a1, 'gdrive-folder'), (a2, 'gdrive-folder'), (a3, 'gdrive-folder'),
+                          (show_short, 'youtube-channel'), (show_amb, 'youtube-channel')])
+        self.assertEqual(len(out), 3)
+        self.assertEqual(a1.get('youtube'), vid(1))
+        self.assertNotIn('youtube', a2)  # "Intro" / Y is in two archives: ambiguous, dropped
+        self.assertNotIn('youtube', a3)
+
+    def test_overrides_and_curated_duplicates(self):
+        show = sync.make_song({'id': vid(1), 'title': 'Dead Link Song', 'youtube': vid(1)}, self.metal)
+        cur_dup = sync.make_song({'id': 'CRVS4Tk63Xk', 'title': '秒針を噛む', 'youtube': 'CRVS4Tk63Xk'}, self.cur)
+        tako = sync.make_song({'id': 'CRVS4Tk63Xk', 'title': '秒針を噛む', 'youtube': 'CRVS4Tk63Xk', 'url': DRIVE_B},
+                              {'id': 'yt-takorice', 'name': 'Tako', 'charter': 'Tako Rice Drum DTX'})
+        curated = {'overrides': [
+            {'youtube': vid(1), 'url': 'https://www.mediafire.com/file/mirror12345/song.zip/file', 'artist': 'Fixed',
+             'noAudio': True, 'pack': 'Mirror Pack'},
+            {'youtube': vid(9), 'url': DRIVE_A, 'title': 'Added Mirror'},
+        ]}
+        out = self.build([(show, 'youtube-channel'), (cur_dup, 'youtube-videos'), (tako, 'youtube-channel')], curated)
+        by = {s['youtube']: s for s, _ in out}
+        self.assertEqual(sorted(by), sorted([vid(1), vid(9), 'CRVS4Tk63Xk']))
+        self.assertEqual(by[vid(1)]['url'], 'https://www.mediafire.com/file/mirror12345/song.zip/file')
+        self.assertEqual((by[vid(1)]['artist'], by[vid(1)]['noAudio'], by[vid(1)]['filename']), ('Fixed', True, 'song.zip'))
+        self.assertEqual((by[vid(1)]['pack'], by[vid(1)]['packKind']), ('Mirror Pack', 'folder'))
+        self.assertEqual(by[vid(9)]['sourceId'], 'yt-curated')
+        self.assertEqual(by['CRVS4Tk63Xk']['sourceId'], 'yt-takorice')  # curated copy dropped as a duplicate
+
+    def test_build_catalog_end_to_end(self):
+        def fake_yt(source, timeout, prev_songs=()):
+            return [{'id': vid(1), 'title': 'Raining Blood', 'artist': 'Slayer', 'youtube': vid(1)},
+                    {'id': vid(2), 'title': 'Vlog', 'youtube': vid(2)}]
+        fake_yt.uses_prev = True
+
+        def fake_ia(source, timeout):
+            return [{'title': 'Raining Blood', 'artist': 'Slayer', 'url': 'https://archive.org/download/raredtxgda/rb.zip'}]
+        sources = [{'id': 'djlain-1', 'name': 'djlain', 'type': 'archive-org', 'charter': 'djlain Archive'},
+                   {'id': 'yt-metaldrum', 'name': 'Metal Drum', 'type': 'youtube-channel', 'charter': 'Metal Drum'}]
+        cat = sync.build_catalog(sources, fetchers={'archive-org': fake_ia, 'youtube-channel': fake_yt},
+                                 log=lambda *_: None, curated={})
+        self.assertEqual(len(cat['songs']), 1)
+        self.assertEqual(cat['songs'][0]['youtube'], vid(1))
+        st = {s['id']: s['count'] for s in cat['sourceStatus']}
+        self.assertEqual(st, {'djlain-1': 1, 'yt-metaldrum': 0})
+
+
+class TestCuratedManifest(unittest.TestCase):
+    def test_manifest_sources(self):
+        cur = sync.load_curated()
+        self.assertEqual(cur['version'], 1)
+        srcs = sync.curated_sources(cur, sync.SOURCES)
+        by = {s['id']: s for s in srcs}
+        self.assertEqual(by['yt-takorice']['handle'], '@takoricedrumdtx2199')
+        self.assertEqual(by['yt-takorice']['titleFormat'], 'title-artist')
+        self.assertTrue(by['yt-approved']['relinkOnly'])
+        self.assertEqual(by['yt-dtxandbms']['type'], 'youtube-playlist')
+        self.assertEqual(by['yt-curated']['type'], 'youtube-videos')
+        self.assertEqual([v['videoId'] for v in by['yt-curated']['videos']], ['OMvYceCLjzo', 'CRVS4Tk63Xk'])
+        for s in srcs:
+            self.assertIn(s['type'], sync.FETCHERS)
+        self.assertFalse({s['id'] for s in srcs} & {s['id'] for s in sync.SOURCES})
+        self.assertEqual(sync.load_curated(HERE / 'does-not-exist.json'), {})
+
+
+class TestMultiHostDedupe(unittest.TestCase):
+    def test_identity(self):
+        self.assertEqual(sync.file_identity('https://mega.nz/file/AbCdEfGh#key1'), ('mega', 'AbCdEfGh'))
+        self.assertEqual(sync.file_identity('https://mega.co.nz/#!AbCdEfGh!key2'), ('mega', 'AbCdEfGh'))
+        self.assertEqual(sync.file_identity('https://www.mediafire.com/file/q8kr2bbbbfx/Song.zip/file'), ('mf', 'q8kr2bbbbfx'))
+        self.assertEqual(sync.file_identity('http://www.mediafire.com/?q8kr2bbbbfx'), ('mf', 'q8kr2bbbbfx'))
+        self.assertEqual(sync.file_identity(DRIVE_A)[0], 'gd')
+        self.assertIsNone(sync.file_identity('https://example.com/a.zip'))
+
+    def test_mega_and_mediafire(self):
+        blog = sync.make_song({'title': 'Song', 'artist': 'Band', 'url': 'https://mega.nz/file/AbCdEfGh#key1',
+                               'levels': {'ext': 7}, 'youtube': vid(1)}, src('approved'))
+        folder = sync.make_song({'title': 'song', 'url': 'https://mega.co.nz/#!AbCdEfGh!key1', 'filename': 'Song.zip',
+                                 'size': 1234, 'noAudio': True}, src('mega-fung'))
+        mf1 = sync.make_song({'title': 'MF Song', 'url': 'https://www.mediafire.com/file/q8kr2bbbbfx/MF.zip/file'},
+                             src('mf-oe'))
+        mf2 = sync.make_song({'title': 'MF Song', 'artist': 'A', 'bpm': 150, 'levels': {'mas': 9.1},
+                              'url': 'http://www.mediafire.com/?q8kr2bbbbfx'}, src('favor'))
+        out = sync.dedupe([(folder, 'mega-folder'), (blog, 'blogspot'), (mf1, 'mediafire-folder'), (mf2, 'blogspot')])
+        self.assertEqual(len(out), 2)
+        self.assertEqual((out[0]['sourceId'], out[0]['filename'], out[0]['size'], out[0]['noAudio']),
+                         ('approved', 'Song.zip', 1234, True))
+        self.assertEqual((out[1]['sourceId'], out[1]['bpm'], out[1]['levels']), ('favor', 150, {'mas': 9.1}))
+
+    def test_packed_mega_archive_keeps_every_song(self):
+        url = 'https://mega.nz/file/PaCkEdAr#k'
+        songs = [sync.make_song({'title': t, 'url': url}, src('approved')) for t in ('Song A', 'Song B')]
+        dup = sync.make_song({'title': 'Song A', 'url': url, 'filename': 'Pack.zip'}, src('mega-fung'))
+        out = sync.dedupe([(s, 'blogspot') for s in songs] + [(dup, 'mega-folder')])
+        self.assertEqual(sorted(s['title'] for s in out), ['Song A', 'Song B'])
+        self.assertEqual(next(s for s in out if s['title'] == 'Song A')['filename'], 'Pack.zip')
+
+    def test_blog_no_audio(self):
+        entry = {'title': {'$t': 'Song / Band'}, 'content': {'$t': f'<a href="{DRIVE_A}">DL</a><br>※音源なし'},
+                 'id': {'$t': 'x'}}
+        raw = sync.parse_blog_post(entry, src('approved'))
+        self.assertTrue(sync.make_song(raw, src('approved'))['noAudio'])
+
+
 if __name__ == '__main__':
     unittest.main()

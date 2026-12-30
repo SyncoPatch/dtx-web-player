@@ -106,6 +106,9 @@ export const COMMUNITY_DIRECTORY = [
   active('流浪猫の世界', 'https://www.youtube.com/channel/UC9Dh94CrhOpAbVWt0VgCf6A', 'youtube'),
   active('DTXandBMS', 'https://www.youtube.com/playlist?list=PL03HhIsc6jN5q53wTpY3lDZWaBPbqtEDR', 'youtube'),
   active('Shadertheboi', 'https://youtube.com/@shadertheboi', 'youtube'),
+  active('Tako Rice Drum DTX', 'https://www.youtube.com/@takoricedrumdtx2199', 'youtube'),
+  active('爱打鼓的鬣狗 (Bilibili)', 'https://search.bilibili.com/all?keyword=%E7%88%B1%E6%89%93%E9%BC%93%E7%9A%84%E9%AC%A3%E7%8B%97%20DTXMania', 'web', 'Bilibili DTX/GITADORA customs'),
+  active('小鲨鱼万事屋Official (Bilibili)', 'https://search.bilibili.com/all?keyword=%E5%B0%8F%E9%B2%A8%E9%B1%BC%E4%B8%87%E4%BA%8B%E5%B1%8BOfficial%20DTXMania', 'web', 'Bilibili DTX customs'),
   active('カタクケン', 'http://katakuken.blog.fc2blog.us/', 'blog'),
 
   inactive('Nue Tora', 'http://mashi227.blog.fc2.com/', 'blog'),
@@ -129,6 +132,8 @@ export const COMMUNITY_DIRECTORY = [
   inactive('Aaaa', 'http://dtx0.blog.fc2.com/page-1.html', 'blog'),
   inactive('けん犬', 'http://reiki4132.blog64.fc2.com/blog-category-1.html', 'blog'),
   inactive('ふたべ ゆる', 'http://futabe.yokochou.com/dtx_menu.html', 'web'),
+  inactive('appendix', 'https://www.nicovideo.jp/mylist/9083181', 'niconico', 'Classic ear-copied DTX customs'),
+  inactive('音ゲー創作譜面 (Niconico)', 'https://www.nicovideo.jp/mylist/33914416', 'niconico'),
 ];
 
 // ---- small helpers ----
@@ -718,6 +723,7 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
     folder: String(f.folder ?? '').trim() || (f.filename ? String(f.filename).replace(/\.(?:zip|rar|7z)$/i, '').trim() : '') || null,
     pack,
     packKind: pack ? (PACK_KINDS.includes(f.packKind) ? f.packKind : 'folder') : null,
+    noAudio: Boolean(f.noAudio),
   };
 }
 
@@ -988,6 +994,7 @@ function jsonSong(s, defaults = {}) {
     size: s.size,
     pack: s.pack,
     packKind: s.packKind,
+    noAudio: Boolean(s.noAudio),
   };
 }
 

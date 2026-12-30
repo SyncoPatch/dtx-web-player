@@ -90,7 +90,16 @@ function loadCatalogSearchIndex(forceRefresh = false) {
         const c = await getCatalogCache('search-index').catch(() => null);
         if (c?.data?.songs) useCatalogSearchIndex(c.data);
       }
-      const res = await fetch('./catalog/search-index.json', { cache: forceRefresh ? 'no-cache' : 'default' });
+      await loadCatalogConfig();
+      const opts = { cache: forceRefresh ? 'no-cache' : 'default' };
+      const base = catalogBaseUrlNow();
+      let res = await fetch(`${base}/search-index.json`, opts).catch((err) => {
+        if (base === LOCAL_CATALOG_BASE) throw err;
+        return null;
+      });
+      // A separate index host (SyncoPatch/dtx-index) that is down or not published yet:
+      // the app's own ./catalog copy.
+      if (base !== LOCAL_CATALOG_BASE && !res?.ok) res = await fetch(`${LOCAL_CATALOG_BASE}/search-index.json`, opts);
       if (res.status === 404) return; // not generated yet
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
@@ -326,10 +335,10 @@ const readText = async (blob) => decodeText(await blob.arrayBuffer());
 // re-importing an updated library adds only what's new.
 // Returns { imported, duplicates, failed: [{ title, error }], boxes, stopped }.
 // opts: targetBoxId (box to import into instead of the open one; null = top
-// level), catalogUid / catalogUrl / charter / album (stored on the song record so the
+// level), catalogUid / catalogUrl / youtube / charter / album (stored on the song record so the
 // catalog sees it as installed), silent (no overlay: the background queue).
 async function importTree(fallbackTitle, entries, opts = {}) {
-  const { targetBoxId = undefined, catalogUid = null, catalogUrl = null, charter = null, album = '', silent = false } = opts;
+  const { targetBoxId = undefined, catalogUid = null, catalogUrl = null, youtube = null, charter = null, album = '', silent = false } = opts;
   if (!silent) showOverlay('Reading charts…');
   const { boxes, songs } = await scanTree(entries, readText);
   if (!songs.length) throw new Error('No .dtx files found in the import.');
@@ -379,7 +388,9 @@ async function importTree(fallbackTitle, entries, opts = {}) {
       box,
       folder: sc.folder,
     };
-    if (catalogUid || catalogUrl) song.catalog = { uid: catalogUid, url: catalogUrl };
+    if (catalogUid || catalogUrl || youtube) {
+      song.catalog = { ...(catalogUid && { uid: catalogUid }), ...(catalogUrl && { url: catalogUrl }), ...(youtube && { youtube }) };
+    }
     if (charter) song.charter = charter;
     if (album) song.album = album;
     try {
@@ -3530,6 +3541,29 @@ function loadCatalogConfig() {
   return catConfigPromise;
 }
 
+// Where community.json / search-index.json live: the deploy's catalogBaseUrl
+// (e.g. https://syncopatch.github.io/dtx-index), else the app's own ./catalog.
+const LOCAL_CATALOG_BASE = './catalog';
+function catalogBaseUrlNow() {
+  return String(catRuntimeConfig.catalogBaseUrl || '').trim().replace(/\/+$/, '') || LOCAL_CATALOG_BASE;
+}
+
+// The built-in Community Index from catalogBaseUrl, falling back to ./catalog when
+// that host fails (cutover, offline mirror) so the catalog never comes up empty.
+async function fetchCommunityIndex(s, opts) {
+  await loadCatalogConfig();
+  const base = catalogBaseUrlNow();
+  const local = { ...s, url: `${LOCAL_CATALOG_BASE}/community.json` };
+  if (base === LOCAL_CATALOG_BASE) return fetchCatalogSource(local, opts);
+  try {
+    const r = await fetchCatalogSource({ ...s, url: `${base}/community.json` }, opts);
+    if (!r.missing) return r;
+  } catch (err) {
+    console.warn('catalog index host failed; using ./catalog', err);
+  }
+  return fetchCatalogSource(local, opts);
+}
+
 // The CORS relay (tools/cors-relay): the user's override, else the site's.
 const relayUrlNow = () => String(catPrefs.relayUrl || '').trim() || String(catRuntimeConfig.relayUrl || '').trim() || '';
 async function getRelayUrl() {
@@ -3599,7 +3633,9 @@ function refreshSource(s) {
     const prev = catData.get(s.id);
     try {
       const hasRelay = !!(await getRelayUrl());
-      const r = await fetchCatalogSource(s, { hasRelay });
+      const r = s.id === 'community' && s.builtin
+        ? await fetchCommunityIndex(s, { hasRelay })
+        : await fetchCatalogSource(s, { hasRelay });
       const data = { entries: r.entries, fetchedAt: r.fetchedAt, missing: !!r.missing };
       catData.set(s.id, { ...data, error: null, relay: hasRelay });
       putCatalogCache(s.id, data).catch((err) => console.warn('catalog cache write failed', s.id, err));
@@ -3679,6 +3715,9 @@ function mergeCatalogEntries(lists) {
       merged.levels = other.levels;
       merged.level = other.level;
     }
+    // "Chart only" describes the winning download; an inferior copy never flips it on.
+    // (Entries cached before the field existed have it undefined: take the other's.)
+    merged.noAudio = typeof keep.noAudio === 'boolean' ? keep.noAudio : Boolean(other.noAudio);
     out[i] = merged;
     for (const k of keys) at.set(k, i);
   }
@@ -4235,6 +4274,13 @@ function catCard(e) {
     pill.onclick = () => setCharterFilter(e.charter);
     sub.append(pill);
   }
+  if (e.noAudio) {
+    const na = document.createElement('span');
+    na.className = 'cat-noaudio';
+    na.textContent = '🔇 Chart only';
+    na.title = 'Chart only (no audio included) — supply audio or use YouTube backing';
+    sub.append(na);
+  }
   const hint = catMatchHints.get(e.uid);
   if (hint) sub.append(matchHintBadge(hint));
   main.append(sub);
@@ -4611,7 +4657,7 @@ async function runCatalogDownload(entry, { signal, onProgress }) {
   else if (dest.mode === 'source') box = await ensureAutoBox(entry.sourceName || 'Catalog', box);
   else if (dest.mode === 'pack') box = await ensureAutoBox(entry.pack || entry.album || entry.sourceName || 'Pack', box);
   const r = await importTree(entry.title || entry.folder || 'Download', files.map((f) => ({ path: f.name, blob: f.blob })), {
-    targetBoxId: box, catalogUid: entry.uid, catalogUrl: entry.url, charter: entry.charter || null, album: entry.album || '', silent: true,
+    targetBoxId: box, catalogUid: entry.uid, catalogUrl: entry.url, youtube: entry.youtube || null, charter: entry.charter || null, album: entry.album || '', silent: true,
   });
   if (r.imported || r.boxes) scheduleLibraryRefresh();
   if (r.stopped || (!r.imported && !r.duplicates)) {

@@ -32,8 +32,8 @@ test('built-in sources and the community directory', () => {
   assert.equal(BUILTIN_SOURCES.find((s) => s.id === 'furukon').assetBaseUrl, 'https://dtx.furukon.com/uploads/');
   const by = (st) => COMMUNITY_DIRECTORY.filter((d) => d.status === st);
   assert.equal(by('featured').length, 20);
-  assert.equal(by('active').length, 40);
-  assert.equal(by('inactive').length, 21);
+  assert.equal(by('active').length, 43);
+  assert.equal(by('inactive').length, 23);
   for (const d of COMMUNITY_DIRECTORY) {
     assert.ok(d.name && /^https?:\/\//.test(d.url) && d.kind, d.name);
   }
@@ -41,6 +41,34 @@ test('built-in sources and the community directory', () => {
   assert.deepEqual([nue.status, nue.url, nue.kind], ['inactive', 'http://mashi227.blog.fc2.com/', 'blog']);
   assert.equal(COMMUNITY_DIRECTORY.find((d) => d.name === 'ふたべ ゆる').url, 'http://futabe.yokochou.com/dtx_menu.html');
   assert.equal(new Set(COMMUNITY_DIRECTORY.map((d) => d.name)).size, COMMUNITY_DIRECTORY.length);
+});
+
+test('community directory: YouTube, Bilibili and Niconico charters', () => {
+  const find = (name) => COMMUNITY_DIRECTORY.find((d) => d.name === name);
+  assert.deepEqual({ ...find('Tako Rice Drum DTX') },
+    { name: 'Tako Rice Drum DTX', url: 'https://www.youtube.com/@takoricedrumdtx2199', kind: 'youtube', status: 'active' });
+  const hyena = find('爱打鼓的鬣狗 (Bilibili)');
+  assert.deepEqual([hyena.status, hyena.kind, hyena.note], ['active', 'web', 'Bilibili DTX/GITADORA customs']);
+  assert.equal(new URL(hyena.url).searchParams.get('keyword'), '爱打鼓的鬣狗 DTXMania');
+  const shark = find('小鲨鱼万事屋Official (Bilibili)');
+  assert.deepEqual([shark.status, shark.kind, shark.note], ['active', 'web', 'Bilibili DTX customs']);
+  assert.equal(new URL(shark.url).searchParams.get('keyword'), '小鲨鱼万事屋Official DTXMania');
+  const appendix = find('appendix');
+  assert.deepEqual([appendix.status, appendix.url, appendix.kind, appendix.note],
+    ['inactive', 'https://www.nicovideo.jp/mylist/9083181', 'niconico', 'Classic ear-copied DTX customs']);
+  const nico = find('音ゲー創作譜面 (Niconico)');
+  assert.deepEqual([nico.status, nico.url, nico.kind, nico.note],
+    ['inactive', 'https://www.nicovideo.jp/mylist/33914416', 'niconico', undefined]);
+});
+
+test('parseJsonCatalog: noAudio ("chart only") flag', () => {
+  const { entries } = parseJsonCatalog({ songs: [
+    { id: 'a', title: 'Chart Only', url: 'https://example.com/a.zip', noAudio: true, youtube: 'dQw4w9WgXcQ' },
+    { id: 'b', title: 'Full', url: 'https://example.com/b.zip' },
+    { id: 'c', title: 'Odd value', url: 'https://example.com/c.zip', noAudio: 0 },
+  ] }, src('community'));
+  assert.deepEqual(entries.map((e) => [e.title, e.noAudio]), [['Chart Only', true], ['Full', false], ['Odd value', false]]);
+  assert.equal(entries[0].youtube, 'dQw4w9WgXcQ');
 });
 
 // ---- resolveDownloadUrl ----

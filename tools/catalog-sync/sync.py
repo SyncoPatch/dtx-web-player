@@ -10,7 +10,12 @@ Nothing is downloaded or re-hosted; every song keeps its original link.
 Python 3.10+, standard library only.
 
     python3 tools/catalog-sync/sync.py --out build-catalog/community.json \
-        --prev prev-community.json [--only furukon,azd] [--timeout 30] [--full-blogs]
+        --prev prev-community.json [--only furukon,azd] [--timeout 30] [--full-blogs] \
+        [--curated tools/catalog-sync/curated-charts.json]
+
+YouTube channels / playlists / videos come from curated-charts.json. With the
+YOUTUBE_API_KEY environment variable set they are read through the YouTube
+Data API v3; without it, through the public RSS feeds and watch pages.
 
 Schema note: the per-source status list is written as "sourceStatus", not
 "sources" -- a top-level "sources" array makes parseJsonCatalog treat the
@@ -24,6 +29,7 @@ import hashlib
 import html
 import io
 import json
+import os
 import re
 import sys
 import time
@@ -180,7 +186,7 @@ SOURCES = [
 # Which source kinds carry the richest metadata (dedupe keeps the best).
 TYPE_RANK = {'google-sheet': 3, 'blogspot': 3, 'fc2-blog': 3, 'hapadona': 2, 'jumprocks': 2, 'archive-org': 2,
              'html-links': 2, 'gdrive-folder': 1, 'onedrive-folder': 1, 'onedrive-page': 1, 'mega-folder': 1,
-             'mediafire-folder': 1}
+             'mediafire-folder': 1, 'youtube-channel': 2, 'youtube-playlist': 2, 'youtube-videos': 2}
 
 # ---- HTTP ----
 
@@ -383,7 +389,15 @@ LX = {'1': 'bsc', '2': 'adv', '3': 'ext', '4': 'mas', '5': 'real'}
 # Output field order (names exactly as js/catalog.js jsonSong reads them).
 SONG_FIELDS = ['uid', 'id', 'sourceId', 'sourceName', 'title', 'artist', 'charter', 'bpm', 'levels', 'genre',
                'pack', 'packKind', 'comment', 'url', 'bannerUrl', 'previewUrl', 'youtube', 'folder', 'filename',
-               'size', 'addedAt', 'homepage']
+               'size', 'addedAt', 'homepage', 'noAudio']
+
+# "音源なし" / "chart only": the download holds the chart but no song audio.
+NO_AUDIO_RE = re.compile(r'音源\s*(?:なし|無し)|譜面のみ|BGM\s*(?:なし|無し)|\bno\s+audio\b|\bchart\s+only\b|\bwithout\s+audio\b',
+                         re.I)
+
+
+def detect_no_audio(*texts):
+    return bool(NO_AUDIO_RE.search('\n'.join(str(t or '') for t in texts)))
 
 # ---- packs (a game release, an album, a charter's folder, a pack post) ----
 
@@ -477,6 +491,7 @@ def make_song(f, source):
         'size': size if size and size > 0 else None,
         'addedAt': parse_date(f.get('addedAt')),
         'homepage': f.get('homepage') or source.get('homepage') or None,
+        'noAudio': True if f.get('noAudio') else None,
     }
     return {k: v for k, v in s.items() if v not in (None, '', {})}
 
@@ -1129,6 +1144,7 @@ def parse_blog_post(entry, source):
         or next((m.group(1) for m in re.finditer(r'youtube(?:-nocookie)?\.com/embed/([\w-]{11})', body)), None),
         'homepage': homepage,
         'addedAt': ((entry.get('published') or {}).get('$t')) or None,
+        'noAudio': detect_no_audio(post_title, *lines),
     }
 
 
@@ -2002,7 +2018,8 @@ def parse_fc2_post(page, post_url, post_title, source):
     images = [urllib.parse.urljoin(post_url, u) for u in html_images(body) if not re.search(r'\.gif(?:$|\?)', u, re.I)]
     youtube = next((youtube_id(u) for u in html_links(body) + all_urls(body) if YT_RE.search(u)), None)
     base = {'bpm': bpm, 'levels': levels, 'genre': fields.get('genre') or '', 'comment': comment, 'youtube': youtube,
-            'bannerUrl': images[0] if images else None, 'homepage': post_url, 'addedAt': added}
+            'bannerUrl': images[0] if images else None, 'homepage': post_url, 'addedAt': added,
+            'noAudio': detect_no_audio(raw_title, *lines)}
     eid = f"e{entry.group(1)}" if entry else short_hash(post_url)
     files = [(u, lb) for u, lb in links if is_file_link(u)]
     labels = [lb for _, lb in files]
@@ -2134,6 +2151,775 @@ def fetch_html_links(source, timeout, get=None, delay=FC2_DELAY, max_pages=20):
                 continue
     return out
 
+# ---- links in free text: YouTube redirects, URL shorteners, cloud folders ----
+
+SHORTENER_HOSTS = frozenset({'tiny.cc', 'bit.ly', 'tinyurl.com', 't.co', 'goo.gl', 'x.gd', 'ux.nu', 'is.gd', 'rb.gy',
+                             'ow.ly'})
+SHORT_MAX_HOPS = 2
+SHORT_TIMEOUT = 5
+_short_memo = {}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Turns every 3xx into an HTTPError, so its Location can be read without following it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: PLR0913 — urllib signature
+        return None
+
+
+def _redirect_location(url, timeout=SHORT_TIMEOUT):
+    """The Location a URL redirects to (one hop, the body is never read), or None."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, headers={'User-Agent': UA}, method='GET')
+    try:
+        with opener.open(req, timeout=timeout):
+            return None  # 200: not a redirect
+    except urllib.error.HTTPError as e:
+        loc = e.headers.get('Location') if 300 <= e.code < 400 else None
+        e.close()
+        return urllib.parse.urljoin(url, loc.strip()) if loc else None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def _host(url):
+    try:
+        h = (urllib.parse.urlparse(url).hostname or '').lower()
+    except ValueError:
+        return ''
+    return h[4:] if h.startswith('www.') else h
+
+
+def unwrap_youtube_redirect(url):
+    """youtube.com/redirect?…&q=<target> -> <target>."""
+    try:
+        u = urllib.parse.urlparse(url)
+    except ValueError:
+        return url
+    if _host(url) in ('youtube.com', 'm.youtube.com') and u.path == '/redirect':
+        q = urllib.parse.parse_qs(u.query).get('q')
+        if q and re.match(r'https?://', q[0]):
+            return q[0]
+    return url
+
+
+def expand_short_url(url, resolve=None):
+    """A tiny.cc / bit.ly / … link -> where it points (at most 2 hops, memoised per run)."""
+    if _host(url) not in SHORTENER_HOSTS:
+        return url
+    if url in _short_memo:
+        return _short_memo[url]
+    resolve = resolve or _redirect_location
+    cur = url
+    for _ in range(SHORT_MAX_HOPS):
+        if _host(cur) not in SHORTENER_HOSTS:
+            break
+        loc = resolve(cur)
+        if not loc:
+            break
+        cur = unwrap_youtube_redirect(loc)
+    _short_memo[url] = cur
+    return cur
+
+
+def extract_links(text, resolve=None):
+    """Every URL in free text (a video description, a comment), redirects unwrapped and
+    URL shorteners expanded; order kept, duplicates dropped."""
+    out = []
+    for u in all_urls(html.unescape(str(text or ''))):
+        u = expand_short_url(unwrap_youtube_redirect(u), resolve)
+        if u not in out:
+            out.append(u)
+    return out
+
+
+def cloud_folder(url):
+    """A shared cloud folder link -> {'kind', 'id', 'url'} (url normalised, so two spellings of
+    one folder compare equal), else None. Kinds: gdrive, mega, mediafire, onedrive."""
+    u = str(url or '').strip()
+    if not u:
+        return None
+    m = re.search(r'drive\.google\.com/(?:drive/(?:u/\d+/)?folders/|(?:embedded)?folderview\?id=)([\w-]{10,})', u)
+    if m:
+        return {'kind': 'gdrive', 'id': m.group(1), 'url': f'https://drive.google.com/drive/folders/{m.group(1)}'}
+    if re.search(r'mega\.(?:co\.)?nz/', u):
+        try:
+            fid, key = parse_mega_folder_url(u)
+        except ValueError:
+            return None
+        return {'kind': 'mega', 'id': fid, 'url': f'https://mega.nz/folder/{fid}#{key}'}
+    m = re.search(r'mediafire\.com/folder/([a-z0-9]{8,})', u, re.I)
+    if m:
+        return {'kind': 'mediafire', 'id': m.group(1), 'url': f'https://www.mediafire.com/folder/{m.group(1)}'}
+    if re.match(r'https?://1drv\.ms/f/', u):
+        return {'kind': 'onedrive', 'id': u, 'url': u}
+    return None
+
+
+def is_direct_file(url):
+    """A link that downloads one file (not a page, not a shared folder)."""
+    return bool(url) and is_file_link(url) and not cloud_folder(url)
+
+# ---- YouTube showcases (Data API v3, or zero-API RSS feeds + watch pages) ----
+
+YT_API = 'https://www.googleapis.com/youtube/v3'
+YT_TYPES = ('youtube-channel', 'youtube-playlist', 'youtube-videos')
+YT_MAX_ITEMS = 500           # uploads read per channel / playlist (API mode)
+YT_COMMENT_BUDGET = 25       # commentThreads lookups per source per run (API mode)
+YT_FEED_MAX_NEW = 30         # watch pages fetched per source per run (zero-API mode)
+YT_WATCH_DELAY = 0.5
+YT_SHARED_FOLDER_MIN = 3     # videos linking one folder -> walk it as the channel's repo
+YT_MAX_FOLDERS = 4
+CURATED_VIDEOS_ID = 'yt-curated'
+CURATED_PATH = Path(__file__).resolve().parent / 'curated-charts.json'
+
+YT_TAG_WORD_RE = re.compile(r'dtx|drum|ドラム|譜面|chart|gitadora|ギタドラ|\bxg\b|叩いてみた|配布|創作|自作|\bbms\b|'
+                            r'\bfull\b|フル|\bcustoms?\b', re.I)
+YT_TAIL_TAG_RE = re.compile(r'(?:\s+[-–—|｜/]\s*|\s+)(?:DTX\s*Mania(?:\s*XG)?|DTX|Drum\s*Charts?|ドラム譜面)\s*$', re.I)
+YT_BRACKETS = (('【', '】'), ('[', ']'), ('［', '］'), ('(', ')'), ('（', '）'), ('〔', '〕'), ('《', '》'))
+YT_TAG_SEGMENT_RE = re.compile(r'^(?:dtx\s*mania(?:\s*xg)?|dtx|drum\s*(?:charts?|cover|score)?|ドラム(?:譜面)?|'
+                               r'(?:創作|自作)?譜面(?:配布)?|gitadora|ギタドラ)$', re.I)
+YT_QUOTED_RE = re.compile(r'^(.*?)\s*[「『](.+?)[」』]\s*(.*)$')
+YT_BY_RE = re.compile(r'^(.+?)\s+by\s+(.+)$', re.I)
+
+
+def _strip_yt_tags(t):
+    """'【DTXMania】 Title / Artist [Drum Chart]' -> 'Title / Artist'."""
+    t = str(t or '').strip()
+    for _ in range(6):
+        before = t
+        for o, c in YT_BRACKETS:
+            if t.startswith(o):
+                end = t.find(c, 1)
+                if end > 0 and YT_TAG_WORD_RE.search(t[1:end]):
+                    t = t[end + 1:].strip()
+            if t.endswith(c):
+                start = t.rfind(o, 0, len(t) - 1)
+                if start >= 0 and YT_TAG_WORD_RE.search(t[start + 1:-1]):
+                    t = t[:start].strip()
+        t = YT_TAIL_TAG_RE.sub('', t).strip()
+        if t == before:
+            break
+    segs = re.split(r'\s*[|｜]\s*', t)
+    if len(segs) > 1:
+        t = ' | '.join(s for s in segs if s and not YT_TAG_SEGMENT_RE.match(s.strip()))
+    return re.sub(r'^[\s\-–—:：|/]+|[\s\-–—:：|/]+$', '', t).strip()
+
+
+def _unquote(s):
+    return re.sub(r'^[「『"“]\s*|\s*[」』"”]$', '', str(s or '').strip()).strip()
+
+
+def yt_title_artist(raw, title_format='auto'):
+    """A YouTube video title -> (title, artist). title_format: 'title-artist' ("Title - Artist"),
+    'artist-title' ("Artist - Title"), 'title/artist' ("Title / Artist") or 'auto' (「Title」 quotes,
+    then "Title / Artist", "Title | Artist", "Artist - Title", "Title by Artist")."""
+    t = _strip_yt_tags(html.unescape(str(raw or '')))
+    if not t:
+        return '', ''
+    fmt = title_format or 'auto'
+
+    def dash():
+        parts = DASH_RE.split(t, 1)
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            return parts[0].strip(), parts[1].strip()
+        return None
+
+    def pipe():
+        parts = t.split(' | ')
+        return (parts[0], parts[1]) if len(parts) == 2 else None
+
+    pair = None
+    if fmt == 'title-artist':
+        pair = dash() or split_title_artist(t) or pipe()
+    elif fmt == 'artist-title':
+        p = dash()
+        pair = (p[1], p[0]) if p else split_title_artist(t) or pipe()
+    elif fmt == 'title/artist':
+        p = dash()
+        pair = split_title_artist(t) or pipe() or ((p[1], p[0]) if p else None)
+    else:
+        m = YT_QUOTED_RE.match(t)
+        if m and (m.group(1) or m.group(3)) and not re.search(r'[「『」』]', m.group(1) + m.group(3)):
+            pair = (m.group(2), re.sub(r'^[\s/／|｜\-–—:：]+|[\s/／|｜\-–—:：]+$', '', m.group(1) or m.group(3)))
+        if not pair:
+            p = dash()
+            pair = split_title_artist(t) or pipe() or ((p[1], p[0]) if p else None)
+        if not pair:
+            m = YT_BY_RE.match(t)
+            pair = (m.group(1), m.group(2)) if m else None
+    if not pair:
+        return _unquote(t), ''
+    return _unquote(pair[0]), _unquote(pair[1])
+
+
+def yt_thumb(vid):
+    return f'https://i.ytimg.com/vi/{vid}/mqdefault.jpg'
+
+
+def yt_watch_url(vid):
+    return f'https://www.youtube.com/watch?v={vid}'
+
+
+def yt_video_song(video, source, extra_text='', resolve=None):
+    """{'id', 'title', 'description', 'publishedAt'} -> a raw song. `url` is set only for a
+    direct file link; a shared folder link is kept in `_folder` (see fetch_youtube)."""
+    vid = video['id']
+    desc = str(video.get('description') or '')
+    text = desc + ('\n' + extra_text if extra_text else '')
+    title, artist = yt_title_artist(video.get('title'), source.get('titleFormat') or 'auto')
+    lines = [ln.strip() for ln in html.unescape(text).splitlines() if ln.strip()]
+    fields = {}
+    for ln in lines:
+        for key, rx in FIELD_RE.items():
+            m = rx.match(ln)
+            if m and key not in fields:
+                fields[key] = m.group(1).strip()
+    levels = {}
+    bpm = scan_levels_bpm([str(video.get('title') or '')] + lines, levels)
+    links = extract_links(text, resolve)
+    folders = [f for f in (cloud_folder(u) for u in links) if f]
+    direct = pick_download([u for u in links if not cloud_folder(u)])
+    song = {
+        'id': vid,
+        'title': fields.get('title') or title,
+        'artist': fields.get('artist') or artist,
+        'genre': fields.get('genre') or '',
+        'bpm': bpm,
+        'levels': levels,
+        'url': direct,
+        'filename': link_filename(direct) if direct else None,
+        'youtube': vid,
+        'bannerUrl': yt_thumb(vid),
+        'homepage': yt_watch_url(vid),
+        'addedAt': video.get('publishedAt') or None,
+        'noAudio': detect_no_audio(video.get('title'), text),
+    }
+    if folders:
+        song['_folder'] = folders[0]
+    return song
+
+# YouTube Data API v3 (quota: channels / playlistItems / videos / commentThreads cost 1 unit each)
+
+
+def yt_api_get(path, params, key, get_json):
+    return get_json(f'{YT_API}/{path}?' + urllib.parse.urlencode({**params, 'key': key}))
+
+
+def yt_api_channel(source, key, get_json):
+    """-> (channel id, uploads playlist id, channel "About" description)."""
+    params = {'part': 'snippet,contentDetails'}
+    if source.get('channelId'):
+        params['id'] = source['channelId']
+    elif source.get('handle'):
+        params['forHandle'] = source['handle']
+    else:
+        raise RuntimeError('YouTube channel needs a channelId or a handle')
+    items = yt_api_get('channels', params, key, get_json).get('items') or []
+    if not items:
+        raise RuntimeError(f"YouTube: channel {source.get('channelId') or source.get('handle')} not found")
+    ch = items[0]
+    uploads = ((ch.get('contentDetails') or {}).get('relatedPlaylists') or {}).get('uploads')
+    return ch.get('id'), uploads, str((ch.get('snippet') or {}).get('description') or '')
+
+
+def yt_api_playlist_ids(playlist_id, key, get_json, cap=YT_MAX_ITEMS):
+    ids, token = [], None
+    while len(ids) < cap:
+        params = {'part': 'contentDetails', 'playlistId': playlist_id, 'maxResults': 50}
+        if token:
+            params['pageToken'] = token
+        data = yt_api_get('playlistItems', params, key, get_json)
+        for it in data.get('items') or []:
+            vid = ((it.get('contentDetails') or {}).get('videoId')
+                   or (((it.get('snippet') or {}).get('resourceId')) or {}).get('videoId'))
+            if vid and vid not in ids:
+                ids.append(vid)
+        token = data.get('nextPageToken')
+        if not token:
+            break
+    return ids[:cap]
+
+
+def yt_api_videos(ids, key, get_json):
+    out = []
+    for i in range(0, len(ids), 50):
+        data = yt_api_get('videos', {'part': 'snippet', 'id': ','.join(ids[i:i + 50]), 'maxResults': 50}, key, get_json)
+        for it in data.get('items') or []:
+            sn = it.get('snippet') or {}
+            if it.get('id'):
+                out.append({'id': it['id'], 'title': sn.get('title') or '', 'description': sn.get('description') or '',
+                            'publishedAt': sn.get('publishedAt'), 'channelId': sn.get('channelId')})
+    return out
+
+
+def yt_api_creator_comments(video_id, channel_id, key, get_json):
+    """Text of the top comments the video's own channel wrote (where charters often post the link)."""
+    data = yt_api_get('commentThreads', {'part': 'snippet', 'videoId': video_id, 'maxResults': 20,
+                                         'order': 'relevance'}, key, get_json)
+    texts = []
+    for th in data.get('items') or []:
+        c = (((th.get('snippet') or {}).get('topLevelComment')) or {}).get('snippet') or {}
+        if channel_id and ((c.get('authorChannelId') or {}).get('value')) == channel_id:
+            disp = c.get('textDisplay') or ''
+            texts.append('\n'.join([c.get('textOriginal') or clean_text(disp)] + html_links(disp)))
+    return '\n'.join(texts)
+
+# Zero-API: channel page (handle -> id, About text), Atom feed, watch pages
+
+
+YT_EXTERNAL_ID_RE = re.compile(r'"externalId"\s*:\s*"(UC[\w-]{20,})"')
+YT_CHANNEL_LINK_RE = re.compile(r'/channel/(UC[\w-]{20,})')
+YT_OG_DESC_RE = re.compile(r'<meta\s+(?:property|name)=["\'](?:og:)?description["\']\s+content=["\']([^"\']*)["\']', re.I)
+ATOM_NS = '{http://www.w3.org/2005/Atom}'
+YT_NS = '{http://www.youtube.com/xml/schemas/2015}'
+MEDIA_NS = '{http://search.yahoo.com/mrss/}'
+
+
+def _json_after(text, marker, start=0):
+    """The JSON value right after `marker` (e.g. 'ytInitialPlayerResponse = {…}'), or None."""
+    dec = json.JSONDecoder()
+    i = text.find(marker, start)
+    while i >= 0:
+        j = i + len(marker)
+        while j < len(text) and text[j] in ' \t\r\n=:':
+            j += 1
+        try:
+            return dec.raw_decode(text, j)[0]
+        except ValueError:
+            i = text.find(marker, i + 1)
+    return None
+
+
+def parse_yt_channel_page(text):
+    """youtube.com/@handle HTML -> (channel id or None, About description)."""
+    text = text or ''
+    m = YT_EXTERNAL_ID_RE.search(text) or YT_CHANNEL_LINK_RE.search(text)
+    about = ''
+    at = text.find('"channelMetadataRenderer"')
+    if at >= 0:
+        d = _json_after(text, '"description"', at)
+        about = d if isinstance(d, str) else ''
+    if not about:
+        dm = YT_OG_DESC_RE.search(text)
+        about = html.unescape(dm.group(1)) if dm else ''
+    return (m.group(1) if m else None), about
+
+
+def parse_yt_feed(data):
+    """A YouTube Atom feed (channel or playlist) -> [video dict]."""
+    raw = data.encode('utf-8') if isinstance(data, str) else data
+    root = ET.fromstring(raw)
+    out = []
+    for e in root.iter(ATOM_NS + 'entry'):
+        vid = e.findtext(YT_NS + 'videoId')
+        if not vid:
+            continue
+        g = e.find(MEDIA_NS + 'group')
+        out.append({'id': vid, 'title': e.findtext(ATOM_NS + 'title') or '',
+                    'description': (g.findtext(MEDIA_NS + 'description') if g is not None else '') or '',
+                    'publishedAt': e.findtext(ATOM_NS + 'published'), 'channelId': e.findtext(YT_NS + 'channelId')})
+    return out
+
+
+def parse_yt_watch_page(text):
+    """A watch page -> video dict from its ytInitialPlayerResponse, or None."""
+    data = _json_after(text or '', 'ytInitialPlayerResponse')
+    if not isinstance(data, dict):
+        return None
+    vd = data.get('videoDetails') or {}
+    if not vd.get('videoId'):
+        return None
+    mf = (data.get('microformat') or {}).get('playerMicroformatRenderer') or {}
+    return {'id': vd['videoId'], 'title': vd.get('title') or '', 'description': vd.get('shortDescription') or '',
+            'publishedAt': mf.get('publishDate') or mf.get('uploadDate'), 'channelId': vd.get('channelId')}
+
+# Shared repo folders: a channel whose About (or >= 3 videos) links one cloud folder
+
+
+FOLDER_WALKERS = {  # cloud_folder kind -> the folder source's fetcher (tests replace entries)
+    'gdrive': lambda s, timeout: fetch_drive(s, timeout),
+    'mega': lambda s, timeout: fetch_mega_folder(s, timeout),
+    'mediafire': lambda s, timeout: fetch_mediafire_folder(s, timeout),
+    'onedrive': lambda s, timeout: fetch_onedrive_folder(s, timeout),
+}
+
+
+def walk_cloud_folder(folder, source, timeout):
+    sub = {'id': source['id'], 'name': source.get('name') or source['id'], 'charter': source.get('charter') or '',
+           'genre': ''}
+    if source.get('filenameOrder'):
+        sub['filenameOrder'] = source['filenameOrder']
+    if folder['kind'] == 'gdrive':
+        sub['folderId'] = folder['id']
+    elif folder['kind'] == 'mediafire':
+        sub['folderKey'] = folder['id']
+    else:
+        sub['url'] = folder['url']
+    return FOLDER_WALKERS[folder['kind']](sub, timeout)
+
+
+def _mkey(s):
+    """Match key: NFKC, lower-case, no spaces / punctuation (CJK letters kept)."""
+    return re.sub(r'[\W_]+', '', norm_text(s))
+
+
+def _attach_video(target, v):
+    target['youtube'] = v.get('youtube')
+    for k in ('bannerUrl', 'bpm', 'addedAt', 'artist'):
+        if not target.get(k) and v.get(k):
+            target[k] = v[k]
+    if not target.get('levels') and v.get('levels'):
+        target['levels'] = dict(v['levels'])
+    if v.get('noAudio'):
+        target['noAudio'] = True
+
+
+def cross_match_videos(videos, files):
+    """Attach each video to the one folder file with its title (artist compatible, or the
+    file name in the other order); returns the videos that matched nothing."""
+    by_title = {}
+    for f in files:
+        k = _mkey(f.get('title'))
+        if k:
+            by_title.setdefault(k, []).append(f)
+    left = []
+    for v in videos:
+        t, a = _mkey(v.get('title')), _mkey(v.get('artist'))
+        cands = [f for f in by_title.get(t, []) if not a or not _mkey(f.get('artist')) or _mkey(f.get('artist')) == a] \
+            if t else []
+        if len(cands) != 1 and a:
+            cands = [f for f in by_title.get(a, []) if _mkey(f.get('artist')) == t]
+        if len(cands) == 1 and not cands[0].get('youtube'):
+            _attach_video(cands[0], v)
+        else:
+            left.append(v)
+    return left
+
+
+def _yt_default_text(timeout):
+    headers = {'User-Agent': BROWSER_UA, 'Accept-Language': 'en', 'Cookie': 'CONSENT=YES+1'}
+    return lambda u: http_request(u, timeout, headers=headers).decode('utf-8', 'replace')
+
+
+def fetch_youtube(source, timeout, prev_songs=(), api_key=None, get_json=None, get_text=None, resolve=None,
+                  delay=YT_WATCH_DELAY):
+    """A youtube-channel / youtube-playlist / youtube-videos source -> raw songs.
+    Every video is a song (linkless ones are YouTube showcases that relink_orphan_showcases
+    later attaches to an archive, or drops). A channel's shared repo folder is walked once and
+    its videos are matched onto its files."""
+    key = (api_key if api_key is not None else os.environ.get('YOUTUBE_API_KEY', '')).strip()
+    get_json = get_json or (lambda u: http_json(u, timeout))
+    get_text = get_text or _yt_default_text(timeout)
+    stype = source['type']
+    prev_raw = [_reuse(s, source) for s in prev_songs]
+
+    def is_video_song(r):
+        return str(r.get('id') or '').split('~')[0] == youtube_id(r.get('youtube'))
+    prev_videos = [r for r in prev_raw if is_video_song(r)]
+    prev_folder = [r for r in prev_raw if not is_video_song(r)]
+    prev_vids = {youtube_id(r.get('youtube')): r for r in prev_videos}
+
+    curated = {}
+    for v in source.get('videos') or []:
+        vid = youtube_id(v.get('videoId') or v.get('youtube'))
+        if vid:
+            curated[vid] = v
+    about, channel_id = '', source.get('channelId')
+    videos = []
+    if key:
+        if stype == 'youtube-channel':
+            channel_id, uploads, about = yt_api_channel(source, key, get_json)
+            ids = yt_api_playlist_ids(uploads, key, get_json) if uploads else []
+        elif stype == 'youtube-playlist':
+            ids = yt_api_playlist_ids(source['playlistId'], key, get_json)
+        else:
+            ids = list(curated)
+        videos = yt_api_videos(ids, key, get_json)
+    else:
+        if stype == 'youtube-channel':
+            try:
+                cid, about = parse_yt_channel_page(get_text(
+                    f"https://www.youtube.com/{source['handle']}" if source.get('handle')
+                    else f'https://www.youtube.com/channel/{channel_id}'))
+                channel_id = channel_id or cid
+            except HTTPStatusError:
+                if not channel_id:
+                    raise
+            if not channel_id:
+                raise RuntimeError(f"YouTube: no channel id found for {source.get('handle')}")
+            feed = parse_yt_feed(get_text(f'https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}'))
+        elif stype == 'youtube-playlist':
+            feed = parse_yt_feed(get_text(f"https://www.youtube.com/feeds/videos.xml?playlist_id={source['playlistId']}"))
+        else:
+            feed = [{'id': vid} for vid in curated]
+        fetched = 0
+        for item in feed:
+            if item['id'] in prev_vids or fetched >= YT_FEED_MAX_NEW:
+                continue  # known videos come back from --prev; the rest wait for the next run
+            if fetched and delay:
+                time.sleep(delay)
+            fetched += 1
+            try:
+                v = parse_yt_watch_page(get_text(yt_watch_url(item['id'])))
+            except HTTPStatusError:
+                v = None
+            if v:
+                v = {**item, **{k: x for k, x in v.items() if x}}
+            elif item.get('title'):
+                v = item
+            if v:
+                videos.append(v)
+
+    songs, budget = [], YT_COMMENT_BUDGET
+    for v in videos:
+        song = yt_video_song(v, source, resolve=resolve)
+        if not song.get('url') and not song.get('_folder'):
+            cached = prev_vids.get(v['id'])
+            if cached and cached.get('url'):  # a link found last run (e.g. in a comment)
+                song['url'], song['filename'] = cached['url'], cached.get('filename')
+            elif key and budget > 0 and (v.get('channelId') or channel_id):
+                budget -= 1
+                try:
+                    extra = yt_api_creator_comments(v['id'], v.get('channelId') or channel_id, key, get_json)
+                except HTTPStatusError:  # comments disabled
+                    extra = ''
+                if extra:
+                    song = yt_video_song(v, source, extra, resolve=resolve)
+        songs.append(song)
+
+    # Curated videos the API / watch page didn't return (private, region-locked …) still count.
+    seen = {s['id'] for s in songs} | (set() if key else set(prev_vids))
+    for vid, c in curated.items():
+        if vid not in seen and c.get('title'):
+            songs.append({'id': vid, 'title': c['title'], 'youtube': vid, 'bannerUrl': yt_thumb(vid),
+                          'homepage': yt_watch_url(vid)})
+
+    fresh = {s['id'] for s in songs}
+    pool = songs + ([] if key else [r for r in prev_videos if youtube_id(r.get('youtube')) not in fresh])
+
+    folders = {}
+    for u in extract_links(about, resolve):
+        f = cloud_folder(u)
+        if f:
+            folders.setdefault(f['url'], f)
+    counts = {}
+    for s in pool:
+        if s.get('_folder'):
+            counts[s['_folder']['url']] = counts.get(s['_folder']['url'], 0) + 1
+    for s in pool:
+        f = s.get('_folder')
+        if f and counts[f['url']] >= YT_SHARED_FOLDER_MIN:
+            folders.setdefault(f['url'], f)
+    walked, failed = [], False
+    for f in list(folders.values())[:YT_MAX_FOLDERS]:
+        try:
+            walked += walk_cloud_folder(f, source, timeout)
+        except Exception:  # noqa: BLE001 — a dead repo folder never breaks the channel
+            failed = True
+
+    if walked:
+        prev_by_url = {r['url']: r for r in prev_folder if r.get('url')}
+        for w in walked:  # keep last run's video attachments for files no video matches this run
+            p = prev_by_url.get(w.get('url'))
+            if p:
+                for k in ('youtube', 'bannerUrl', 'levels', 'bpm', 'addedAt', 'noAudio'):
+                    if not w.get(k) and p.get(k):
+                        w[k] = p[k]
+        attached = {youtube_id(w.get('youtube')) for w in walked if w.get('youtube')}
+        left = cross_match_videos([s for s in pool if s.get('youtube') not in attached], walked)
+        out = walked + left
+        if failed:
+            urls = {w.get('url') for w in walked}
+            out += [r for r in prev_folder if r.get('url') not in urls]
+    elif folders and failed:
+        out = prev_folder + pool
+    else:  # API mode re-reads every video, so a repo folder that is gone stays gone
+        out = pool + ([] if key else prev_folder)
+
+    for s in out:
+        s.pop('_folder', None)
+        c = curated.get(youtube_id(s.get('youtube')))
+        if c and stype == 'youtube-videos':
+            for k in ('title', 'artist', 'charter', 'url', 'pack', 'packKind', 'genre'):
+                if c.get(k):
+                    s[k] = c[k]
+            if c.get('noAudio'):
+                s['noAudio'] = True
+    return out
+
+
+fetch_youtube.uses_prev = True
+
+# ---- curated-charts.json ----
+
+
+def load_curated(path=CURATED_PATH):
+    """curated-charts.json -> dict ({} when the file doesn't exist)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or data.get('version') != 1:
+        raise ValueError(f'{path}: expected an object with "version": 1')
+    return data
+
+
+def curated_sources(curated, known=()):
+    """curated channels / playlists / videos -> source dicts (ids already in `known` skipped)."""
+    ids = {s['id'] for s in known}
+    out = []
+    for c in curated.get('channels') or []:
+        if not c.get('id') or c['id'] in ids or not (c.get('channelId') or c.get('handle')):
+            continue
+        s = {'id': c['id'], 'name': c.get('name') or c['id'], 'type': 'youtube-channel',
+             'charter': c.get('charter') or c.get('name') or '', 'titleFormat': c.get('titleFormat') or 'auto'}
+        for k in ('channelId', 'handle', 'relinkOnly', 'filenameOrder', 'genre'):
+            if c.get(k):
+                s[k] = c[k]
+        ids.add(s['id'])
+        out.append(s)
+    for p in curated.get('playlists') or []:
+        if not p.get('id') or p['id'] in ids or not p.get('playlistId'):
+            continue
+        s = {'id': p['id'], 'name': p.get('name') or p['id'], 'type': 'youtube-playlist', 'playlistId': p['playlistId'],
+             'charter': p.get('charter') or '', 'titleFormat': p.get('titleFormat') or 'auto'}
+        for k in ('relinkOnly', 'filenameOrder', 'genre'):
+            if p.get(k):
+                s[k] = p[k]
+        ids.add(s['id'])
+        out.append(s)
+    videos = [v for v in curated.get('videos') or [] if youtube_id(v.get('videoId'))]
+    if videos and CURATED_VIDEOS_ID not in ids:
+        out.append({'id': CURATED_VIDEOS_ID, 'name': 'Curated YouTube charts', 'type': 'youtube-videos',
+                    'charter': '', 'titleFormat': 'auto', 'videos': videos})
+    return out
+
+# ---- cross-source relinker: YouTube showcases -> archive downloads ----
+
+# Re-upload / backup archives: a showcase found there is the same chart, re-hosted.
+ARCHIVE_BACKUP_RE = re.compile(r'^(?:djlain|mf-gdamania|mf-dmcomplete|mega-)')
+BACKUP_HOST_RE = re.compile(r'^(?:djlain|mf-gdamania|mf-dmcomplete)')  # their charter field is the host, not the charter
+CJK_CHAR_RE = re.compile(r'[぀-ヿ㐀-鿿가-힯豈-﫿]')
+
+
+def _title_eligible(nt):
+    """Long enough to match on title + artist alone: >= 4 chars, or >= 2 CJK."""
+    return len(nt) >= 4 or len(CJK_CHAR_RE.findall(nt)) >= 2
+
+
+def _relink_into(target, show):
+    for k in ('youtube', 'bannerUrl', 'bpm'):
+        if not target.get(k) and show.get(k):
+            target[k] = show[k]
+    if not target.get('levels') and show.get('levels'):
+        target['levels'] = dict(show['levels'])
+    sid = str(target.get('sourceId') or '')
+    if ARCHIVE_BACKUP_RE.match(sid) and show.get('charter') and _mkey(show['charter']) != _mkey(target.get('charter')):
+        if BACKUP_HOST_RE.match(sid):
+            target['charter'] = show['charter']
+        note = f"Relinked from {target.get('sourceName') or sid}"
+        c = str(target.get('comment') or '')
+        if note not in c:
+            target['comment'] = f'{c} · {note}' if c else note
+
+
+def apply_overrides(items, overrides):
+    """curated-charts.json overrides[] -> patch songs by YouTube id (url, title, artist, charter,
+    pack, noAudio); an override with a url and no song yet adds one. `items`: [[song, type]]."""
+    source = {'id': CURATED_VIDEOS_ID, 'name': 'Curated YouTube charts'}
+    for o in overrides or []:
+        vid = youtube_id(o.get('youtube'))
+        if not vid:
+            continue
+        hits = [s for s, _ in items if youtube_id(s.get('youtube')) == vid]
+        if not hits:
+            if o.get('url') and o.get('title'):
+                items.append([make_song({**{k: o[k] for k in ('title', 'artist', 'charter', 'pack', 'packKind', 'noAudio',
+                                                               'url') if k in o},
+                                         'id': vid, 'youtube': vid, 'bannerUrl': yt_thumb(vid),
+                                         'homepage': yt_watch_url(vid), 'filename': link_filename(o['url'])}, source),
+                              'youtube-videos'])
+            continue
+        for s in hits:
+            for k in ('url', 'title', 'artist', 'charter'):
+                if o.get(k):
+                    s[k] = str(o[k]).strip()
+            if o.get('url'):
+                fn = link_filename(s['url'])
+                if fn:
+                    s['filename'] = fn
+                else:
+                    s.pop('filename', None)
+            if o.get('pack'):
+                s['pack'] = str(o['pack']).strip()
+                s['packKind'] = o['packKind'] if o.get('packKind') in PACK_KINDS else pack_kind_of(s['pack'])
+            if 'noAudio' in o:
+                if o['noAudio']:
+                    s['noAudio'] = True
+                else:
+                    s.pop('noAudio', None)
+
+
+def relink_orphan_showcases(songs_with_type, curated=None, relink_only=(), log=print):
+    """[(song, type)] -> [(song, type)]. YouTube showcases (YouTube songs without a download
+    link, and every song of a relinkOnly source) are matched to one downloadable entry anywhere
+    in the catalog on (title, artist), else (charter, title); the match gets their YouTube id,
+    banner, levels and BPM, and the showcase is dropped. Unmatched showcases are dropped too,
+    except curated videos[] entries. overrides[] are applied first."""
+    curated = curated or {}
+    items = [[s, t] for s, t in songs_with_type]
+    apply_overrides(items, curated.get('overrides'))
+    relink_only = set(relink_only)
+
+    def showcase(s, t):
+        return t in YT_TYPES and (not s.get('url') or s.get('sourceId') in relink_only)
+
+    groups, by_ta, by_ct = {}, {}, {}
+    kept_yt = set()
+    for s, t in items:
+        if showcase(s, t):
+            continue
+        if s.get('youtube'):
+            kept_yt.add(youtube_id(s['youtube']))
+        if not s.get('url'):
+            continue
+        g = file_identity(s['url']) or s['url']
+        groups.setdefault(g, []).append(s)
+        nt, na, nc = _mkey(s.get('title')), _mkey(s.get('artist')), _mkey(s.get('charter'))
+        if nt and na and _title_eligible(nt):
+            by_ta.setdefault((nt, na), set()).add(g)
+        if nt and nc:
+            by_ct.setdefault((nc, nt), set()).add(g)
+
+    out, matched, dropped = [], 0, 0
+    for s, t in items:
+        if not showcase(s, t):
+            out.append((s, t))
+            continue
+        nt, na, nc = _mkey(s.get('title')), _mkey(s.get('artist')), _mkey(s.get('charter'))
+        g = None
+        tries = []
+        if nt and na and _title_eligible(nt):
+            tries.append(by_ta.get((nt, na)))
+        if nt and nc:
+            tries.append(by_ct.get((nc, nt)))
+        for cands in tries:
+            if cands and len(cands) == 1:
+                g = next(iter(cands))
+                break
+        if g is not None:
+            for target in groups[g]:
+                _relink_into(target, s)
+            matched += 1
+        elif s.get('sourceId') == CURATED_VIDEOS_ID and youtube_id(s.get('youtube')) not in kept_yt:
+            out.append((s, t))
+        else:
+            dropped += 1
+    if matched or dropped:
+        log(f'  relink {matched} YouTube showcase(s) linked to archives, {dropped} without a download dropped')
+    return out
+
 # ---- pasted links ----
 
 LINK_PATTERNS = [
@@ -2176,21 +2962,41 @@ def richness(song, stype):
     return TYPE_RANK.get(stype, 0) * 100 + lv * 3 + extra
 
 
+MEGA_FILE_RE = re.compile(r'mega\.(?:co\.)?nz/(?:file/([\w-]{8,})|#!([\w-]{8,})!|folder/[\w-]+#[\w-]+/file/([\w-]{8,}))')
+MF_FILE_RE = re.compile(r'mediafire\.com/(?:file/|file_premium/|download/|\?|download\.php\?)([a-z0-9]{8,})', re.I)
+
+
+def file_identity(url):
+    """The file a link downloads, across link spellings: ('gd', Drive fileId), ('mega', node handle)
+    or ('mf', MediaFire quickkey); None for anything else."""
+    fid = drive_file_id(url)
+    if fid:
+        return ('gd', fid)
+    u = str(url or '')
+    m = MEGA_FILE_RE.search(u)
+    if m:
+        return ('mega', m.group(1) or m.group(2) or m.group(3))
+    m = MF_FILE_RE.search(u)
+    if m:
+        return ('mf', m.group(1).lower())
+    return None
+
+
 def dedupe(songs_with_type):
-    """[(song, source type)] -> songs; one per Google Drive fileId, keeping the
-    richest metadata (Sheet / Blogger over a raw Drive folder listing) and filling
-    its missing filename / size / banner etc. from the others.
-    A packed archive (one fileId that some source lists under >= 2 distinct titles) keeps one
-    song per (fileId, title) instead, so every song inside it survives."""
+    """[(song, source type)] -> songs; one per file (Google Drive fileId, MEGA file handle,
+    MediaFire quickkey), keeping the richest metadata (Sheet / Blogger over a raw folder
+    listing) and filling its missing filename / size / banner / levels etc. from the others.
+    A packed archive (one file that some source lists under >= 2 distinct titles) keeps one
+    song per (file, title) instead, so every song inside it survives."""
     titles = {}
     for song, _ in songs_with_type:
-        fid = drive_file_id(song.get('url'))
+        fid = file_identity(song.get('url'))
         if fid:
             titles.setdefault((song.get('sourceId'), fid), set()).add(norm_text(song.get('title')))
     packed = {fid for (_, fid), t in titles.items() if len(t) >= 2}
     out, by_fid = [], {}
     for song, stype in songs_with_type:
-        fid = drive_file_id(song.get('url'))
+        fid = file_identity(song.get('url'))
         if not fid:
             out.append([song, stype])
             continue
@@ -2202,7 +3008,8 @@ def dedupe(songs_with_type):
             continue
         slot = out[by_fid[fid]]
         keep, drop = (song, slot[0]) if richness(song, stype) > richness(slot[0], slot[1]) else (slot[0], song)
-        for k in ('filename', 'size', 'bannerUrl', 'previewUrl', 'youtube', 'bpm', 'artist', 'genre', 'addedAt', 'folder'):
+        for k in ('filename', 'size', 'bannerUrl', 'previewUrl', 'youtube', 'bpm', 'artist', 'genre', 'addedAt', 'folder',
+                  'levels', 'noAudio'):
             if not keep.get(k) and drop.get(k):
                 keep[k] = drop[k]
         if not keep.get('pack') and drop.get('pack'):  # pack and its kind travel together
@@ -2228,6 +3035,9 @@ FETCHERS = {
     'mediafire-folder': fetch_mediafire_folder,
     'fc2-blog': fetch_fc2_blog,
     'html-links': fetch_html_links,
+    'youtube-channel': fetch_youtube,
+    'youtube-playlist': fetch_youtube,
+    'youtube-videos': fetch_youtube,
 }
 
 
@@ -2244,7 +3054,7 @@ def load_prev(path):
 
 
 def build_catalog(sources, fetchers=FETCHERS, timeout=DEFAULT_TIMEOUT, prev_songs=(), prev_status=None,
-                  only=None, log=print):
+                  only=None, log=print, curated=None):
     prev_by = {}
     for s in prev_songs:
         prev_by.setdefault(s['sourceId'], []).append(s)
@@ -2282,6 +3092,8 @@ def build_catalog(sources, fetchers=FETCHERS, timeout=DEFAULT_TIMEOUT, prev_song
                 st['stale'] = True
             status.append(st)
             log(f"  FAIL  {src['id']:<20} {msg}" + (f'  (kept {len(kept)} previous)' if kept else ''))
+    collected = relink_orphan_showcases(collected, curated, relink_only={s['id'] for s in sources if s.get('relinkOnly')},
+                                        log=log)
     songs = dedupe(collected)
     counts = {}
     for s in songs:
@@ -2308,9 +3120,13 @@ def main(argv=None):
     ap.add_argument('--list', action='store_true', help='list the configured sources and exit')
     ap.add_argument('--full-blogs', action='store_true',
                     help=f'FC2 blogs: fetch every post not in --prev (default: at most {FC2_MAX_POSTS} per run)')
+    ap.add_argument('--curated', default=str(CURATED_PATH),
+                    help='curated-charts.json: YouTube channels / playlists / videos and link overrides')
     args = ap.parse_args(argv)
 
+    curated = load_curated(args.curated)
     sources = list(SOURCES)
+    sources += curated_sources(curated, sources)
     if args.full_blogs:
         sources = [{**s, 'maxPosts': None} if s['type'] == 'fc2-blog' else s for s in sources]
     if args.import_links:
@@ -2330,7 +3146,10 @@ def main(argv=None):
 
     prev_songs, prev_status = load_prev(args.prev)
     print(f'Fetching {len(only) if only else len(sources)} source(s)…')
-    cat = build_catalog(sources, timeout=args.timeout, prev_songs=prev_songs, prev_status=prev_status, only=only)
+    print('YouTube: ' + ('Data API v3' if os.environ.get('YOUTUBE_API_KEY', '').strip()
+                         else 'RSS feeds + watch pages (no YOUTUBE_API_KEY)'))
+    cat = build_catalog(sources, timeout=args.timeout, prev_songs=prev_songs, prev_status=prev_status, only=only,
+                        curated=curated)
     failed = [s for s in cat['sourceStatus'] if not s['ok']]
     print(f"\n{len(cat['songs'])} songs from {len(cat['sourceStatus'])} source(s); {len(failed)} failed"
           + (': ' + ', '.join(s['id'] for s in failed) if failed else ''))
