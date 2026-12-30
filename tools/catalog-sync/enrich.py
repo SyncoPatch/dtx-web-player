@@ -9,6 +9,8 @@ It reads community.json (written by sync.py) and writes the compact
     songs:   { <uid>: { ab, ar, gn, al, rm, py, jy } } }
 
 Passes:
+  0. Optional --quality quality.json (rate-index.yml): #ARTIST / #GENRE read from
+     each package's .dtx headers fill songs that lack them, before anything else.
   1. Cross-catalog backfill: a song without an artist / a real genre takes it
      from other songs with the same title (only when the match is unambiguous).
   2. Readings: Japanese romaji (rm), Mandarin pinyin (py), Cantonese Jyutping (jy)
@@ -360,6 +362,37 @@ def dominant(counter, share=DOMINANT):
         return None
     top, n = counter.most_common(1)[0]
     return top if n / total >= share else None
+
+
+def apply_quality_meta(songs, quality_data):
+    """Fill missing artist / genre from quality.json's .dtx-harvested `meta`.
+
+    -> (songs, { uid: {'ar'?, 'gn'?} }). Filled songs are shallow copies (the
+    input dicts are never mutated) and existing non-empty values always win."""
+    meta = (quality_data or {}).get('meta') if isinstance(quality_data, dict) else None
+    if not isinstance(meta, dict) or not meta:
+        return songs, {}
+    out, recs = [], {}
+    for s in songs:
+        uid = _s(s.get('uid') or s.get('id'))
+        m = meta.get(uid) if uid else None
+        if not isinstance(m, dict):
+            out.append(s)
+            continue
+        rec = {}
+        if not _s(s.get('artist')) and _s(m.get('ar')):
+            rec['ar'] = _s(m['ar'])
+        if not is_real_genre(s.get('genre'), s) and _s(m.get('gn')) and is_real_genre(m.get('gn'), s):
+            rec['gn'] = _s(m['gn'])
+        if rec:
+            s = dict(s)
+            if 'ar' in rec:
+                s['artist'] = rec['ar']
+            if 'gn' in rec:
+                s['genre'] = rec['gn']
+            recs[uid] = rec
+        out.append(s)
+    return out, recs
 
 
 def album_pack(song):
@@ -845,12 +878,20 @@ class Enricher:
 
     # ---- main ----
 
-    def run(self, catalog, max_lookups=0, new_uids=None):
-        """new_uids: songs added since the previous catalog; looked up first."""
+    def run(self, catalog, max_lookups=0, new_uids=None, quality=None):
+        """new_uids: songs added since the previous catalog; looked up first.
+        quality: parsed quality.json; its .dtx-harvested artist / genre fill gaps first."""
         songs = [s for s in (catalog or {}).get('songs') or [] if isinstance(s, dict) and _s(s.get('title'))]
         t2s = self.t2s
         recs = {}       # uid -> song record being built
         eff = {}        # uid -> (title, effective artist)
+
+        # Pass 0: .dtx header metadata, so backfill and lookups see the artist.
+        songs, qrecs = apply_quality_meta(songs, quality)
+        for uid, q in qrecs.items():
+            recs[uid] = dict(q)
+            self.stats['quality_ar'] += 'ar' in q
+            self.stats['quality_gn'] += 'gn' in q
 
         # Pass 1
         bf = backfill(songs, t2s)
@@ -859,10 +900,11 @@ class Enricher:
             if not uid:
                 continue
             r = recs.setdefault(uid, {})
-            r.update(bf.get(uid, {}))
-            self.stats['inferred_ar'] += 'ar' in r
-            self.stats['inferred_gn'] += 'gn' in r
-            self.stats['inferred_ab'] += 'ab' in r
+            b = bf.get(uid, {})
+            r.update(b)
+            self.stats['inferred_ar'] += 'ar' in b
+            self.stats['inferred_gn'] += 'gn' in b
+            self.stats['inferred_ab'] += 'ab' in b
 
         def artist_of(s, r):
             return _s(s.get('artist')) or _s(r.get('ar'))
@@ -1128,6 +1170,8 @@ def main(argv=None):
     ap.add_argument('--prev-catalog', default=None,
                     help='the previous community.json: songs not in it are looked up first')
     ap.add_argument('--no-libs', action='store_true', help='ignore pykakasi / fugashi / pypinyin even if installed')
+    ap.add_argument('--quality', default=None,
+                    help='quality.json from rate.mjs: .dtx #ARTIST / #GENRE fill songs missing them')
     a = ap.parse_args(argv)
 
     catalog = load_json(a.catalog)
@@ -1146,17 +1190,23 @@ def main(argv=None):
         new_uids = new_song_uids(catalog, prev)
         print(f'enrich: {len(new_uids)} songs new since {a.prev_catalog}', file=sys.stderr)
 
+    quality = load_json(a.quality, None) if a.quality else None
+    if a.quality and not isinstance(quality, dict):
+        print(f'enrich: warning: no usable quality index at {a.quality}', file=sys.stderr)
+        quality = None
+
     t0 = time.time()
     en = Enricher(cjk=cjk, aliases=aliases, cache=cache, use_libs=not a.no_libs, timeout=a.timeout)
     libs = ', '.join(sorted(en.readings.libs)) or 'none (cjk-readings.json fallback)'
     print(f'enrich: optional libs: {libs}', file=sys.stderr)
-    index = en.run(catalog, max_lookups=max(0, a.max_lookups), new_uids=new_uids)
+    index = en.run(catalog, max_lookups=max(0, a.max_lookups), new_uids=new_uids, quality=quality)
     write_json_atomic(a.out, index)
     if a.cache:
         write_json_atomic(a.cache, en.cache)
     st = en.stats
     print(f"enrich: {st['songs']} song entries, {st['artists']} artist entries "
           f"({Path(a.out).stat().st_size} bytes) in {time.time() - t0:.1f}s; "
+          f"dtx ar={st['quality_ar']} gn={st['quality_gn']}; "
           f"backfilled ar={st['inferred_ar']} gn={st['inferred_gn']} ab={st['inferred_ab']},cached ar={st['cache_ar']} gn={st['cache_gn']}; "
           f"requests mb={st['mb_calls']} (hits {st['mb_hits']}) itunes={st['itunes_calls']} (hits {st['itunes_hits']}); "
           f"cache {len(en.cache['artists'])} artists / {len(en.cache['tracks'])} tracks", file=sys.stderr)

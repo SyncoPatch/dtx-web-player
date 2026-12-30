@@ -6,7 +6,7 @@ import {
   parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
   isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
-  downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, lookupItunesPreview,
+  downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, applyQualityIndex, lookupItunesPreview,
   packKeyOf, buildPacks, groupCatalogEntries, difficultyTier, difficultyHalfStep, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
   dedupeDownloadList, filterPacks, cleanItunesTitle, cleanItunesArtist, previewArtistAliasesFor,
 } from '../js/catalog.js';
@@ -1570,7 +1570,7 @@ test('filterCatalog: pack filter, sortDir, bpm / pack sorts and missing values l
     pe('d', { title: 'Delta', bpm: 150, level: 9, pack: 'P2', addedAt: 2 }),
   ].map((e, i) => ({ ...e, order: i }));
   const ids = (opts) => filterCatalog(entries, opts).map((e) => e.uid).join('');
-  assert.deepEqual(CATALOG_SORT_KEYS, ['newest', 'relevance', 'title', 'artist', 'charter', 'level', 'bpm', 'pack']);
+  assert.deepEqual(CATALOG_SORT_KEYS, ['newest', 'relevance', 'title', 'artist', 'charter', 'level', 'bpm', 'rating', 'pack']);
   assert.equal(defaultSortDir('newest'), 'desc');
   assert.equal(defaultSortDir('level'), 'desc');
   for (const s of ['title', 'artist', 'charter', 'pack', 'bpm']) assert.equal(defaultSortDir(s), 'asc', s);
@@ -1678,4 +1678,85 @@ test('groupCatalogEntries level05: ordered by value, reversed for desc, Unrated 
     ['Lv 9.50–10.00', '4'], ['Lv 7.00–7.49', '15'], ['Lv 6.50–6.99', '6'], ['Lv 0.00–0.49', '3'], ['Unrated', '2'],
   ]);
   assert.equal(groupCatalogEntries(entries, 'level05')[0].kind, 'difficulty');
+});
+
+// ---- chart quality index (catalog/quality.json) ----
+
+const QUALITY_INDEX = {
+  version: 1,
+  algoVersion: 1,
+  ratings: {
+    fm1: { m: 'fm', s: 92, st: 4.6, sy: 96, fi: 89, cr: 94, in: 100, lv: 9.1 },
+    fm2: { m: 'fm', s: 81, st: 4.1, sy: 70, fi: 84, cr: 85, in: 90 },
+    fm3: { m: 'fm', s: 66, st: 3.3, sy: 50, fi: 60, cr: 80, in: 80 },
+    stem1: { m: 'sm', s: 99, st: 5, cr: 90, in: 100 },
+    st1: { m: 'no', cr: 70, in: 60 },
+  },
+  meta: {
+    fm1: { ar: ' Harvested Artist ', gn: 'J-Rock', bpm: 166, lv: { ext: 7.4, mas: 9.1 } },
+    keep: { ar: 'Header Artist', gn: 'Header Genre', bpm: 200, lv: { mas: 9.9 }, na: true },
+    st1: { na: true },
+  },
+};
+
+test('applyQualityIndex attaches ratings for bare and community:-prefixed uids', () => {
+  const entries = [
+    pe('fm1'),
+    pe('community:fm2', { sourceId: 'community' }),
+    pe('stem1'),
+    pe('community:st1', { sourceId: 'community' }),
+    pe('none'),
+  ];
+  assert.equal(applyQualityIndex(entries, QUALITY_INDEX), entries);
+  const [fm1, fm2, stem1, st1, none] = entries;
+  assert.deepEqual(fm1.quality, {
+    mode: 'full-mix', score: 92, stars: 4.6, sync: 96, fidelity: 89, craft: 94, integrity: 100, chartLevel: 9.1,
+  });
+  assert.equal(fm2.quality.stars, 4.1);
+  assert.equal(fm2.quality.chartLevel, null);
+  // Stem charts are never star-graded, even if a stray score is present.
+  assert.deepEqual([stem1.quality.mode, stem1.quality.score, stem1.quality.stars, stem1.quality.craft], ['stem', null, null, 90]);
+  assert.deepEqual([st1.quality.mode, st1.quality.stars, st1.quality.integrity, st1.noAudio], ['static', null, 60, true]);
+  assert.equal(none.quality, undefined);
+  assert.equal(applyQualityIndex(entries, null), entries); // no index: no-op
+});
+
+test('applyQualityIndex backfills .dtx metadata without overwriting source values', () => {
+  const blank = pe('fm1', { bpm: null, genre: '', level: null });
+  const keep = pe('community:keep', {
+    artist: 'Source Artist', genre: 'Source Genre', bpm: 150, levels: { ext: 6.5 }, level: 6.5, noAudio: false,
+  });
+  applyQualityIndex([blank, keep], QUALITY_INDEX);
+  assert.deepEqual(
+    [blank.artist, blank.artistInferred, blank.genre, blank.genreInferred, blank.bpm, blank.levels, blank.level],
+    ['Harvested Artist', true, 'J-Rock', true, 166, { ext: 7.4, mas: 9.1 }, 9.1],
+  );
+  assert.deepEqual(
+    [keep.artist, keep.artistInferred, keep.genre, keep.genreInferred, keep.bpm, keep.levels, keep.level],
+    ['Source Artist', undefined, 'Source Genre', undefined, 150, { ext: 6.5 }, 6.5],
+  );
+  assert.equal(keep.noAudio, true); // na: true flags a chart-only package
+});
+
+test('filterCatalog: rating sort keeps unrated / stem charts last; minRating filter', () => {
+  const entries = [
+    pe('fm1', { title: 'A' }),
+    pe('stem1', { title: 'B' }),
+    pe('fm3', { title: 'C' }),
+    pe('none', { title: 'D' }),
+    pe('fm2', { title: 'E' }),
+    pe('st1', { title: 'F' }),
+    pe('none2', { title: 'G', quality: { mode: 'full-mix', score: null, stars: null } }),
+  ];
+  applyQualityIndex(entries, QUALITY_INDEX);
+  const ids = (opts) => filterCatalog(entries, opts).map((e) => e.uid).join(',');
+  assert.equal(defaultSortDir('rating'), 'desc');
+  assert.equal(ids({ sort: 'rating' }), 'fm1,fm2,fm3,stem1,none,st1,none2');
+  assert.equal(ids({ sort: 'rating', sortDir: 'desc' }), 'fm1,fm2,fm3,stem1,none,st1,none2');
+  assert.equal(ids({ sort: 'rating', sortDir: 'asc' }), 'fm3,fm2,fm1,stem1,none,st1,none2');
+  assert.equal(ids({ minRating: '4.5', sort: 'title' }), 'fm1');
+  assert.equal(ids({ minRating: 4.0, sort: 'title' }), 'fm1,fm2');
+  assert.equal(ids({ minRating: '3.0', sort: 'rating' }), 'fm1,fm2,fm3');
+  assert.equal(ids({ minRating: 'stem', sort: 'title' }), 'stem1');
+  assert.equal(ids({ minRating: '', sort: 'title' }).split(',').length, entries.length);
 });

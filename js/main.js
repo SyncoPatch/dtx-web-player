@@ -18,7 +18,7 @@ import {
 import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
-  applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex,
+  applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, applyQualityIndex,
   lookupItunesPreview, previewArtistAliasesFor, packKeyOf, buildPacks, groupCatalogEntries, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
   dedupeDownloadList, filterPacks, songKey as catSongKey, archiveKey,
 } from './catalog.js';
@@ -115,6 +115,57 @@ function loadCatalogSearchIndex(forceRefresh = false) {
     }
   })();
   return catSearchIndexLoading;
+}
+
+// ---- catalog chart quality (catalog/quality.json from rate-index.yml, AUDIO_CONTRACT §9) ----
+// Compact precomputed ratings + .dtx-harvested metadata. Fetched lazily in the background;
+// the browser never analyzes catalog audio itself.
+let catQualityIndex = null;
+let catQualityLoading = null;
+const CAT_QUALITY_TTL = 12 * 3600 * 1000;
+
+function useCatalogQualityIndex(data) {
+  catQualityIndex = data;
+  applyQualityIndex(catEntries, data);
+  catPacks = buildPacks(catEntries); // harvested artists / levels feed packs too
+  if (catalogVisible()) {
+    paintCatalog();
+    if (catView === 'packs') paintPacks();
+  }
+}
+
+function loadCatalogQualityIndex(forceRefresh = false) {
+  if (catQualityLoading) return catQualityLoading;
+  if (catQualityIndex && !forceRefresh) return Promise.resolve();
+  catQualityLoading = (async () => {
+    try {
+      let cachedAt = 0;
+      if (!forceRefresh && !catQualityIndex) {
+        const c = await getCatalogCache('quality-index').catch(() => null);
+        if (c?.data?.ratings) { useCatalogQualityIndex(c.data); cachedAt = c.fetchedAt || 0; }
+      }
+      if (!forceRefresh && cachedAt && Date.now() - cachedAt < CAT_QUALITY_TTL) return;
+      await loadCatalogConfig();
+      const opts = { cache: forceRefresh ? 'no-cache' : 'default' };
+      const base = catalogBaseUrlNow();
+      let res = await fetch(`${base}/quality.json`, opts).catch((err) => {
+        if (base === LOCAL_CATALOG_BASE) throw err;
+        return null;
+      });
+      if (base !== LOCAL_CATALOG_BASE && !res?.ok) res = await fetch(`${LOCAL_CATALOG_BASE}/quality.json`, opts);
+      if (res.status === 404) return; // not generated yet
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data || typeof data !== 'object' || data.version !== 1 || !data.ratings) return;
+      putCatalogCache('quality-index', { fetchedAt: Date.now(), data }).catch((err) => console.warn('quality index cache write failed', err));
+      useCatalogQualityIndex(data);
+    } catch (err) {
+      console.warn('catalog quality index load failed', err);
+    } finally {
+      catQualityLoading = null;
+    }
+  })();
+  return catQualityLoading;
 }
 
 // crypto.randomUUID exists only in secure contexts (HTTPS, localhost); a LAN
@@ -4135,6 +4186,7 @@ function refreshSource(s) {
 // Primary indexes go first: whether they have songs decides the fallbacks.
 async function autoRefreshCatalog(force = false) {
   loadCatalogSearchIndex(force);
+  loadCatalogQualityIndex(force);
   const stale = (s) => {
     const d = catData.get(s.id);
     return force || !d || d.missing || !d.fetchedAt || Date.now() - d.fetchedAt > CAT_MAX_AGE;
@@ -4210,6 +4262,7 @@ function rebuildCatalog() {
   }
   catEntries = mergeCatalogEntries(catActive().map((s) => catData.get(s.id)?.entries || []));
   if (catSearchIndex) applySearchIndex(catEntries, catSearchIndex);
+  if (catQualityIndex) applyQualityIndex(catEntries, catQualityIndex);
   catPacks = buildPacks(catEntries);
   catByUid = new Map(catEntries.map((e) => [e.uid, e]));
   for (const uid of catSel) if (!catByUid.has(uid)) catSel.delete(uid);
@@ -4273,6 +4326,7 @@ function catOpts() {
     levelMax: $('cat-lvl-max').value,
     status: $('cat-status-flt').value,
     directOnly: $('cat-direct-flt').value !== 'all',
+    minRating: $('cat-rating-flt')?.value || '',
     sort: $('cat-sort').value,
     sortDir: catSortDir(),
     pack: catPackFilter,
@@ -4700,6 +4754,24 @@ function safeCatCard(e) {
   }
 }
 
+// Precomputed chart quality pill: stars for audio-verified full-mix charts, a plain
+// label for keysound / stem charts (not star-graded).
+function qualityBadge(q) {
+  const b = document.createElement('span');
+  if (q.mode === 'stem') {
+    b.className = 'cat-rating q-stem';
+    b.textContent = '🎛 Stem chart';
+    b.title = `Keysound / stem chart (not star-graded) · Craft ${q.craft} · Files ${q.integrity}`;
+    return b;
+  }
+  const tier = q.stars >= 4.5 ? 'q-gold' : q.stars >= 4.0 ? 'q-good' : q.stars >= 3.5 ? 'q-mid' : 'q-low';
+  const lvStr = q.chartLevel != null ? ` (Lv ${q.chartLevel.toFixed(2)})` : '';
+  b.className = `cat-rating ${tier}`;
+  b.textContent = `★ ${q.stars.toFixed(1)}`;
+  b.title = `Hardest chart${lvStr} · Fidelity ${q.fidelity} · Craft ${q.craft} · Sync ${q.sync} · Files ${q.integrity}`;
+  return b;
+}
+
 function catCard(e) {
   const li = document.createElement('li');
   li.className = 'cat-card';
@@ -4752,11 +4824,15 @@ function catCard(e) {
     pill.onclick = () => setCharterFilter(e.charter);
     sub.append(pill);
   }
-  if (e.noAudio) {
+  const q = e.quality;
+  if (q?.mode === 'full-mix' && q.stars != null) sub.append(qualityBadge(q));
+  else if (q?.mode === 'stem') sub.append(qualityBadge(q));
+  if (e.noAudio || q?.mode === 'static') {
     const na = document.createElement('span');
     na.className = 'cat-noaudio';
     na.textContent = '🔇 Chart only';
-    na.title = 'Chart only (no audio included) — supply audio or use YouTube backing';
+    na.title = 'Chart only (no audio included) — supply audio or use YouTube backing'
+      + (q?.mode === 'static' ? ` · Craft ${q.craft} · Files ${q.integrity}` : '');
     sub.append(na);
   }
   const hint = catMatchHints.get(e.uid);
@@ -5269,6 +5345,7 @@ async function openCatalog() {
   paintQueue();
   loadSearchDictionaries();
   loadCatalogSearchIndex();
+  loadCatalogQualityIndex();
   await readCatalogCaches(); // cached lists show at once …
   rebuildCatalog();
   autoRefreshCatalog();      // … then stale ones refresh in the background
@@ -5302,6 +5379,7 @@ $('cat-sort').addEventListener('input', () => { catPrefs.sortDir = ''; paintSort
 for (const id of ['cat-source', 'cat-charter', 'cat-lvl-min', 'cat-lvl-max', 'cat-status-flt', 'cat-direct-flt', 'cat-sort', 'cat-group']) {
   $(id).addEventListener('input', catRepaint);
 }
+$('cat-rating-flt').addEventListener('change', catRepaint);
 $('cat-direct-flt').value = catPrefs.direct === 'all' ? 'all' : 'direct';
 $('cat-sort').value = CATALOG_SORT_KEYS.includes(catPrefs.sort) ? catPrefs.sort : 'newest';
 $('cat-group').value = CATALOG_GROUPS.includes(catPrefs.group) ? catPrefs.group : '';
@@ -5317,7 +5395,7 @@ $('cat-sort-dir').onclick = () => {
   catRepaint();
 };
 $('cat-clear').onclick = () => {
-  for (const id of ['cat-search', 'cat-source', 'cat-charter', 'cat-lvl-min', 'cat-lvl-max', 'cat-status-flt']) $(id).value = '';
+  for (const id of ['cat-search', 'cat-source', 'cat-charter', 'cat-lvl-min', 'cat-lvl-max', 'cat-status-flt', 'cat-rating-flt']) $(id).value = '';
   catPackFilter = null;
   catRepaint();
 };

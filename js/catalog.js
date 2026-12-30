@@ -1341,7 +1341,7 @@ export function filterPacks(packs, { query = '', kind = '', sort = 'songs', matc
 // ---- sorting ----
 
 export const CATALOG_SORT_DIRS = {
-  newest: 'desc', relevance: 'desc', level: 'desc', title: 'asc', artist: 'asc', charter: 'asc', pack: 'asc', bpm: 'asc',
+  newest: 'desc', relevance: 'desc', level: 'desc', rating: 'desc', title: 'asc', artist: 'asc', charter: 'asc', pack: 'asc', bpm: 'asc',
 };
 export const defaultSortDir = (sort) => CATALOG_SORT_DIRS[sort] || 'desc';
 
@@ -1359,6 +1359,8 @@ function byText(a, b, s) {
 const byTitle = (a, b) => coll.compare(a.title, b.title) || coll.compare(a.artist, b.artist);
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
 const packLabel = (e) => packKeyOf(e)?.label || '';
+// Rating tiers: audio-rated full-mix (0), stem (1), static / unrated (2). Tiers never flip with direction.
+const ratingTier = (e) => (e.quality?.mode === 'full-mix' && e.quality.score != null ? 0 : e.quality?.mode === 'stem' ? 1 : 2);
 
 // sort -> (a, b, s) comparator; s = 1 ascending, -1 descending.
 const CATALOG_SORTS = {
@@ -1368,9 +1370,14 @@ const CATALOG_SORTS = {
   charter: (a, b, s) => byText(a.charter, b.charter, s) || byTitle(a, b),
   level: (a, b, s) => byNum(a.level, b.level, s) || byTitle(a, b),
   bpm: (a, b, s) => byNum(a.bpm, b.bpm, s) || byTitle(a, b),
+  rating: (a, b, s) => {
+    const ta = ratingTier(a), tb = ratingTier(b);
+    if (ta !== tb) return ta - tb;
+    return (ta === 0 ? s * (a.quality.score - b.quality.score) : 0) || byTitle(a, b);
+  },
   pack: (a, b, s) => byText(packLabel(a), packLabel(b), s) || coll.compare(a.sourceId || '', b.sourceId || '') || byOrder(a, b) || byTitle(a, b),
 };
-export const CATALOG_SORT_KEYS = ['newest', 'relevance', 'title', 'artist', 'charter', 'level', 'bpm', 'pack'];
+export const CATALOG_SORT_KEYS = ['newest', 'relevance', 'title', 'artist', 'charter', 'level', 'bpm', 'rating', 'pack'];
 
 function sortCatalog(list, sort, dir, scores) {
   const s = (dir === 'asc' || dir === 'desc' ? dir : defaultSortDir(sort)) === 'asc' ? 1 : -1;
@@ -1498,6 +1505,53 @@ export function applySearchIndex(entries, searchIndex) {
       e.itunesPreviewUrl = si.pv;
       if (!e.previewUrl) e.previewUrl = si.pv;
     }
+  }
+  return entries;
+}
+
+// Attach precomputed chart quality (catalog/quality.json, AUDIO_CONTRACT §9) and backfill
+// .dtx-harvested artist / genre / BPM / levels / noAudio. Keys are community.json uids,
+// with or without the 'community:' source prefix. Never overwrites a value the source listed.
+const QUALITY_MODES = { fm: 'full-mix', sm: 'stem', no: 'static' };
+const qualityKeyed = (map, e) => map[e.uid] ?? map[String(e.uid || '').replace(/^community:/, '')];
+
+export function applyQualityIndex(entries, qualityIndex) {
+  const ratings = qualityIndex?.ratings || {};
+  const meta = qualityIndex?.meta || {};
+  for (const e of entries || []) {
+    const r = qualityKeyed(ratings, e);
+    const mode = r && QUALITY_MODES[r.m];
+    if (mode) {
+      const fm = mode === 'full-mix';
+      e.quality = {
+        mode,
+        score: fm ? r.s ?? null : null,
+        stars: fm ? r.st ?? null : null,
+        sync: r.sy ?? null,
+        fidelity: r.fi ?? null,
+        craft: r.cr ?? null,
+        integrity: r.in ?? null,
+        chartLevel: r.lv ?? null,
+      };
+    }
+    const m = qualityKeyed(meta, e);
+    if (!m) continue;
+    if (!e.artist && m.ar) { e.artist = String(m.ar).trim(); e.artistInferred = true; }
+    if (!e.genre && m.gn) { e.genre = String(m.gn).trim(); e.genreInferred = true; }
+    const bpm = Number(m.bpm);
+    if (e.bpm == null && Number.isFinite(bpm) && bpm > 0) e.bpm = bpm;
+    if (m.lv && typeof m.lv === 'object' && (!e.levels || !Object.keys(e.levels).length)) {
+      const levels = {};
+      for (const k of LEVEL_KEYS) {
+        const n = parseLevel(m.lv[k]);
+        if (n != null) levels[k] = n;
+      }
+      if (Object.keys(levels).length) {
+        e.levels = levels;
+        e.level = Math.max(...Object.values(levels).map(normLevel));
+      }
+    }
+    if (!e.noAudio && m.na === true) e.noAudio = true;
   }
   return entries;
 }
@@ -1725,7 +1779,8 @@ let defaultSearchEngine = null;
 
 // opts: { query, sourceId, charter, levelMin, levelMax (0–10 scale),
 //         status: '' | 'new' | 'installed', directOnly, pack (a packKeyOf() id),
-//         sort: 'newest' | 'relevance' | 'title' | 'artist' | 'charter' | 'level' | 'bpm' | 'pack',
+//         minRating: '' | 'stem' | a star floor such as '4.5' (full-mix charts only),
+//         sort: 'newest' | 'relevance' | 'title' | 'artist' | 'charter' | 'level' | 'bpm' | 'rating' | 'pack',
 //         sortDir: 'asc' | 'desc' (default per sort: desc for newest / relevance / level, else asc;
 //         missing values sink to the bottom either way),
 //         autoRelevance (default true: a query ranks by score unless an explicit non-newest sort),
@@ -1743,6 +1798,8 @@ export function filterCatalog(entries, opts = {}, matcher = null, engine = null)
   const hints = opts.hints instanceof Map ? opts.hints : null;
   const charter = opts.charter ? charterKey(opts.charter) : null;
   const lo = optNum(opts.levelMin), hi = optNum(opts.levelMax);
+  const stemOnly = opts.minRating === 'stem';
+  const minStars = stemOnly ? null : optNum(opts.minRating);
   const out = [];
   const scores = new Map();
   for (const e of entries || []) {
@@ -1754,6 +1811,8 @@ export function filterCatalog(entries, opts = {}, matcher = null, engine = null)
       const lv = Object.values(e.levels || {}).map(normLevel);
       if (!lv.some((l) => l >= (lo ?? -Infinity) && l <= (hi ?? Infinity))) continue;
     }
+    if (stemOnly && e.quality?.mode !== 'stem') continue;
+    if (minStars != null && !(e.quality?.mode === 'full-mix' && e.quality.stars != null && e.quality.stars >= minStars)) continue;
     if (opts.status === 'new' && isEntryInstalled(e, matcher)) continue;
     if (opts.status === 'installed' && !isEntryInstalled(e, matcher)) continue;
     if (pq) {

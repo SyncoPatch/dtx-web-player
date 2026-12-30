@@ -83,22 +83,30 @@ jobs:
           curl -fsSL --max-time 30 https://syncopatch.github.io/dtx-index/enrich-cache.json -o build-catalog/enrich-cache.json \
             || curl -fsSL --max-time 30 https://syncopatch.github.io/dtx-web-player/catalog/enrich-cache.json -o build-catalog/enrich-cache.json \
             || rm -f build-catalog/enrich-cache.json
+          # Optional: .dtx-harvested #ARTIST / #GENRE from rate-index.yml. Kept
+          # outside build-catalog/ so this workflow never republishes it.
+          curl -fsSL --max-time 30 https://syncopatch.github.io/dtx-index/quality.json -o quality.json \
+            || curl -fsSL --max-time 30 https://syncopatch.github.io/dtx-web-player/catalog/quality.json -o quality.json \
+            || rm -f quality.json
 
       # A search-index failure must not block publishing the catalog itself.
       - name: Build the search index
         id: enrich
         continue-on-error: true
         run: |
-          python3 tools/catalog-sync/enrich.py \
-            --catalog build-catalog/community.json \
+          set -- --catalog build-catalog/community.json \
             --out build-catalog/search-index.json \
             --cache build-catalog/enrich-cache.json \
             --prev-catalog prev-community.json \
             --max-lookups 150
+          if [ -f quality.json ]; then set -- "$@" --quality quality.json; fi
+          python3 tools/catalog-sync/enrich.py "$@"
 
       # Not under build-catalog/, so never published; removed once enrich.py has run.
-      - name: Remove the previous catalog
-        run: rm -f prev-community.json
+      - name: Remove the previous catalog and quality index
+        run: |
+          rm -f prev-community.json quality.json
+          test ! -e build-catalog/quality.json
 
       - name: Validate the search index
         if: steps.enrich.outcome == 'success'
