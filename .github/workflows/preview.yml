@@ -109,7 +109,7 @@ jobs:
             node tools/catalog-sync/rate.mjs \
               --catalog catalog/community.json \
               --out catalog/quality.json \
-              --max-charts 20 \
+              --max-charts 45 \
               --verbose || rm -f catalog/quality.json
           fi
           if [ -f catalog/quality.json ]; then

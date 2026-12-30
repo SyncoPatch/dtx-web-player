@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SR } from '../js/align-core.js';
 import { parseDTX } from '../js/dtx.js';
-import { pickHardestChart, extractPackageMeta, scoreToStars, evaluateChartQuality } from '../js/quality-core.js';
+import { pickHardestChart, extractPackageMeta, scoreToStars, evaluateChartQuality, detectAudioMode } from '../js/quality-core.js';
 
 // ---- fixtures ----
 
@@ -233,6 +233,48 @@ test('a keysounded stem chart is not star-graded', () => {
   assert.equal(q.score, null);
   assert.ok(q.craft >= 85, msg);
   assert.equal(q.integrity, 100, msg);
+});
+
+test('a separate full-length drum stem file marks the chart as stem; one-shot WAVs do not', () => {
+  const inSong = (dtx, extra = []) => files(dtx, extra).map((f) => `song/${f}`);
+  const dtx = parseDTX(dtxText(FULL));
+  const base = { dtx, bgmSamples: AUDIO, bgmStartS: 0, bgmDurationS: SONG_S, chartPath: 'song/mas.dtx' };
+
+  const stem = evaluateChartQuality({
+    ...base,
+    archiveFiles: inSong(dtx, ['drums.ogg']),
+    fileSizes: new Map([['song/bgm.ogg', 4 * 1024 * 1024], ['song/drums.ogg', 3 * 1024 * 1024]]),
+  });
+  const msg = JSON.stringify({ ...stem, details: undefined });
+  assert.equal(stem.mode, 'stem', msg);
+  assert.equal(stem.stars, null, msg);
+  assert.equal(stem.score, null, msg);
+
+  // A 30 KB snare one-shot matches the broad name pattern but is far below the stem size floor.
+  const oneShot = evaluateChartQuality({
+    ...base,
+    archiveFiles: inSong(dtx, ['snare.wav']),
+    fileSizes: new Map([['song/bgm.ogg', 4 * 1024 * 1024], ['song/snare.wav', 30 * 1024]]),
+  });
+  const msg2 = JSON.stringify({ ...oneShot, details: undefined });
+  assert.equal(oneShot.mode, 'full-mix', msg2);
+  assert.equal(typeof oneShot.stars, 'number', msg2);
+});
+
+test('a 20-WAV keysound kit over a drumless / uncorrelated BGM is stem', () => {
+  // 20 unique drum samples cycled across the groove: below the >= 35 auto-stem cutoff.
+  let next = 0;
+  const notes = FULL.map((n) => ({ ...n, wav: 0x30 + (next++ % 20) }));
+  const dtx = parseDTX(dtxText(notes));
+  const base = { dtx, bgmSamples: AUDIO, bgmStartS: 0, bgmDurationS: SONG_S };
+
+  // peakZ 2.5 clears the plain < 2.2 gate; low score + chaotic lag/drift mark no drum lock.
+  const weak = { peakZ: 2.5, score: 0, lagMs: 320, driftMs: 180 };
+  assert.equal(detectAudioMode({ ...base, syncStats: weak }), 'stem');
+
+  // Same kit, but the BGM is clearly drum-locked: stays a gradable full mix.
+  const locked = { peakZ: 6, score: 92, lagMs: 4, driftMs: 8 };
+  assert.equal(detectAudioMode({ ...base, syncStats: locked }), 'full-mix');
 });
 
 test('a chart-only package (no BGM, few WAVs) is static and not star-graded', () => {

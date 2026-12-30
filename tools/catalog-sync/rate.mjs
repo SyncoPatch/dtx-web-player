@@ -567,6 +567,7 @@ async function evaluateExtractedPackage({ metaEntries, archiveFiles, fileSizes, 
     bgmDurationS,
     bgmFound: hasPlayableBgm,
     archiveFiles,
+    fileSizes,
     chartPath: hardest.normPath,
   });
 
