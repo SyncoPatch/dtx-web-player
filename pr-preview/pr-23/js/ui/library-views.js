@@ -554,7 +554,8 @@ function showcaseStage(container, { jacket, vitals, plate, deck, cta, graph }) {
   const frame = el('div', 'arc-frame');
   frame.append(wrap, plate);
   const main = el('div', 'arc-main');
-  main.append(frame, deck, cta);
+  if (cta) main.append(frame, deck, cta);
+  else main.append(frame, deck);
   container.replaceChildren(side, main);
 }
 
@@ -832,45 +833,6 @@ export function renderCatalogArcadeShowcase(container, {
     deck.append(el('span', 'arcade-diff-none', 'NO LEVEL DATA'));
   }
 
-  // Actions: preview + download / external link.
-  const acts = el('div', 'arc-cta arcade-cat-actions');
-  const hasPreview = canPreview ?? !!(safe(entry.previewUrl) || safe(entry.itunesPreviewUrl) || entry.youtube
-    || (entry.title && entry.artist));
-  const pv = btn('arc-play arcade-cat-preview' + (previewing ? ' is-on' : ''), {
-    label: previewing ? '■ STOP PREVIEW' : '▶ PREVIEW',
-    title: previewing ? 'Stop the preview' : hasPreview ? 'Play a preview' : 'No preview available',
-    onClick: () => onPreview?.(entry),
-  });
-  pv.setAttribute('aria-pressed', String(!!previewing));
-  pv.disabled = !hasPreview && !previewing;
-  acts.append(pv);
-
-  const ext = !entry.direct ? safe(entry.downloadUrl || entry.url || entry.homepage) : null;
-  if (busy) {
-    const b = btn('arc-play arcade-cat-download is-busy', { label: busyText || 'BUSY…' });
-    b.disabled = true;
-    b.setAttribute('aria-busy', 'true');
-    acts.append(b);
-  } else if (installed) {
-    const b = btn('arc-play arcade-cat-download is-installed', { label: '✓ IN LIBRARY' });
-    b.disabled = true;
-    acts.append(b);
-  } else if (ext) {
-    const link = el('a', 'arc-play arcade-cat-download is-external', '↗ EXTERNAL LINK');
-    link.href = ext;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    link.title = entry.reason || 'Open the download page in a new tab';
-    if (onExternalOpen) link.addEventListener('click', (e) => { e.stopPropagation(); onExternalOpen(entry, ext); });
-    acts.append(link);
-  } else {
-    const b = btn('arc-play arcade-cat-download', { label: '⬇ DOWNLOAD',
-      title: canDownload ? 'Download into the library' : (entry.reason || 'No download link'),
-      onClick: () => onDownload?.(entry) });
-    b.disabled = !canDownload;
-    acts.append(b);
-  }
-
   const vitals = [['bpm', 'BPM', Number.isFinite(bpmNum) && bpmNum > 0 ? fmtBpmNum(bpmNum) : ''],
     ['charts', 'CHARTS', tiles.size ? String(tiles.size) : '']];
   const length = fmtDuration(entry.duration);
@@ -881,11 +843,21 @@ export function renderCatalogArcadeShowcase(container, {
     lanes: entry.lanes, level: top?.raw, levelText: top?.lv, notes: entry.notes,
     seed: `${entry.id ?? ''}|${entry.title ?? ''}|${entry.artist ?? ''}`, tier: top?.k,
   });
-  showcaseStage(container, { jacket, vitals, plate, deck, cta: acts, graph });
+  showcaseStage(container, { jacket, vitals, plate, deck, cta: null, graph });
   if (top) container.dataset.tier = top.k;
 }
 
 // ---- Song rows/cards -------------------------------------------------------
+
+// Animated 3-bar equalizer over the jacket, revealed by `.is-previewing`.
+function previewEqOverlay() {
+  const fx = el('span', 'art-preview-fx');
+  fx.setAttribute('aria-hidden', 'true');
+  const eq = el('span', 'art-eq');
+  eq.append(el('i'), el('i'), el('i'));
+  fx.append(eq);
+  return fx;
+}
 
 export function renderSongItem(song, aesthetic = 'modern', {
   pathChip = false, boxPathText = '', matchHint = null, selected = false, previewing = false,
@@ -952,6 +924,7 @@ export function renderSongItem(song, aesthetic = 'modern', {
     li.setAttribute('aria-selected', String(!!selected));
     const thumb = artTile(song, 'art arc-row-thumb', { badges: false, jacket: true, jacketUrl });
     thumb.setAttribute('aria-hidden', 'true');
+    thumb.append(previewEqOverlay());
     // Right-edge tier bar: tinted by the hardest tier, banded by the tier set.
     const tierBar = el('span', 'arc-row-tier-bar');
     tierBar.setAttribute('aria-hidden', 'true');
@@ -1013,7 +986,7 @@ export function renderSongItem(song, aesthetic = 'modern', {
   hover.append(icon('play'));
   hover.disabled = !def;
   hover.addEventListener('click', (e) => { e.stopPropagation(); if (def) onOpenChart?.(song, def); });
-  art.append(hover);
+  art.append(previewEqOverlay(), hover);
   const head = el('div', 'song-head');
   const title = el('span', 'song-title', song.title);
   title.title = song.title;

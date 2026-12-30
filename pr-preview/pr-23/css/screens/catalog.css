@@ -22,6 +22,12 @@
 @layer screens {
   #screen-catalog .screen-header {
     row-gap: var(--sp-3);
+    overflow: visible;
+  }
+  /* The floating #cat-status popover must sit above the filters slot and
+     the results while it is shown. */
+  #screen-catalog .screen-header:has(.cat-refresh-anchor:is(:hover, :focus-within, .is-syncing, .is-status-flash)) {
+    z-index: var(--z-popover);
   }
   .cat-head {
     display: flex;
@@ -34,13 +40,50 @@
     flex: none;
     margin: 0;
   }
-  .cat-status {
-    min-width: 0;
+  /* ---- Refresh + floating sync-status popover (#cat-refresh-wrap) ------ */
+  .cat-refresh-anchor {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+  #cat-status {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    z-index: var(--z-popover);
+    max-width: min(86vw, 440px);
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--glass-strong);
+    -webkit-backdrop-filter: var(--glass-filter);
+    backdrop-filter: var(--glass-filter);
+    box-shadow: var(--shadow-2);
+    color: var(--text);
     font-size: var(--fs-xs);
-    color: var(--text-2);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(-4px);
+    transition: opacity var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-out);
+  }
+  #cat-status:empty { display: none; }
+  .cat-refresh-anchor:is(:hover, :focus-within, .is-syncing, .is-status-flash) #cat-status {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .cat-refresh-anchor.has-error #cat-status {
+    border-color: color-mix(in srgb, var(--danger) 55%, var(--border-strong));
+    color: color-mix(in srgb, var(--danger) 70%, var(--text));
+  }
+  .cat-refresh-anchor.is-syncing #cat-refresh .icon {
+    animation: cat-spin 0.9s linear infinite;
+  }
+  @keyframes cat-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .cat-refresh-anchor.is-syncing #cat-refresh .icon { animation: none; }
   }
   .cat-views .cat-view.active {
     background: var(--surface-1);
@@ -92,6 +135,14 @@
     margin-bottom: var(--sp-3);
   }
   .cat-batch .cat-dest { margin-left: auto; }
+  /* ≥641px: one guaranteed row — compact buttons, icon-labelled destination. */
+  @media (min-width: 641px) {
+    .cat-batch { flex-wrap: nowrap; align-items: center; gap: 6px; }
+    .cat-batch .btn { white-space: nowrap; flex: none; padding-inline: 10px; }
+    .cat-batch .cat-dest { margin-left: auto; flex: 0 1 auto; min-width: 0; gap: 6px; }
+    .cat-batch #cat-dest { max-width: 148px; min-width: 0; text-overflow: ellipsis; }
+  }
+  .cat-batch .cat-dest .icon { color: var(--text-3); flex: none; }
 
   /* ---- Result grids ---------------------------------------------------- */
   .cat-grid {
@@ -156,7 +207,7 @@
   .cat-card.no-side .cat-side { display: none; }
   .cat-card.selected {
     border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 7%, var(--surface-1));
+    background: color-mix(in srgb, var(--accent) 10%, var(--surface-1));
   }
   .cat-card.installed { opacity: 0.78; }
   .cat-side {
@@ -166,13 +217,79 @@
     gap: var(--sp-2);
   }
   .cat-side input[type="checkbox"] { cursor: pointer; }
-  .cat-banner {
-    display: block;
+  /* Always-present cover (banner or default jacket) + preview overlay:
+     ▶ on hover, an equalizer while this card's preview plays. */
+  .cat-cover {
+    position: relative;
+    flex: none;
     width: 76px;
     height: 44px;
-    object-fit: cover;
+    overflow: hidden;
     border-radius: var(--radius-xs);
     background: var(--surface-3);
+  }
+  .cat-cover > .cat-banner {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .cat-cover-fx {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(10, 12, 18, 0.52);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--dur-1);
+  }
+  .cat-fx-play {
+    width: 18px;
+    height: 18px;
+    color: #fff;
+    fill: #fff;
+  }
+  .cat-eq {
+    display: none;
+    align-items: flex-end;
+    gap: 2px;
+    height: 16px;
+  }
+  .cat-eq > i {
+    display: block;
+    width: 3px;
+    height: 100%;
+    border-radius: 1px;
+    background: var(--accent);
+    transform-origin: bottom;
+    animation: cat-eq-bar 0.9s ease-in-out infinite;
+  }
+  .cat-eq > i:nth-child(2) { background: #fff; animation-delay: -0.3s; }
+  .cat-eq > i:nth-child(3) { animation-delay: -0.6s; }
+  @keyframes cat-eq-bar {
+    0%, 100% { transform: scaleY(0.3); }
+    50% { transform: scaleY(1); }
+  }
+  @keyframes cat-eq-pulse {
+    0%, 100% { opacity: 0.45; }
+    50% { opacity: 1; }
+  }
+  .cat-card:not(.is-preview-failed):hover .cat-cover-fx { opacity: 1; }
+  .cat-card.is-previewing .cat-cover-fx {
+    opacity: 1;
+    background: rgba(10, 12, 18, 0.62);
+  }
+  .cat-card.is-previewing .cat-fx-play { display: none; }
+  .cat-card.is-previewing .cat-eq { display: flex; }
+  .cat-card.is-preview-finding .cat-eq > i {
+    transform: scaleY(0.55);
+    animation: cat-eq-pulse 1.2s ease-in-out infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .cat-eq > i,
+    .cat-card.is-preview-finding .cat-eq > i { animation: none; transform: scaleY(0.7); }
   }
   .cat-main {
     display: flex;
@@ -272,6 +389,24 @@
     align-items: center;
     gap: var(--sp-2);
   }
+  /* Card footer: level chips + actions on one full-width row. */
+  .cat-foot {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 8px;
+    min-width: 0;
+  }
+  .cat-foot > .cat-actions { grid-column: auto; margin-left: auto; }
+  .cat-foot > .cat-levels:empty { display: none; }
+  /* Selection rail: transparent wrapper around the checkbox outside Arcade. */
+  .cat-sel-rail:not([hidden]) { display: contents; }
+  .cat-sel-rail[hidden] { display: none !important; }
+  .cat-sel-grip,
+  .cat-sel-check { display: none; }
+  #cat-sel-mode { display: none; }
   .cat-push {
     margin-left: auto;
     display: flex;
@@ -616,7 +751,7 @@
     top: 10px;
     right: 10px;
     z-index: 2;
-    opacity: 0.45;
+    opacity: 0.62;
   }
   [data-style="modern"] #screen-catalog .cat-card:hover .cat-side input[type="checkbox"],
   [data-style="modern"] #screen-catalog .cat-card:focus-within .cat-side input[type="checkbox"],
@@ -626,24 +761,86 @@
   [data-style="modern"] #screen-catalog .cat-card:not(.no-side):has(.cat-side input[type="checkbox"]:not([hidden])) .cat-title {
     padding-right: 26px;
   }
-  [data-style="modern"] #screen-catalog .cat-card:not(:has(.cat-banner)) {
-    grid-template-columns: minmax(0, 1fr);
+  /* Every card: [64px cover | minmax(0, 1fr)] over a bottom-aligned footer,
+     so cards in a grid row share one height and their footers line up. */
+  [data-style="modern"] #screen-catalog .cat-grid { align-items: stretch; }
+  [data-style="modern"] #screen-catalog .cat-card {
+    grid-template-columns: 64px minmax(0, 1fr);
+    grid-template-rows: 1fr auto;
+    row-gap: 10px;
+    align-content: stretch;
   }
-  [data-style="modern"] #screen-catalog .cat-card:not(:has(.cat-banner)) .cat-side {
-    width: 0;
-    height: 0;
-    overflow: visible;
+  [data-style="modern"] #screen-catalog .cat-side,
+  [data-style="modern"] #screen-catalog .cat-main { align-self: start; }
+  [data-style="modern"] #screen-catalog .cat-foot {
+    margin-top: 0;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 8px;
   }
-  [data-style="modern"] #screen-catalog .cat-card.selected {
+  [data-style="modern"] #screen-catalog .cat-card.selected,
+  [data-style="modern"] #screen-catalog .cat-card.selected:hover {
     border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 7%, var(--surface-1));
+    background: color-mix(in srgb, var(--accent) 10%, var(--surface-1));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
   }
-  [data-style="modern"] #screen-catalog .cat-banner {
+  [data-style="modern"] #screen-catalog .cat-cover {
     width: 64px;
     height: 64px;
-    object-fit: cover;
     border-radius: 8px;
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 0 0 1px var(--border);
+  }
+  /* The cover overlay replaces the redundant text Preview button. */
+  [data-style="modern"] #screen-catalog .cat-preview-btn { display: none; }
+  [data-style="modern"] #screen-catalog .cat-actions {
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-left: auto;
+  }
+  [data-style="modern"] #screen-catalog .cat-push { margin-left: 0; }
+  /* Boxed icon button matching the bordered Download button beside it. */
+  [data-style="modern"] #screen-catalog .cat-yt-btn {
+    position: relative;
+    width: 32px;
+    min-width: 32px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: var(--surface-2);
+    color: var(--text-2);
+  }
+  [data-style="modern"] #screen-catalog .cat-yt-btn:is(:hover, :focus-visible) {
+    border-color: color-mix(in srgb, #ff4a5c 45%, var(--border-strong));
+    background: color-mix(in srgb, #ff4a5c 12%, var(--surface-2));
+    color: #ff4a5c;
+  }
+  /* Upward tooltip stays inside .cat-card's `contain: content` box. */
+  [data-style="modern"] #screen-catalog .cat-yt-btn::after {
+    content: attr(data-tip);
+    position: absolute;
+    bottom: calc(100% + 6px);
+    right: 0;
+    z-index: 4;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--glass-strong);
+    box-shadow: var(--shadow-2);
+    color: var(--text);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(3px);
+    transition: opacity var(--dur-1), transform var(--dur-1);
+  }
+  [data-style="modern"] #screen-catalog .cat-yt-btn:is(:hover, :focus-visible)::after {
+    opacity: 1;
+    transform: translateY(0);
   }
   [data-style="modern"] #screen-catalog .cat-title { font-size: 14px; line-height: 1.3; }
   [data-style="modern"] #screen-catalog .cat-sub { font-size: 12.5px; }
@@ -666,14 +863,18 @@
     align-items: center;
     gap: 4px;
     height: 22px;
-    padding: 0 7px;
+    padding: 0 5.5px;
     border-radius: 6px;
     background: color-mix(in srgb, var(--diff) 12%, var(--surface-2));
     border: 1px solid color-mix(in srgb, var(--diff) 32%, transparent);
     color: var(--text);
     font-size: 11px;
     font-weight: 600;
+    white-space: nowrap;
   }
+  /* Single-row dot-prefixed pills: the dot carries the tier (full name in title). */
+  [data-style="modern"] #screen-catalog .cat-lv-tier { display: none; }
+  [data-style="modern"] #screen-catalog .cat-levels { flex-wrap: wrap; gap: 4px; overflow: visible; }
   [data-style="modern"] #screen-catalog .cat-lv::before {
     content: "";
     width: 5px;
@@ -698,11 +899,6 @@
     border-bottom: 1px solid var(--border);
     background: transparent;
     box-shadow: none;
-  }
-  .cat-batch .cat-status {
-    margin-right: var(--sp-2);
-    font-size: var(--fs-xs);
-    color: var(--text-3);
   }
   [data-style="modern"] #screen-catalog .cat-actions .btn,
   [data-style="modern"] #screen-catalog .cat-pack-acts .btn { border-radius: 10px; }
@@ -860,9 +1056,10 @@
   @media (hover: hover) {
     [data-style="arcade"] .cat-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
   }
-  [data-style="arcade"] .cat-card.selected {
-    border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
+  [data-style="arcade"] .cat-card.selected,
+  [data-style="arcade"][data-has-menu-skin="true"] .cat-card.selected {
+    border-color: color-mix(in srgb, var(--accent) 75%, var(--border));
+    background: color-mix(in srgb, var(--accent) 14%, var(--surface-1));
   }
   [data-style="arcade"] .cat-title {
     font-family: var(--font-ui, var(--font-sans));
@@ -910,7 +1107,7 @@
 
   @media (min-width: 820px) {
     /* 40px utility rail: Songs/Packs · search/filters/sort/group · Sources · Refresh.
-       #cat-head and #cat-back are hidden; #cat-status lives quietly in .cat-batch. */
+       #cat-head and #cat-back are hidden; #cat-status floats under Refresh. */
     [data-style="arcade"] #screen-catalog .screen-header #cat-head { display: none; }
     [data-style="arcade"] #screen-catalog .screen-header .cat-views { flex: none; }
     [data-style="arcade"] #screen-catalog .screen-header .cat-toolbar { order: 1; flex: 1 1 auto; width: auto; min-width: 0; }
@@ -1073,62 +1270,26 @@
     color: var(--text-3);
   }
 
-  /* ▶ PREVIEW · ⬇ DOWNLOAD (.arc-play.arcade-cat-preview / .arcade-cat-download) */
-  #cat-arcade-showcase .arcade-cat-actions {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
-    gap: 8px;
-  }
-  /* Flat 42px bars: ▶ PREVIEW is frosted glass, ⬇ DOWNLOAD the confirm bar
-     like ▶ PLAY — smoked steel + 2px gold edge (dark, see library.css) /
-     solid indigo (light). */
-  #cat-arcade-showcase :is(.arcade-cat-preview, .arcade-cat-download) {
-    text-decoration: none;
-    gap: 8px;
-    min-width: 0;
-    font-size: 16px;
-    white-space: nowrap;
-  }
-  #cat-arcade-showcase .arcade-cat-preview {
-    border: 1px solid var(--border-strong);
-    background: var(--surface-1);
-    -webkit-backdrop-filter: var(--arc-blur);
-    backdrop-filter: var(--arc-blur);
-    color: var(--text);
-  }
-  #cat-arcade-showcase .arcade-cat-preview:hover { background: var(--surface-2); filter: none; }
-  #cat-arcade-showcase .arcade-cat-preview:is([aria-pressed="true"], .is-on) {
-    border: 2px solid var(--accent);
-    background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
-  }
-  #cat-arcade-showcase .arcade-cat-download.is-external {
-    border: 1px solid var(--accent);
-    background: transparent;
-    color: var(--text);
-  }
-  #cat-arcade-showcase :is(.arcade-cat-preview, .arcade-cat-download) .btn-label { overflow: hidden; text-overflow: ellipsis; }
-  #cat-arcade-showcase :is(.arcade-cat-preview, .arcade-cat-download):is(:disabled, [aria-disabled="true"], .is-installed, .is-busy) {
-    opacity: 0.45;
-    filter: saturate(0.4);
-    cursor: default;
-  }
-  #cat-arcade-showcase .arcade-cat-download.is-busy { opacity: 0.8; font-size: 14px; letter-spacing: 0.08em; }
-
   /* ---- Stepped catalog wheel ------------------------------------------ */
   [data-style="arcade"] #screen-catalog #cat-list {
     grid-template-columns: minmax(0, 1fr);
     gap: 6px;
   }
   [data-style="arcade"] #screen-catalog #cat-list { gap: 5px; }
+  /* .cat-foot flattens so levels + actions sit directly in the bar grid. */
+  [data-style="arcade"] #cat-list .cat-foot { display: contents; }
   [data-style="arcade"] #cat-list .cat-card {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    grid-template-areas: "side main acts";
-    align-items: center;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    grid-template-areas: "side main levels acts";
+    grid-template-rows: 1fr;
+    align-content: stretch;
+    align-items: stretch;
     gap: 12px;
     min-height: 54px;
-    padding: 5px 14px 5px 5px;
+    padding: 0 14px 0 0;
     cursor: pointer;
   }
+  [data-style="arcade"] #cat-list .cat-card:has(.cat-sel-rail[hidden]) { padding-left: 10px; }
   [data-style="arcade"] #cat-list .cat-card:is(:hover, :focus-within):not(.is-active) { transform: translateX(-2px); }
   [data-style="arcade"] #cat-list .cat-lv.bsc { --diff: var(--arc-tier-bsc); }
   [data-style="arcade"] #cat-list .cat-lv.adv { --diff: var(--arc-tier-adv); }
@@ -1136,34 +1297,133 @@
   [data-style="arcade"] #cat-list .cat-lv.mas { --diff: var(--arc-tier-mas); }
   [data-style="arcade"] #cat-list .cat-lv.real { --diff: var(--arc-tier-real); }
   [data-style="arcade"] #cat-list .cat-card.no-side {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "main acts";
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "main levels acts";
   }
   [data-style="arcade"] #cat-list .cat-side {
     grid-area: side;
     flex-direction: row;
     align-items: center;
-    gap: var(--sp-2);
+    align-self: stretch;
+    gap: 10px;
   }
-  /* 42×42 square jacket: the banner cropped, else the default disc art. */
-  [data-style="arcade"] #cat-list .cat-banner,
-  [data-style="arcade"] #cat-list .cat-side:not(:has(.cat-banner))::after {
+  /* Interactive left-edge selection rail (label wrapping the hidden native
+     checkbox): a slim grip that widens on hover/focus, in selection mode,
+     and locks into a bold solid accent bar when the song is checked. */
+  [data-style="arcade"] #cat-list .cat-sel-rail:not([hidden]) {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    align-self: stretch;
+    flex: none;
+    width: 10px;
+    margin: 0;
+    background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+    border-left: 2px solid color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+    border-right: 1px solid var(--border);
+    cursor: pointer;
+    transition: width 160ms var(--ease-out), background-color var(--dur-1), border-color var(--dur-1);
+  }
+  [data-style="arcade"] #cat-list .cat-sel-rail > .cat-sel-input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    margin: 0;
+    cursor: pointer;
+  }
+  [data-style="arcade"] #cat-list .cat-sel-rail > .cat-sel-grip {
+    display: block;
+    width: 2px;
+    height: 14px;
+    border-radius: 1px;
+    background: repeating-linear-gradient(to bottom, currentColor 0 2px, transparent 2px 5px);
+    color: color-mix(in srgb, var(--accent) 72%, var(--text-3));
+    opacity: 0.85;
+    transition: opacity 120ms;
+  }
+  [data-style="arcade"] #cat-list .cat-sel-rail > .cat-sel-check {
+    position: absolute;
+    display: block;
+    width: 13px;
+    height: 13px;
+    stroke-width: 2.5;
+    color: var(--accent);
+    opacity: 0;
+    transform: scale(0.75);
+    pointer-events: none;
+    transition: opacity 140ms, transform 140ms;
+  }
+  @media (hover: hover) {
+    [data-style="arcade"] #cat-list .cat-sel-rail:is(:hover, :focus-within) {
+      width: 26px;
+      background: color-mix(in srgb, var(--accent) 20%, var(--surface-2));
+      border-left-color: var(--accent);
+    }
+    [data-style="arcade"] #cat-list .cat-sel-rail:is(:hover, :focus-within) .cat-sel-grip { opacity: 0; }
+    [data-style="arcade"] #cat-list .cat-sel-rail:is(:hover, :focus-within) .cat-sel-check { opacity: 0.9; transform: scale(1); }
+  }
+  [data-style="arcade"] #cat-list .cat-sel-rail:has(:focus-visible) {
+    outline: var(--focus-w) solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+  /* Selection mode (Select toggle, long-press, or any checked song). */
+  [data-style="arcade"] #screen-catalog.is-selecting #cat-list .cat-sel-rail:not([hidden]) {
+    width: 28px;
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
+  }
+  [data-style="arcade"] #screen-catalog.is-selecting #cat-list .cat-sel-rail .cat-sel-grip { opacity: 0; }
+  [data-style="arcade"] #screen-catalog.is-selecting #cat-list .cat-card:not(.selected) .cat-sel-rail .cat-sel-check {
+    opacity: 0.35;
+    transform: scale(0.92);
+  }
+  /* Checked: the rail IS the bold left bar. */
+  [data-style="arcade"] #screen-catalog #cat-list .cat-card.selected .cat-sel-rail:not([hidden]) {
+    width: 26px;
+    background: var(--accent);
+    border-left-color: var(--accent);
+    border-right-color: transparent;
+  }
+  [data-style="arcade"] #screen-catalog.is-selecting #cat-list .cat-card.selected .cat-sel-rail:not([hidden]) {
+    width: 28px;
+    background: var(--accent);
+    border-left-color: var(--accent);
+    border-right-color: transparent;
+  }
+  [data-style="arcade"] #cat-list .cat-card.selected .cat-sel-grip { opacity: 0; }
+  [data-style="arcade"] #screen-catalog #cat-list .cat-card.selected .cat-sel-check {
+    opacity: 1;
+    transform: scale(1);
+    color: #ffffff;
+  }
+  [data-style="arcade"]:is([data-mode="dark"], :not([data-mode])) #screen-catalog #cat-list .cat-card.selected .cat-sel-check { color: #0c0f16; }
+  @media (prefers-reduced-motion: reduce) {
+    [data-style="arcade"] #cat-list :is(.cat-sel-rail, .cat-sel-grip, .cat-sel-check) { transition: none; }
+  }
+  /* Select / Done mode toggle in the batch bar. */
+  [data-style="arcade"] #cat-sel-mode { display: inline-flex; }
+  [data-style="arcade"] #cat-sel-mode[hidden] { display: none; }
+  [data-style="arcade"] #cat-sel-mode[aria-pressed="true"] {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
+  }
+  /* 42×42 square jacket: the banner cropped, else the default jacket. */
+  [data-style="arcade"] #cat-list .cat-cover {
     width: 42px;
     height: 42px;
+    margin-block: 5px;
     border-radius: 2px;
+    background: var(--arc-jacket-base, #171b24);
     box-shadow: 0 0 0 1px var(--border);
   }
-  [data-style="arcade"] #cat-list .cat-banner { object-fit: cover; }
-  [data-style="arcade"] #cat-list .cat-side:not(:has(.cat-banner))::after {
-    content: "";
-    display: block;
-    background: url("../../assets/default-jacket.webp") center / cover no-repeat, var(--arc-jacket-base, #171b24);
-  }
   /* Selected bar: 50×50 jacket. */
-  [data-style="arcade"] #cat-list .cat-card.is-active .cat-banner,
-  [data-style="arcade"] #cat-list .cat-card.is-active .cat-side:not(:has(.cat-banner))::after {
+  [data-style="arcade"] #cat-list .cat-card.is-active .cat-cover {
     width: 50px;
     height: 50px;
+    margin-block: 4px;
   }
   /* Compact flat Download button. */
   [data-style="arcade"] #cat-list .cat-push :is(button, a) {
@@ -1174,16 +1434,14 @@
   }
   [data-style="arcade"] #cat-list .cat-main {
     grid-area: main;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    column-gap: var(--sp-3);
-    row-gap: 2px;
-    align-items: center;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    padding-block: 4px;
   }
-  [data-style="arcade"] #cat-list .cat-main > * { grid-column: 1; }
-  [data-style="arcade"] #cat-list .cat-main > .cat-levels {
-    grid-column: 2;
-    grid-row: 1 / span 2;
+  [data-style="arcade"] #cat-list .cat-levels {
+    grid-area: levels;
     flex-wrap: nowrap;
   }
   [data-style="arcade"] #cat-list .cat-actions {
@@ -1192,18 +1450,22 @@
     justify-content: flex-end;
   }
   [data-style="arcade"] #cat-list .cat-push { margin-left: 0; }
+  /* The card stretches so the selection rail spans the full inner height;
+     the content columns re-centre themselves. */
+  [data-style="arcade"] #cat-list :is(.cat-main, .cat-levels, .cat-actions) { align-self: center; }
   /* Selected into the showcase: protrudes 12px left, 64px tall, framed in
      the razor-sharp 2px gold (dark) / amber (light) selection cursor. */
   [data-style="arcade"] #cat-list .cat-card.is-active {
     z-index: 1;
     min-height: 64px;
     margin-left: -12px;
-    padding: 4px 13px 4px 4px;
+    padding: 0 13px 0 0;
     border: 2px solid var(--accent);
     background: var(--surface-2);
     box-shadow: none;
     transform: none;
   }
+  [data-style="arcade"] #cat-list .cat-card.is-active:has(.cat-sel-rail[hidden]) { padding-left: 9px; }
   [data-style="arcade"][data-has-menu-skin="true"] #cat-list .cat-card.is-active {
     background:
       linear-gradient(90deg, rgba(20, 24, 34, 0.76) 0%, rgba(20, 24, 34, 0.58) 60%, rgba(20, 24, 34, 0.44) 100%),
@@ -1215,6 +1477,13 @@
       linear-gradient(90deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.86) 62%, rgba(255, 255, 255, 0.76) 100%),
       var(--skin-bar-selected, none) right center / cover no-repeat,
       var(--surface-2);
+  }
+  /* Focused AND checked: keep the gold frame plus the checked wash (the
+     solid .cat-sel-rail is the bold left bar). */
+  [data-style="arcade"] #cat-list .cat-card.is-active.selected,
+  [data-style="arcade"][data-has-menu-skin="true"] #cat-list .cat-card.is-active.selected {
+    border: 2px solid var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, var(--surface-2));
   }
   [data-style="arcade"] #cat-list .cat-card.is-active::after { background: var(--accent); }
   [data-style="arcade"] #cat-list .cat-card.is-active .cat-title { font-weight: var(--fw-bold); }
@@ -1253,7 +1522,7 @@
   [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-card :is(.cat-meta, .cat-pack, .cat-charter) {
     display: none;
   }
-  [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-main > .cat-levels {
+  [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-levels {
     gap: 3px;
     flex-wrap: wrap;
     justify-content: flex-end;
@@ -1292,7 +1561,6 @@
     #cat-arcade-showcase .arc-title { font-size: var(--fs-lg); -webkit-line-clamp: 2; }
     #cat-arcade-showcase :is(.arc-meta, .arc-tile-name) { display: none; }
     #cat-arcade-showcase .cat-levels .cat-lv { min-height: 36px; font-size: var(--fs-sm); }
-    #cat-arcade-showcase :is(.arcade-cat-preview, .arcade-cat-download) { min-height: 44px; font-size: var(--fs-md); letter-spacing: 0.12em; }
     #cat-arcade-showcase .arcade-cat-status .arcade-pills { display: none; }
     [data-style="arcade"] #screen-catalog:not(.view-packs) #cat-arcade-showcase:not([hidden]) {
       border: 1px solid var(--border);
@@ -1301,10 +1569,10 @@
       -webkit-backdrop-filter: var(--arc-blur);
       backdrop-filter: var(--arc-blur);
     }
-    [data-style="arcade"] #cat-list .cat-card { gap: var(--sp-2); padding-inline: 5px var(--sp-2); }
+    [data-style="arcade"] #cat-list .cat-card { gap: var(--sp-2); padding: 0 var(--sp-2) 0 0; }
+    [data-style="arcade"] #cat-list .cat-card:has(.cat-sel-rail[hidden]) { padding-left: 5px; }
     [data-style="arcade"] #cat-list .cat-card.is-active { margin-left: 0; }
-    [data-style="arcade"] #cat-list .cat-card.is-active .cat-banner,
-    [data-style="arcade"] #cat-list .cat-card.is-active .cat-side:not(:has(.cat-banner))::after { width: 48px; height: 48px; }
+    [data-style="arcade"] #cat-list .cat-card.is-active .cat-cover { width: 48px; height: 48px; }
   }
   @media (max-width: 819px) and (max-height: 520px) {
     #cat-arcade-showcase .arc-jacket-wrap { display: none; }
@@ -1314,13 +1582,15 @@
   @media (max-width: 640px) {
     [data-style="arcade"] #cat-list .cat-card {
       grid-template-columns: auto minmax(0, 1fr);
-      grid-template-areas: "side main" "acts acts";
+      grid-template-areas: "side main" "levels acts";
+      grid-template-rows: auto auto;
     }
     [data-style="arcade"] #cat-list .cat-card.no-side {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-areas: "main" "acts";
+      grid-template-areas: "main" "levels" "acts";
     }
     [data-style="arcade"] #cat-list .cat-actions { flex-wrap: wrap; justify-content: flex-start; }
+    [data-style="arcade"] #cat-list :is(.cat-levels, .cat-actions) { padding-bottom: 6px; }
   }
 
   /* ---- Tablet / small laptop: preview dock rides above the queue ------ */

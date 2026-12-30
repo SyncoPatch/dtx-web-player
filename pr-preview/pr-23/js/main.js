@@ -330,6 +330,7 @@ function setAppearance({ aesthetic = settings.aesthetic, mode = settings.mode } 
       if (settings.aesthetic === 'arcade' && (settings.skinId || null) !== loadedSkinId) applySkin();
       else applySkinMenuVars();
       if (catalogVisible()) paintCatalogArcadeShowcase();
+      paintCatBatch(); // Arcade swaps Select visible for the Select-mode toggle
     }
     if (!$('chart-view-panel').hidden && viewerDtx) {
       import('./chartview.js')
@@ -4916,7 +4917,8 @@ let catFiltered = [];
 let catFilteredDl = 0;         // direct, not installed, not queued among catFiltered
 let catShown = CAT_PAGE;
 const catSel = new Set();      // selected uids
-const catCards = new Map();    // uid -> { entry, li, cb, acts, prog, sig } of rendered cards
+const catCards = new Map();    // uid -> { entry, li, cb, rail, acts, prog, sig } of rendered cards
+let catSelMode = false;        // Arcade explicit batch-selection mode (Select / Done)
 let catPacks = new Map();      // buildPacks(catEntries): multi-song packs by packKeyOf() id
 let catPackFilter = null;      // a pack id: list only that pack (session only)
 let catGroups = [];            // groupCatalogEntries(catFiltered) while grouped
@@ -5102,6 +5104,9 @@ function fmtAgo(t) {
   return `${Math.floor(s / 86400)} d ago`;
 }
 
+let catWasSyncing = false;
+let catStatusFlashTimer = 0;
+
 function paintCatStatus() {
   const active = catActive();
   const loading = active.filter((s) => catLoading.has(s.id));
@@ -5115,6 +5120,25 @@ function paintCatStatus() {
   st.textContent = bits.join(' · ');
   st.title = failed.map((s) => `${s.name}: ${catData.get(s.id).error}`).join('\n');
   $('cat-refresh').disabled = loading.length > 0;
+  // Floating popover under Refresh: visible while syncing, then flashes the
+  // fresh result briefly before fading (hover/focus also reveal it).
+  const wrap = $('cat-refresh-wrap');
+  const syncing = loading.length > 0;
+  wrap.classList.toggle('is-syncing', syncing);
+  wrap.classList.toggle('has-error', failed.length > 0);
+  if (syncing && catStatusFlashTimer) {
+    clearTimeout(catStatusFlashTimer);
+    catStatusFlashTimer = 0;
+    wrap.classList.remove('is-status-flash');
+  } else if (catWasSyncing && !syncing) {
+    clearTimeout(catStatusFlashTimer);
+    wrap.classList.add('is-status-flash');
+    catStatusFlashTimer = setTimeout(() => {
+      catStatusFlashTimer = 0;
+      wrap.classList.remove('is-status-flash');
+    }, 2600);
+  }
+  catWasSyncing = syncing;
 }
 
 function catOpts() {
@@ -5384,6 +5408,7 @@ function paintCatViewTabs() {
 function setCatView(view) {
   catView = view === 'packs' ? 'packs' : 'songs';
   const packs = catView === 'packs';
+  if (packs && catSelMode) { catSelMode = false; paintCatBatch(); }
   $('screen-catalog').classList.toggle('view-packs', packs);
   $('cat-packs-bar').hidden = !packs;
   $('cat-packs-list').hidden = !packs;
@@ -5518,6 +5543,15 @@ function recountCatFiltered() {
 
 function paintCatBatch() {
   const n = catSel.size;
+  const arcade = settings.aesthetic === 'arcade';
+  const selecting = catSelMode || n > 0;
+  $('screen-catalog').classList.toggle('is-selecting', selecting);
+  const modeBtn = $('cat-sel-mode');
+  // With a selection, Clear exits selection, so the bar stays single-line.
+  modeBtn.hidden = n > 0;
+  modeBtn.textContent = catSelMode ? 'Done' : 'Select';
+  modeBtn.setAttribute('aria-pressed', String(catSelMode));
+  $('cat-sel-vis').hidden = arcade && !catSelMode && n === 0;
   const clr = $('cat-sel-clear');
   const dlSel = $('cat-dl-sel');
   clr.hidden = !n;
@@ -5525,8 +5559,21 @@ function paintCatBatch() {
   dlSel.hidden = !n;
   dlSel.disabled = !n;
   dlSel.textContent = n ? `Download selected (${n})` : 'Download selected';
+  $('cat-dl-filtered').hidden = n > 0 || (arcade && catSelMode);
   $('cat-dl-filtered').disabled = !catFilteredDl;
   $('cat-dl-filtered').textContent = catFilteredDl ? `Download filtered (${catFilteredDl})` : 'Download filtered';
+}
+
+// Toggles one card's batch selection (Arcade long-press / Cmd/Ctrl+click).
+function toggleCatSelection(uid) {
+  const c = catCards.get(uid);
+  if (!c || c.cb.hidden) return false;
+  const on = !catSel.has(uid);
+  if (on) catSel.add(uid); else catSel.delete(uid);
+  c.cb.checked = on;
+  c.li.classList.toggle('selected', on);
+  paintCatBatch();
+  return true;
 }
 
 // http(s) or same-origin relative links only (sheets and JSON are untrusted).
@@ -5551,6 +5598,19 @@ function linkBtn(text, href, title) {
   return a;
 }
 
+// Compact icon-only YouTube link; a CSS data-tip tooltip (no native title).
+function ytIconBtn(id) {
+  const a = document.createElement('a');
+  a.className = 'btn btn-icon btn-sm cat-yt-btn';
+  a.href = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.setAttribute('aria-label', 'Watch on YouTube');
+  a.dataset.tip = 'Watch on YouTube';
+  a.append(icon('youtube'));
+  return a;
+}
+
 function smallBtn(text, onclick, { title = '', cls = '' } = {}) {
   const b = document.createElement('button');
   b.className = `btn small ${cls}`.trim();
@@ -5561,6 +5621,8 @@ function smallBtn(text, onclick, { title = '', cls = '' } = {}) {
 }
 
 const LEVEL_CHIPS = [['bsc', 'BSC'], ['adv', 'ADV'], ['ext', 'EXT'], ['mas', 'MAS'], ['real', 'REAL'], ['lv', 'LV']];
+const LEVEL_NAMES = { bsc: 'Basic', adv: 'Advanced', ext: 'Extreme', mas: 'Master', real: 'Real', lv: 'Level' };
+const CAT_DEFAULT_JACKET = 'assets/default-jacket.webp';
 
 function safeCatCard(e) {
   try {
@@ -5597,39 +5659,92 @@ function catCard(e) {
   // Click anywhere on the card (outside buttons/links/checkboxes or a text
   // drag) to immediately toggle its audio preview; Arcade also focuses the
   // card in the left showcase monitor.
+  // Arcade: touch long-press or Cmd/Ctrl+click toggles batch selection.
+  const INTERACTIVE = 'button, a, input, label, select, textarea';
+  let lpTimer = 0, lpX = 0, lpY = 0, suppressClick = false;
+  const cancelLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = 0; } };
+  li.addEventListener('pointerdown', (ev) => {
+    if (settings.aesthetic !== 'arcade' || ev.pointerType === 'mouse' || ev.target.closest(INTERACTIVE) || cb.hidden) return;
+    cancelLp();
+    lpX = ev.clientX;
+    lpY = ev.clientY;
+    lpTimer = setTimeout(() => {
+      lpTimer = 0;
+      suppressClick = true;
+      catSelMode = true;
+      toggleCatSelection(e.uid);
+      navigator.vibrate?.(12);
+    }, 420);
+  });
+  li.addEventListener('pointermove', (ev) => {
+    if (lpTimer && Math.hypot(ev.clientX - lpX, ev.clientY - lpY) > 10) cancelLp();
+  });
+  li.addEventListener('pointerup', cancelLp);
+  li.addEventListener('pointercancel', cancelLp);
   li.addEventListener('click', (ev) => {
+    if (suppressClick) { suppressClick = false; ev.preventDefault(); return; }
     if (catView === 'packs') return;
-    if (ev.target.closest('button, a, input, label, select, textarea')) return;
+    if (settings.aesthetic === 'arcade' && (ev.metaKey || ev.ctrlKey) && !ev.target.closest(INTERACTIVE) && !cb.hidden) {
+      ev.preventDefault();
+      toggleCatSelection(e.uid);
+      return;
+    }
+    if (ev.target.closest(INTERACTIVE)) return;
     if (window.getSelection?.().toString()) return;
     if (settings.aesthetic === 'arcade') selectCatEntry(e.uid);
     toggleCatPreview(e);
   });
   const side = document.createElement('div');
   side.className = 'cat-side';
+  // Semantic selection rail: a label around the native checkbox. Modern/Studio
+  // render the plain checkbox; Arcade turns the label into a left-edge rail.
+  const rail = document.createElement('label');
+  rail.className = 'cat-sel-rail';
+  rail.title = 'Select for batch download';
   const cb = document.createElement('input');
   cb.type = 'checkbox';
-  cb.title = 'Select for batch download';
+  cb.className = 'cat-sel-input';
   cb.setAttribute('aria-label', `Select ${e.title}`);
   cb.onchange = () => {
     if (cb.checked) catSel.add(e.uid); else catSel.delete(e.uid);
     li.classList.toggle('selected', cb.checked);
     paintCatBatch();
   };
-  side.append(cb);
+  const grip = document.createElement('span');
+  grip.className = 'cat-sel-grip';
+  grip.setAttribute('aria-hidden', 'true');
+  rail.append(cb, grip, icon('check', 'icon cat-sel-check'));
+  side.append(rail);
+  // Always-present cover: the banner, else (or on load failure) the default
+  // jacket; .cat-cover-fx overlays ▶ on hover and an equalizer while previewing.
+  const cover = document.createElement('div');
+  cover.className = 'cat-cover';
+  const img = document.createElement('img');
+  img.className = 'cat-banner';
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.alt = '';
   const banner = safeUrl(e.bannerUrl);
   if (banner) {
-    const img = document.createElement('img');
-    img.className = 'cat-banner';
-    img.loading = 'lazy';
-    img.decoding = 'async';
-    img.alt = '';
     img.onerror = () => {
-      img.remove();
-      li.classList.toggle('no-side', cb.hidden);
+      img.onerror = null;
+      img.classList.add('is-default');
+      img.src = CAT_DEFAULT_JACKET;
     };
     img.src = banner;
-    side.append(img);
+  } else {
+    img.classList.add('is-default');
+    img.src = CAT_DEFAULT_JACKET;
   }
+  const fx = document.createElement('span');
+  fx.className = 'cat-cover-fx';
+  fx.setAttribute('aria-hidden', 'true');
+  const eq = document.createElement('span');
+  eq.className = 'cat-eq';
+  eq.append(document.createElement('i'), document.createElement('i'), document.createElement('i'));
+  fx.append(icon('play', 'icon cat-fx-play'), eq);
+  cover.append(img, fx);
+  side.append(cover);
 
   const main = document.createElement('div');
   main.className = 'cat-main';
@@ -5688,23 +5803,34 @@ function catCard(e) {
     meta.title = metaText;
     main.append(meta);
   }
+  const foot = document.createElement('div');
+  foot.className = 'cat-foot';
   const chips = LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null);
   if (chips.length) {
     const lv = document.createElement('div');
     lv.className = 'cat-levels';
     for (const [k, label] of chips) {
+      const val = normLevel(Number(e.levels[k])).toFixed(2);
       const chip = document.createElement('span');
       chip.className = `cat-lv ${k}`;
-      chip.textContent = `${label} ${normLevel(Number(e.levels[k])).toFixed(2)}`;
+      chip.title = `${LEVEL_NAMES[k] || label} ${val}`;
+      const tier = document.createElement('span');
+      tier.className = 'cat-lv-tier';
+      tier.textContent = `${label} `;
+      const num = document.createElement('span');
+      num.className = 'cat-lv-num';
+      num.textContent = val;
+      chip.append(tier, num);
       lv.append(chip);
     }
-    main.append(lv);
+    foot.append(lv);
   }
 
   const acts = document.createElement('div');
   acts.className = 'cat-actions';
-  li.append(side, main, acts);
-  const card = { entry: e, li, cb, acts, prog: null, sig: null };
+  foot.append(acts);
+  li.append(side, main, foot);
+  const card = { entry: e, li, cb, rail, acts, prog: null, sig: null };
   catCards.set(e.uid, card);
   paintCardActs(card);
   return li;
@@ -5735,17 +5861,20 @@ function paintCardActs(c) {
   c.sig = sig;
   const selectable = e.direct && !!e.downloadUrl && !inLib && !archBusy && st !== 'queued' && st !== 'running';
   c.cb.hidden = !selectable;
+  c.rail.hidden = !selectable;
   if (!selectable) catSel.delete(e.uid);
   c.cb.checked = catSel.has(e.uid);
   c.li.classList.toggle('selected', c.cb.checked);
   c.li.classList.toggle('is-previewing', previewUid === e.uid);
   c.li.classList.toggle('installed', inLib);
-  c.li.classList.toggle('no-side', c.cb.hidden && !c.li.querySelector('.cat-banner'));
+  c.li.classList.toggle('is-preview-finding', previewUid === e.uid && previewMode === 'finding');
+  c.li.classList.toggle('is-preview-failed', previewFailed.has(e.uid));
+  c.li.classList.toggle('no-side', c.cb.hidden && !c.li.querySelector('.cat-cover, .cat-banner'));
   c.prog = null;
 
   const nodes = [];
   nodes.push(previewButton(e));
-  if (e.youtube) nodes.push(linkBtn('YouTube ↗', `https://www.youtube.com/watch?v=${encodeURIComponent(e.youtube)}`, 'Watch on YouTube'));
+  if (e.youtube) nodes.push(ytIconBtn(e.youtube));
   const push = document.createElement('span');
   push.className = 'cat-push';
   if (st === 'queued' || st === 'running') {
@@ -5929,6 +6058,7 @@ function previewButton(e) {
   if (previewFailed.has(e.uid)) {
     // A disabled button shows no tooltip in some browsers: put it on a wrapper.
     const wrap = document.createElement('span');
+    wrap.className = 'cat-preview-btn';
     wrap.title = 'No playable preview: no audio clip, YouTube video or iTunes match';
     const b = smallBtn('No preview found', null);
     b.disabled = true;
@@ -5936,12 +6066,12 @@ function previewButton(e) {
     return wrap;
   }
   if (previewUid === e.uid && previewMode === 'finding') {
-    const b = smallBtn('Finding…', null, { title: 'Looking for an iTunes preview' });
+    const b = smallBtn('Finding…', null, { title: 'Looking for an iTunes preview', cls: 'cat-preview-btn' });
     b.disabled = true;
     return b;
   }
   const on = previewUid === e.uid;
-  return smallBtn(on ? 'Preview ⏹' : 'Preview ▶', () => (on ? stopPreview() : startPreview(e)), { title: on ? 'Stop the preview' : 'Play a preview' });
+  return smallBtn(on ? 'Preview ⏹' : 'Preview ▶', () => (on ? stopPreview() : startPreview(e)), { title: on ? 'Stop the preview' : 'Play a preview', cls: 'cat-preview-btn' });
 }
 
 function directPreviewUrl(e) {
@@ -6527,6 +6657,7 @@ async function openCatalog() {
 
 function closeCatalog() {
   stopPreview();
+  if (catSelMode) { catSelMode = false; paintCatBatch(); }
   if ($('catalog-sources-dialog').open) $('catalog-sources-dialog').close();
   showScreen('library');
 }
@@ -6625,14 +6756,20 @@ $('cat-sel-vis').onclick = () => {
   }
   paintCatBatch();
 };
+$('cat-sel-mode').onclick = () => {
+  catSelMode = !catSelMode;
+  paintCatBatch();
+};
 $('cat-sel-clear').onclick = () => {
   catSel.clear();
+  catSelMode = false;
   for (const c of catCards.values()) { c.cb.checked = false; c.li.classList.remove('selected'); }
   paintCatBatch();
 };
 $('cat-dl-sel').onclick = () => {
   enqueueCatalog([...catSel].map((uid) => catByUid.get(uid)).filter(Boolean));
   catSel.clear();
+  catSelMode = false;
   for (const c of catCards.values()) { c.cb.checked = false; c.li.classList.remove('selected'); }
   paintCatBatch();
 };

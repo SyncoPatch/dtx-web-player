@@ -329,8 +329,9 @@
     margin: 0;
     accent-color: var(--accent);
   }
-  /* Refined architectural checkbox for catalog card multi-select. */
-  .cat-side input[type="checkbox"] {
+  /* Refined architectural checkbox for catalog card multi-select (Modern &
+     Studio). Arcade hides the native box inside its .cat-sel-rail instead. */
+  :root:not([data-style="arcade"]) .cat-side input[type="checkbox"] {
     appearance: none;
     -webkit-appearance: none;
     flex: none;
@@ -342,26 +343,17 @@
     cursor: pointer;
     transition: border-color var(--dur-1), background-color var(--dur-1), box-shadow var(--dur-1), opacity var(--dur-1);
   }
-  .cat-side input[type="checkbox"]:hover {
+  :root:not([data-style="arcade"]) .cat-side input[type="checkbox"]:hover {
     border-color: var(--accent);
   }
-  .cat-side input[type="checkbox"]:checked {
+  :root:not([data-style="arcade"]) .cat-side input[type="checkbox"]:checked {
     border-color: var(--accent);
     background: var(--accent) center / 12px 12px no-repeat
       url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.2 6.2 4.8 8.8 9.8 3.4' stroke='%23ffffff' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   }
-  .cat-side input[type="checkbox"]:focus-visible {
+  :root:not([data-style="arcade"]) .cat-side input[type="checkbox"]:focus-visible {
     outline: var(--focus-w) solid var(--focus-ring);
     outline-offset: 2px;
-  }
-  [data-style="arcade"] .cat-side input[type="checkbox"] {
-    width: 16px;
-    height: 16px;
-    border-radius: 2px;
-    background-color: color-mix(in srgb, var(--surface-2) 70%, transparent);
-  }
-  [data-style="arcade"]:is([data-mode="dark"], :not([data-mode])) .cat-side input[type="checkbox"]:checked {
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.2 6.2 4.8 8.8 9.8 3.4' stroke='%230c0f16' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   }
   .switch {
     appearance: none;

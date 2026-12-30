@@ -891,6 +891,51 @@
       opacity: 0;
     }
   }
+  /* Preview equalizer over the jacket (Modern grid/list · Arcade wheel),
+     revealed by .is-previewing — matches catalog's .cat-cover-fx/.cat-eq. */
+  .art-preview-fx {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: inherit;
+    background: rgba(10, 12, 18, 0.56);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--dur-1);
+  }
+  .art-eq {
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 22px;
+  }
+  .art-eq > i {
+    display: block;
+    width: 3.5px;
+    height: 100%;
+    border-radius: 1.5px;
+    background: var(--accent);
+    transform-origin: bottom;
+    animation: lib-eq-bar 0.9s ease-in-out infinite;
+  }
+  .art-eq > i:nth-child(2) { background: #fff; animation-delay: -0.3s; }
+  .art-eq > i:nth-child(3) { animation-delay: -0.6s; }
+  :is(.song-grid[data-view="list"], .arcade-row) .art-eq { gap: 2px; height: 16px; }
+  :is(.song-grid[data-view="list"], .arcade-row) .art-eq > i { width: 3px; }
+  @keyframes lib-eq-bar {
+    0%, 100% { transform: scaleY(0.3); }
+    50% { transform: scaleY(1); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .art-eq > i { animation: none; transform: scaleY(0.7); }
+  }
+  :is(.song-card, .arcade-row).is-previewing .art-preview-fx { opacity: 1; }
+  .song-grid[data-view="grid"] .song-card.is-previewing .art-mono-mark { opacity: 0; }
+  .arcade-row.is-previewing .arc-row-thumb { position: relative; overflow: hidden; }
+
   .art-play .icon { width: 20px; height: 20px; margin-left: 2px; }
   .song-card:hover .art-play,
   .song-card:focus-within .art-play,
