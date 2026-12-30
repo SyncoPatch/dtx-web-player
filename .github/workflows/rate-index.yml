@@ -111,7 +111,9 @@ jobs:
 
       - name: Retry after a dtx-index push race
         if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'
-        run: sleep 20
+        run: |
+          rm -f /tmp/ssh-auth.sock
+          sleep 20
 
       - name: Publish to SyncoPatch/dtx-index (retry)
         if: env.HAS_INDEX_KEY == 'true' && steps.publish_index.outcome == 'failure'

@@ -649,8 +649,18 @@ async function inspectSong(song, { gdriveKey, timeoutMs }) {
       resolved = { ...resolved, url: r.url, name: r.name || resolved.name, size: r.size || resolved.size };
     } else if (dl.host === 'gdrive') {
       if (gdriveKey) {
-        const r = await resolveGoogleDriveDownloadUrl(dl.fileId || song.url, gdriveKey, { fetchFn: makeNodeFetch(), signal });
-        resolved = { ...resolved, url: r.url, name: r.name || resolved.name, size: r.size || resolved.size };
+        try {
+          const r = await resolveGoogleDriveDownloadUrl(dl.fileId || song.url, gdriveKey, { fetchFn: makeNodeFetch(), signal });
+          resolved = { ...resolved, url: r.url, name: r.name || resolved.name, size: r.size || resolved.size };
+        } catch (err) {
+          // Browser-restricted API keys return GDRIVE_KEY_REJECTED from headless CI;
+          // fall back to direct drive.usercontent.google.com download (works without CORS in Node).
+          if (err?.code === 'GDRIVE_KEY_REJECTED' || err?.code === 'NO_GDRIVE_KEY') {
+            resolved.url = dl.url;
+          } else {
+            throw err;
+          }
+        }
       } else {
         resolved.url = dl.url;
       }
@@ -845,6 +855,7 @@ async function main() {
   console.error(`[rate] catalog=${songs.length} cached=${Object.keys(cache.entries).length} batch=${batch.length} ffmpeg=${FFMPEG_BIN || 'none'} 7z=${SEVEN_ZIP_BIN || 'none'}`);
 
   let okCount = 0, fmCount = 0, smCount = 0, noCount = 0, errCount = 0;
+  const errCounts = new Map();
 
   for (let i = 0; i < batch.length; i++) {
     const s = batch[i];
@@ -875,6 +886,7 @@ async function main() {
     } catch (err) {
       errCount++;
       const msg = String(err?.message || err).slice(0, 160);
+      errCounts.set(msg, (errCounts.get(msg) || 0) + 1);
       const perm = Boolean(err?.permanent) || /encrypted|not a zip|not a valid|no \.dtx|no playable|404|not found|-9|-16/i.test(msg);
       cache.entries[uid] = {
         ts: nowS,
@@ -887,6 +899,10 @@ async function main() {
         console.error(`  [${i + 1}/${batch.length}] ${uid} | ${s.title} — ERR(${perm ? 'perm' : 'temp'}): ${msg}`);
       }
     }
+  }
+  if (!opts.verbose && errCounts.size) {
+    const top = [...errCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+    for (const [m, n] of top) console.error(`[rate] err (${n}x): ${m}`);
   }
 
   // Build compact quality.json from all current positive cache entries.
