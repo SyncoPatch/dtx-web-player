@@ -143,10 +143,15 @@
     border: var(--border-w) solid var(--border);
     border-radius: var(--radius-lg);
     background: var(--surface-1);
+    cursor: pointer;
     contain: content;
-    transition: border-color var(--dur-1), background-color var(--dur-1);
+    transition: border-color var(--dur-1), background-color var(--dur-1), box-shadow var(--dur-1);
   }
   .cat-card:hover { border-color: var(--border-strong); }
+  .cat-card.is-previewing {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
   .cat-card.no-side { grid-template-columns: minmax(0, 1fr); }
   .cat-card.no-side .cat-side { display: none; }
   .cat-card.selected {
