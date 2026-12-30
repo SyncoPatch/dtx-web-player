@@ -125,12 +125,39 @@
     </div>
   </header>
   <section id="cat-bar">
-    <div class="lib-row">
+    <div id="cat-views" class="cat-views" role="tablist" aria-label="Catalog view">
+      <button id="cat-view-songs" class="cat-view active" type="button" role="tab" aria-selected="true" aria-controls="cat-list">Songs</button>
+      <button id="cat-view-packs" class="cat-view" type="button" role="tab" aria-selected="false" aria-controls="cat-packs-list">Packs</button>
+    </div>
+    <div id="cat-packs-bar" class="lib-row cat-packs-bar" hidden>
+      <input id="catp-search" type="search" placeholder="Search packs, albums, games, or songs inside…" autocomplete="off" spellcheck="false">
+      <select id="catp-kind" title="Kind">
+        <option value="">All packs</option>
+        <option value="game">🎮 Game releases</option>
+        <option value="album">💿 Albums</option>
+        <option value="pack">📦 Packed ZIPs</option>
+        <option value="folder">📁 Folders</option>
+      </select>
+      <label>Sort <select id="catp-sort">
+        <option value="songs">Most songs</option>
+        <option value="name">Name</option>
+        <option value="charter">Charter</option>
+        <option value="size">Size</option>
+      </select></label>
+      <button id="catp-clear" class="btn small" type="button">Clear</button>
+      <label class="catp-dest">Import into <select id="catp-dest">
+        <option value="current">Current box</option>
+        <option value="charter">Box per charter</option>
+        <option value="source">Box per source</option>
+        <option value="pack">Box per pack / album</option>
+      </select></label>
+    </div>
+    <div class="lib-row cat-songs-only">
       <input id="cat-search" type="search" placeholder="Search title, artist, alias, album, romaji, pinyin…" autocomplete="off" spellcheck="false">
       <select id="cat-source" title="Source"><option value="">All sources</option></select>
       <select id="cat-charter" title="Charter"><option value="">All charters</option></select>
     </div>
-    <div class="lib-row lib-filters">
+    <div class="lib-row lib-filters cat-songs-only">
       <label>Level <input id="cat-lvl-min" type="number" min="0" max="10" step="0.1" inputmode="decimal" placeholder="min"></label>
       <span class="lib-dash">–</span>
       <input id="cat-lvl-max" type="number" min="0" max="10" step="0.1" inputmode="decimal" placeholder="max" aria-label="Maximum level">
@@ -167,13 +194,13 @@
       </select></label>
       <button id="cat-clear" class="btn small">Clear</button>
     </div>
-    <div id="cat-pack-banner" class="lib-row cat-pack-banner" hidden>
+    <div id="cat-pack-banner" class="lib-row cat-pack-banner cat-songs-only" hidden>
       <span id="cat-pack-label" class="cat-pack-label"></span>
       <span id="cat-pack-meta" class="cat-pack-meta"></span>
       <button id="cat-pack-dl" class="btn small primary" type="button">⬇ Download pack</button>
       <button id="cat-pack-clear" class="btn small" type="button" title="Show all songs again">✕ Clear pack filter</button>
     </div>
-    <div class="lib-row cat-batch">
+    <div class="lib-row cat-batch cat-songs-only">
       <button id="cat-sel-vis" class="btn small">Select visible</button>
       <button id="cat-sel-clear" class="btn small" disabled>Clear selection</button>
       <button id="cat-dl-sel" class="btn small primary" disabled>Download selected</button>
@@ -186,7 +213,8 @@
       </select></label>
     </div>
   </section>
-  <ul id="cat-list"></ul>
+  <ul id="cat-list" class="cat-songs-only"></ul>
+  <ul id="cat-packs-list" hidden aria-label="Packs"></ul>
   <div id="cat-yt-dock" hidden>
     <div class="cat-yt-panel" role="region" aria-label="YouTube preview">
       <div class="cat-yt-head">

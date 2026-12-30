@@ -1148,7 +1148,7 @@ export function distinctCharters(entries) {
 
 // Title key: width/kana/case folded, chart difficulty suffix dropped
 // ("Song (EXTREME)"), spaces and punctuation removed.
-function songKey(s) {
+export function songKey(s) {
   return normalizeForSearch(String(s || '')
     .replace(/\s*[([（【][^)\]）】]*\b(?:bsc|basic|adv|advanced|ext|extreme|mas|master|real|novice)\b[^)\]）】]*[)\]）】]\s*$/i, ''))
     .replace(/[\s\p{P}\p{S}]+/gu, '');
@@ -1223,20 +1223,45 @@ export function packKeyOf(entry) {
 
 const shared = (cur, v) => (cur === undefined ? v || '' : cur === (v || '') ? cur : '');
 
+export const archiveKey = (e) => linkKey(e?.downloadUrl || e?.url);
+
+// One entry per archive, first wins, order kept: several songs packed in one ZIP download once.
+export function dedupeDownloadList(entries) {
+  const seen = new Set();
+  const out = [];
+  for (const e of entries || []) {
+    const k = archiveKey(e);
+    if (k) {
+      if (seen.has(k)) continue;
+      seen.add(k);
+    }
+    out.push(e);
+  }
+  return out;
+}
+
 // Multi-song packs: Map<id, { id, label, kind, sourceId, charter, entries, totalCount,
-// directCount, totalBytes }> (sourceId / charter: '' when the pack spans several). One pass.
+// directCount, totalBytes, archiveCount, sharedArchive, sampleTitles }> (sourceId / charter: ''
+// when the pack spans several). One pass. totalBytes counts each archive once; archiveCount is
+// the distinct direct-download archives (sharedArchive: the whole pack is one ZIP).
 // An album-only pack (no explicit pack) needs 2 different songs: two charters' charts of one
 // single are versions, not an album.
 export function buildPacks(entries) {
   const all = new Map();
   const songs = new Map(); // album pack id -> Set of song keys
+  const extra = new Map(); // pack id -> { sized: Set, archives: Set, titles: Set }
   for (const e of entries || []) {
     const k = packKeyOf(e);
     if (!k) continue;
     let p = all.get(k.id);
+    let x = extra.get(k.id);
     if (!p) {
-      p = { ...k, sourceId: undefined, charter: undefined, entries: [], totalCount: 0, directCount: 0, totalBytes: 0 };
+      p = {
+        ...k, sourceId: undefined, charter: undefined, entries: [], totalCount: 0, directCount: 0, totalBytes: 0,
+        archiveCount: 0, sharedArchive: false, sampleTitles: [],
+      };
       all.set(k.id, p);
+      extra.set(k.id, (x = { sized: new Set(), archives: new Set(), titles: new Set() }));
     }
     if (k.id.startsWith('a:')) {
       if (!songs.has(k.id)) songs.set(k.id, new Set());
@@ -1244,14 +1269,65 @@ export function buildPacks(entries) {
     }
     p.entries.push(e);
     p.totalCount++;
-    if (e.direct && e.downloadUrl) p.directCount++;
-    if (e.size > 0) p.totalBytes += e.size;
+    const ak = archiveKey(e);
+    if (e.direct && e.downloadUrl) {
+      p.directCount++;
+      if (ak) x.archives.add(ak);
+    }
+    if (e.size > 0 && !(ak && x.sized.has(ak))) {
+      if (ak) x.sized.add(ak);
+      p.totalBytes += e.size;
+    }
+    const title = String(e.title || '').trim();
+    if (title && p.sampleTitles.length < 3) {
+      const tk = songKey(title) || title;
+      if (!x.titles.has(tk)) { x.titles.add(tk); p.sampleTitles.push(title); }
+    }
     p.sourceId = shared(p.sourceId, e.sourceId);
     p.charter = shared(p.charter, e.charter);
   }
   const out = new Map();
-  for (const [id, p] of all) if (p.totalCount >= 2 && (!songs.has(id) || songs.get(id).size >= 2)) out.set(id, p);
+  for (const [id, p] of all) {
+    if (p.totalCount < 2 || (songs.has(id) && songs.get(id).size < 2)) continue;
+    p.archiveCount = extra.get(id).archives.size;
+    p.sharedArchive = p.totalCount >= 2 && p.archiveCount === 1;
+    out.set(id, p);
+  }
   return out;
+}
+
+export const PACK_SORTS = ['songs', 'name', 'charter', 'size'];
+const byLabel = (a, b) => coll.compare(a.label, b.label);
+const PACK_SORTERS = {
+  songs: (a, b) => b.totalCount - a.totalCount || byLabel(a, b),
+  name: byLabel,
+  charter: (a, b) => (!a.charter - !b.charter) || coll.compare(a.charter || '', b.charter || '') || byLabel(a, b),
+  size: (a, b) => (!(a.totalBytes > 0) - !(b.totalBytes > 0)) || (b.totalBytes || 0) - (a.totalBytes || 0) || byLabel(a, b),
+};
+
+// Packs (from buildPacks) for the pack browser: filtered by kind and query (pack label,
+// charter, or any song's title / artist), with live library status, sorted.
+// -> [{ ...pack, installedCount, remainingCount, remainingArchives, remainingEntries }]
+export function filterPacks(packs, { query = '', kind = '', sort = 'songs', matcher = null } = {}) {
+  const list = packs instanceof Map ? [...packs.values()] : [...(packs || [])];
+  const q = normalizeForSearch(String(query || '')).trim();
+  const has = (s) => Boolean(s) && normalizeForSearch(String(s)).includes(q);
+  const out = [];
+  for (const p of list) {
+    if (kind && p.kind !== kind) continue;
+    if (q && !has(p.label) && !has(p.charter) && !p.entries.some((e) => has(e.title) || has(e.artist))) continue;
+    let installedCount = 0;
+    const remainingEntries = [];
+    for (const e of p.entries) {
+      if (matcher && isEntryInstalled(e, matcher)) installedCount++;
+      else if (e.direct && e.downloadUrl) remainingEntries.push(e);
+    }
+    out.push({
+      ...p, installedCount, remainingCount: remainingEntries.length,
+      remainingArchives: dedupeDownloadList(remainingEntries).length, remainingEntries,
+    });
+  }
+  return out.sort(PACK_SORTERS[sort] || PACK_SORTERS.songs);
 }
 
 // ---- sorting ----
@@ -1621,11 +1697,17 @@ export function createDownloadQueue({ runItem, isInstalled = null, onChange = nu
     notify();
   }
 
+  async function runNext(it) {
+    // An earlier item (a packed ZIP holding several songs) may have imported this one already.
+    if (isInstalled?.(it.entry)) { it.status = 'skipped'; running = null; notify(); return; }
+    await runOne(it);
+  }
+
   async function pump() {
     if (pumping) return;
     pumping = true;
     try {
-      for (let it; (it = items.find((i) => i.status === 'queued'));) await runOne(it);
+      for (let it; (it = items.find((i) => i.status === 'queued'));) await runNext(it);
     } finally {
       pumping = false;
       const waiters = idleWaiters;
