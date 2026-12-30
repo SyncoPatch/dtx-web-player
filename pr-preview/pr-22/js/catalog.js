@@ -1488,13 +1488,17 @@ export function groupCatalogEntries(entries, groupBy = '', matcher = null, { sor
   return out;
 }
 
-// Backfill album / artist / genre from catalog/search-index.json (keyed by entry uid).
-// Never overwrites a value the source itself listed.
+// CI indexes (search-index.json, quality.json) key community.json songs by their bare id
+// ('furukon:1AbC'); parseJsonCatalog prefixes the source id ('community:furukon:1AbC').
+const uidKeyed = (map, e) => map[e.uid] ?? map[String(e.uid || '').replace(/^community:/, '')];
+
+// Backfill album / artist / genre from catalog/search-index.json (keyed by entry uid,
+// with or without the 'community:' source prefix). Never overwrites a value the source listed.
 export function applySearchIndex(entries, searchIndex) {
   const songs = searchIndex?.songs;
   if (!songs) return entries;
   for (const e of entries || []) {
-    const si = songs[e.uid];
+    const si = uidKeyed(songs, e);
     if (!si) continue;
     if (!e.album && si.ab) e.album = String(si.ab).trim();
     if (!e.artist && si.ar) { e.artist = String(si.ar).trim(); e.artistInferred = true; }
@@ -1513,13 +1517,12 @@ export function applySearchIndex(entries, searchIndex) {
 // .dtx-harvested artist / genre / BPM / levels / noAudio. Keys are community.json uids,
 // with or without the 'community:' source prefix. Never overwrites a value the source listed.
 const QUALITY_MODES = { fm: 'full-mix', sm: 'stem', no: 'static' };
-const qualityKeyed = (map, e) => map[e.uid] ?? map[String(e.uid || '').replace(/^community:/, '')];
 
 export function applyQualityIndex(entries, qualityIndex) {
   const ratings = qualityIndex?.ratings || {};
   const meta = qualityIndex?.meta || {};
   for (const e of entries || []) {
-    const r = qualityKeyed(ratings, e);
+    const r = uidKeyed(ratings, e);
     const mode = r && QUALITY_MODES[r.m];
     if (mode) {
       const fm = mode === 'full-mix';
@@ -1534,7 +1537,7 @@ export function applyQualityIndex(entries, qualityIndex) {
         chartLevel: r.lv ?? null,
       };
     }
-    const m = qualityKeyed(meta, e);
+    const m = uidKeyed(meta, e);
     if (!m) continue;
     if (!e.artist && m.ar) { e.artist = String(m.ar).trim(); e.artistInferred = true; }
     if (!e.genre && m.gn) { e.genre = String(m.gn).trim(); e.genreInferred = true; }
