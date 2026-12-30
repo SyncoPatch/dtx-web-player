@@ -94,6 +94,7 @@ export function diffTier(label, idx = 0) {
   if (/\b(bas|bsc|basic|novice)/.test(s)) return 'bsc';
   return ['bsc', 'adv', 'ext', 'mas', 'real'][Math.max(0, Math.min(4, idx | 0))];
 }
+const TIER_ORDER = ['bsc', 'adv', 'ext', 'mas', 'real'];
 const TIER_SHORT = { bsc: 'BSC', adv: 'ADV', ext: 'EXT', mas: 'MAS', real: 'REAL' };
 const TIER_LONG = { bsc: 'BASIC', adv: 'ADVANCED', ext: 'EXTREME', mas: 'MASTER', real: 'REAL' };
 const levelNum = (l) => (l == null ? -1 : l > 10 ? l / 10 : l);
@@ -107,6 +108,53 @@ function hardestChart(song) {
   let best = list[0] || null;
   for (const d of list) if (levelNum(d.level) > levelNum(best?.level)) best = d;
   return best;
+}
+
+// GITADORA / DTXMania sticky difficulty resolver: returns { d, i, tier } for
+// the chart matching preferredTier, else the closest available tier in
+// TIER_ORDER (breaking ties toward harder), or the hardest chart if unset.
+export function chartForTier(song, preferredTier = null) {
+  const charts = tieredCharts(song);
+  if (!charts.length) return null;
+  if (!preferredTier || !TIER_ORDER.includes(preferredTier)) {
+    const top = hardestChart(song);
+    const idx = Math.max(0, (song?.dtxs || []).indexOf(top));
+    return charts[idx] || charts[0];
+  }
+  const exact = charts.find((c) => c.tier === preferredTier);
+  if (exact) return exact;
+  const want = TIER_ORDER.indexOf(preferredTier);
+  let best = charts[0];
+  let bestDist = Infinity;
+  for (const c of charts) {
+    const ci = TIER_ORDER.indexOf(c.tier);
+    const dist = Math.abs(ci - want);
+    if (dist < bestDist || (dist === bestDist && ci > TIER_ORDER.indexOf(best.tier))) {
+      best = c;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+// Updates an existing Arcade wheel row's displayed level & tier accent in place
+// when the user switches sticky difficulty tier (keeps scroll & focus intact).
+export function updateArcadeRowTier(li, song, preferredTier, fmtLevel) {
+  if (!li || !song) return;
+  const chosen = chartForTier(song, preferredTier);
+  if (!chosen) return;
+  const charts = song.dtxs || [];
+  li.dataset.tier = chosen.tier;
+  const bar = li.querySelector('.arc-row-tier-bar');
+  if (bar) bar.dataset.tier = chosen.tier;
+  const lb = li.querySelector('.arc-row-lvl');
+  if (lb) {
+    lb.dataset.tier = chosen.tier;
+    lb.replaceChildren();
+    const lvl = fmtLevel?.(chosen.d.level) || null;
+    appendSplitLevel(lb, lvl || '—');
+    lb.title = `${TIER_LONG[chosen.tier]}${charts.length > 1 ? ` · ${plural(charts.length, 'chart')}` : ''}`;
+  }
 }
 function bpmText(song) {
   const bpms = (song?.dtxs || []).map((d) => d.bpm).filter((b) => Number.isFinite(b) && b > 0);
@@ -841,8 +889,8 @@ export function renderCatalogArcadeShowcase(container, {
 
 export function renderSongItem(song, aesthetic = 'modern', {
   pathChip = false, boxPathText = '', matchHint = null, selected = false, previewing = false,
-  fmtSize, fmtLevel, songInfoText, onOpenChart, onSelectSong, onPreviewSong = null, onMenu, onOpenBox,
-  selectedChart = null, onPlaySelected = null, jacketUrl = null,
+  preferredTier = null, fmtSize, fmtLevel, songInfoText, onOpenChart, onSelectSong, onPreviewSong = null,
+  onMenu, onOpenBox, selectedChart = null, onPlaySelected = null, jacketUrl = null,
 } = {}) {
   const li = el('li');
   li.dataset.songId = song.id;
@@ -895,8 +943,9 @@ export function renderSongItem(song, aesthetic = 'modern', {
 
   if (aesthetic === 'arcade') {
     const charts = tieredCharts(song);
-    const top = hardestChart(song);
-    const topTier = top ? diffTier(chartName(top), song.dtxs.indexOf(top)) : 'bsc';
+    const chosen = chartForTier(song, preferredTier);
+    const top = chosen?.d || hardestChart(song);
+    const topTier = chosen?.tier || (top ? diffTier(chartName(top), song.dtxs.indexOf(top)) : 'bsc');
     li.className = 'arcade-row' + (selected ? ' is-selected' : '') + (previewing ? ' is-previewing' : '');
     li.dataset.tier = topTier;
     li.tabIndex = 0;

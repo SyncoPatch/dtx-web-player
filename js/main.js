@@ -42,7 +42,7 @@ import {
 } from './ui/shell.js';
 import {
   renderSidebarBoxes, renderBoxHero, renderDawTree, renderDawInspector, renderArcadeShowcase,
-  renderSongItem, diffTier, renderCatalogArcadeShowcase, artGradientFor,
+  renderSongItem, diffTier, chartForTier, updateArcadeRowTier, renderCatalogArcadeShowcase, artGradientFor,
 } from './ui/library-views.js';
 
 // GITADORA tier colors (css/tokens.css --diff-*), for the player's cabinet HUD.
@@ -1180,7 +1180,8 @@ function paintLibrary() {
 
 let libVisibleSongs = [];       // songs in the list, in display order
 let selectedLibSongId = null;   // Studio inspector / Arcade showcase song
-let selectedLibChartPath = null; // Arcade showcase difficulty (null = hardest)
+let selectedLibChartPath = null; // Arcade showcase difficulty (null = sticky tier)
+let preferredLibTier = 'mas';    // GITADORA / DTXMania sticky difficulty tier
 
 function libGoToBox(id) {
   clearSearch();
@@ -1305,6 +1306,7 @@ function libSongItem(s, { pathChip = false } = {}) {
     matchHint: hint ? matchHintBadge(hint) : null,
     selected: settings.aesthetic !== 'modern' && s.id === selectedLibSongId,
     previewing: s.id === libPreviewId,
+    preferredTier: settings.aesthetic === 'arcade' ? preferredLibTier : null,
     fmtSize, fmtLevel, songInfoText,
     onOpenChart: openChartFromLibrary,
     onSelectSong: (song) => selectLibSong(song.id),
@@ -1318,21 +1320,39 @@ function libSongItem(s, { pathChip = false } = {}) {
 
 const selectedLibSong = () => libVisibleSongs.find((s) => s.id === selectedLibSongId) || null;
 
-// The difficulty the Arcade showcase has active: the picked one, else the
-// hardest chart (same rule as js/ui/library-views.js).
+// The difficulty the Arcade showcase has active: the explicitly picked chart,
+// else the song's chart matching the sticky preferredLibTier (or closest tier).
 function selectedLibChart(song) {
   if (!song?.dtxs?.length) return null;
-  const picked = song.dtxs.find((d) => d.path === selectedLibChartPath);
+  const picked = selectedLibChartPath && song.dtxs.find((d) => d.path === selectedLibChartPath);
   if (picked) return picked;
-  const lv = (l) => (l == null ? -1 : l > 10 ? l / 10 : l);
-  return song.dtxs.reduce((best, d) => (lv(d.level) > lv(best.level) ? d : best), song.dtxs[0]);
+  return chartForTier(song, preferredLibTier)?.d || song.dtxs[0];
+}
+
+// Updates every visible Arcade wheel row's level badge when the sticky tier changes.
+function paintLibWheelTiers() {
+  if (settings.aesthetic !== 'arcade') return;
+  const byId = new Map(libVisibleSongs.map((s) => [s.id, s]));
+  for (const li of el.songList.querySelectorAll(':scope > li.arcade-row[data-song-id]')) {
+    const s = byId.get(li.dataset.songId);
+    if (s) updateArcadeRowTier(li, s, preferredLibTier, fmtLevel);
+  }
 }
 
 // Moves the selection without rebuilding the list (keeps scroll & focus).
 function selectLibSong(id, { chartPath = null, reveal = false } = {}) {
+  const prevTier = preferredLibTier;
   if (id !== selectedLibSongId) selectedLibChartPath = chartPath;
   else if (chartPath) selectedLibChartPath = chartPath;
   selectedLibSongId = id;
+  if (chartPath) {
+    const song = libVisibleSongs.find((s) => s.id === id);
+    const idx = song?.dtxs ? song.dtxs.findIndex((d) => d.path === chartPath) : -1;
+    if (idx >= 0) {
+      const d = song.dtxs[idx];
+      preferredLibTier = diffTier(d.label || d.title || '', idx);
+    }
+  }
   const mark = settings.aesthetic !== 'modern';
   for (const li of el.songList.querySelectorAll(':scope > li[data-song-id]')) {
     const on = mark && li.dataset.songId === id;
@@ -1343,6 +1363,7 @@ function selectLibSong(id, { chartPath = null, reveal = false } = {}) {
       li.focus({ preventScroll: true });
     }
   }
+  if (preferredLibTier !== prevTier) paintLibWheelTiers();
   paintLibSelection();
 }
 
@@ -5497,9 +5518,13 @@ function recountCatFiltered() {
 
 function paintCatBatch() {
   const n = catSel.size;
-  $('cat-sel-clear').disabled = !n;
-  $('cat-dl-sel').disabled = !n;
-  $('cat-dl-sel').textContent = n ? `Download selected (${n})` : 'Download selected';
+  const clr = $('cat-sel-clear');
+  const dlSel = $('cat-dl-sel');
+  clr.hidden = !n;
+  clr.disabled = !n;
+  dlSel.hidden = !n;
+  dlSel.disabled = !n;
+  dlSel.textContent = n ? `Download selected (${n})` : 'Download selected';
   $('cat-dl-filtered').disabled = !catFilteredDl;
   $('cat-dl-filtered').textContent = catFilteredDl ? `Download filtered (${catFilteredDl})` : 'Download filtered';
 }
