@@ -1387,13 +1387,36 @@ def fetch_hapadona(source, timeout, post=None):
 
 # ---- Jumprocks (Drum Game dtx-maps.json) ----
 
+_JR_TAG_TOP = (('dtx-name-real', 'real'), ('dtx-name-mst', 'mas'), ('dtx-name-ext', 'ext'))
+_JR_TIERS = ['bsc', 'adv', 'ext', 'mas', 'real']
+
+
+def parse_jumprocks_levels(diff_str, tags=''):
+    """Parse Jumprocks DifficultyString ('7.30 / 8.00', '7.10 / 8.40 / 9.20 / 9.40')."""
+    raw = str(diff_str or '')
+    vals = [n for p in raw.split('/') if (n := norm_level(p)) is not None]
+    if not vals:
+        return {}
+    vals = sorted(vals)[:5]
+    tag_str = (' '.join(tags) if isinstance(tags, list) else str(tags or '')).lower()
+    top_tier = next((t for tag, t in _JR_TAG_TOP if tag in tag_str), None)
+    if top_tier is None:
+        top_tier = 'ext' if len(vals) <= 2 else 'mas' if len(vals) <= 4 else 'real'
+    end = _JR_TIERS.index(top_tier) + 1
+    start = max(0, end - len(vals))
+    keys = _JR_TIERS[start:end]
+    if len(keys) < len(vals):
+        keys = _JR_TIERS[:len(vals)]
+    return dict(zip(keys, vals))
+
+
 def parse_jumprocks(data, source):
     out = []
     for key, m in (data.get('Maps') or {}).items():
         if not isinstance(m, dict) or not m.get('Title'):
             continue
-        n = norm_level(m.get('DifficultyString'))
         tags = m.get('Tags') or ''
+        levels = parse_jumprocks_levels(m.get('DifficultyString'), tags)
         out.append({
             'id': str(m.get('Id') or key),
             'title': m.get('Title'),
@@ -1401,7 +1424,7 @@ def parse_jumprocks(data, source):
             'charter': m.get('Mapper') or source.get('charter') or 'Jumprocks',
             'folder': m.get('RomanTitle') or '',
             'bpm': m.get('MedianBPM'),
-            'levels': {'ext': n} if n is not None else {},
+            'levels': levels,
             'addedAt': m.get('Date'),
             'bannerUrl': m.get('ImageUrl'),
             'youtube': f"https://www.youtube.com/watch?v={m['YouTubeId']}" if m.get('YouTubeId') else None,

@@ -522,6 +522,23 @@ class TestJumprocks(unittest.TestCase):
         self.assertTrue(a['url'].startswith('https://f005.backblazeb2.com/'))
         self.assertEqual((b['uid'], b['charter'], b.get('levels')), ('jumprocks:no-mapper.bjson', 'Jumprocks', None))
 
+    def test_levels(self):
+        p = sync.parse_jumprocks_levels
+        self.assertEqual(p('8.00'), {'ext': 8})
+        self.assertEqual(p(''), {})
+        self.assertEqual(p('7.30 / 8.00'), {'adv': 7.3, 'ext': 8})
+        self.assertEqual(p('7.90 / 9.10 / 9.50'), {'adv': 7.9, 'ext': 9.1, 'mas': 9.5})
+        self.assertEqual(p('7.10 / 8.40 / 9.20 / 9.40', 'nick dtx-name-real'),
+                         {'adv': 7.1, 'ext': 8.4, 'mas': 9.2, 'real': 9.4})
+        self.assertEqual(p('7.50 / 7.90', 'dtx-name-ext'), {'adv': 7.5, 'ext': 7.9})
+        self.assertEqual(p('5.00 / 6.30 / 7.70', ['dtx-name-mst']), {'adv': 5, 'ext': 6.3, 'mas': 7.7})
+
+    def test_parse_multi(self):
+        data = {'Maps': {'m.bjson': {'Title': 'M', 'DifficultyString': '7.10 / 8.40 / 9.20 / 9.40',
+                                     'Tags': 'dtx-name-real', 'DownloadUrl': 'https://x/m.zip'}}}
+        (a,) = sync.parse_jumprocks(data, src('jumprocks'))
+        self.assertEqual(a['levels'], {'adv': 7.1, 'ext': 8.4, 'mas': 9.2, 'real': 9.4})
+
 
 SID = 'u!aHR0cHM6Ly8xZHJ2Lm1zL2Yvcy9hYmM'
 
