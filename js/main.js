@@ -5620,7 +5620,7 @@ function smallBtn(text, onclick, { title = '', cls = '' } = {}) {
   return b;
 }
 
-const LEVEL_CHIPS = [['bsc', 'BSC'], ['adv', 'ADV'], ['ext', 'EXT'], ['mas', 'MAS'], ['real', 'REAL'], ['lv', 'LV']];
+const LEVEL_CHIPS = [['bsc', 'BSC'], ['adv', 'ADV'], ['ext', 'EXT'], ['mas', 'MAS'], ['real', 'DTX'], ['lv', 'LV']];
 const LEVEL_NAMES = { bsc: 'Basic', adv: 'Advanced', ext: 'Extreme', mas: 'Master', real: 'Real', lv: 'Level' };
 const CAT_DEFAULT_JACKET = 'assets/default-jacket.webp';
 

@@ -95,7 +95,7 @@ export function diffTier(label, idx = 0) {
   return ['bsc', 'adv', 'ext', 'mas', 'real'][Math.max(0, Math.min(4, idx | 0))];
 }
 const TIER_ORDER = ['bsc', 'adv', 'ext', 'mas', 'real'];
-const TIER_SHORT = { bsc: 'BSC', adv: 'ADV', ext: 'EXT', mas: 'MAS', real: 'REAL' };
+const TIER_SHORT = { bsc: 'BSC', adv: 'ADV', ext: 'EXT', mas: 'MAS', real: 'DTX' };
 const TIER_LONG = { bsc: 'BASIC', adv: 'ADVANCED', ext: 'EXTREME', mas: 'MASTER', real: 'REAL' };
 const levelNum = (l) => (l == null ? -1 : l > 10 ? l / 10 : l);
 
@@ -733,7 +733,7 @@ export function renderArcadeShowcase(container, {
 // ---- Arcade: catalog online music-select monitor --------------------------
 
 const CAT_LEVELS = [['bsc', 'BSC', 'BASIC'], ['adv', 'ADV', 'ADVANCED'], ['ext', 'EXT', 'EXTREME'],
-  ['mas', 'MAS', 'MASTER'], ['real', 'REAL', 'REAL'], ['lv', 'LV', 'LEVEL']];
+  ['mas', 'MAS', 'MASTER'], ['real', 'DTX', 'REAL'], ['lv', 'LV', 'LEVEL']];
 
 export function renderCatalogArcadeShowcase(container, {
   entry = null, installed = false, busy = false, busyText = '', previewing = false,
