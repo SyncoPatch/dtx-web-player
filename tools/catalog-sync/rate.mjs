@@ -653,13 +653,10 @@ async function inspectSong(song, { gdriveKey, timeoutMs }) {
           const r = await resolveGoogleDriveDownloadUrl(dl.fileId || song.url, gdriveKey, { fetchFn: makeNodeFetch(), signal });
           resolved = { ...resolved, url: r.url, name: r.name || resolved.name, size: r.size || resolved.size };
         } catch (err) {
-          // Browser-restricted API keys return GDRIVE_KEY_REJECTED from headless CI;
+          // Browser-restricted or service-restricted API keys return HTTP 400/403 from headless CI;
           // fall back to direct drive.usercontent.google.com download (works without CORS in Node).
-          if (err?.code === 'GDRIVE_KEY_REJECTED' || err?.code === 'NO_GDRIVE_KEY') {
-            resolved.url = dl.url;
-          } else {
-            throw err;
-          }
+          if (err?.code === 'GDRIVE_NOT_FOUND') throw err;
+          resolved.url = dl.url;
         }
       } else {
         resolved.url = dl.url;
