@@ -5567,11 +5567,15 @@ function catCard(e) {
   li.className = 'cat-card';
   li.dataset.uid = e.uid;
   if (settings.aesthetic === 'arcade' && e.uid === selectedCatUid) li.classList.add('is-active');
-  // Arcade: a click on the bar (not its controls) loads it into the monitor.
+  // Click anywhere on the card (outside buttons/links/checkboxes or a text
+  // drag) to immediately toggle its audio preview; Arcade also focuses the
+  // card in the left showcase monitor.
   li.addEventListener('click', (ev) => {
-    if (settings.aesthetic !== 'arcade' || catView === 'packs') return;
+    if (catView === 'packs') return;
     if (ev.target.closest('button, a, input, label, select, textarea')) return;
-    selectCatEntry(e.uid);
+    if (window.getSelection?.().toString()) return;
+    if (settings.aesthetic === 'arcade') selectCatEntry(e.uid);
+    toggleCatPreview(e);
   });
   const side = document.createElement('div');
   side.className = 'cat-side';
@@ -5707,6 +5711,7 @@ function paintCardActs(c) {
   if (!selectable) catSel.delete(e.uid);
   c.cb.checked = catSel.has(e.uid);
   c.li.classList.toggle('selected', c.cb.checked);
+  c.li.classList.toggle('is-previewing', previewUid === e.uid);
   c.li.classList.toggle('installed', inLib);
   c.li.classList.toggle('no-side', c.cb.hidden && !c.li.querySelector('.cat-banner'));
   c.prog = null;
