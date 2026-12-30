@@ -527,6 +527,64 @@ input[type="range"] { accent-color: var(--accent); }
 }
 .cat-batch { font-size: 13px; color: var(--dim); gap: 6px; }
 .cat-batch label { display: flex; align-items: center; gap: 5px; margin-left: auto; }
+#cat-sort-dir { min-width: 30px; font-variant-numeric: tabular-nums; }
+.cat-pack-banner {
+  gap: 8px; font-size: 13px;
+  background: var(--panel2); border: 1px solid var(--accent); border-radius: 8px; padding: 6px 10px;
+}
+.cat-pack-label { font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cat-pack-meta { color: var(--dim); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+
+/* Songs / Packs view switch */
+.cat-views {
+  display: inline-flex; align-self: flex-start;
+  background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px;
+}
+.cat-view {
+  background: none; border: 0; border-radius: 6px; color: var(--dim);
+  font: inherit; font-size: 13px; font-weight: 600; padding: 5px 14px; cursor: pointer;
+}
+.cat-view:hover { color: var(--text); }
+.cat-view.active { background: var(--accent); color: #fff; }
+#screen-catalog.view-packs .cat-songs-only { display: none !important; }
+.cat-packs-bar { font-size: 13px; color: var(--dim); }
+.cat-packs-bar label { display: flex; align-items: center; gap: 5px; }
+.cat-packs-bar .catp-dest { margin-left: auto; }
+#catp-search {
+  flex: 1; min-width: 180px;
+  background: var(--panel2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px;
+  padding: 7px 10px; font-size: 14px;
+}
+#catp-search:focus { outline: none; border-color: var(--accent); }
+#cat-packs-list {
+  list-style: none;
+  overflow-y: auto;
+  padding: 16px 20px;
+  padding-left: calc(20px + env(safe-area-inset-left));
+  padding-right: calc(20px + env(safe-area-inset-right));
+  padding-bottom: calc(16px + env(safe-area-inset-bottom));
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+  align-content: start;
+  flex: 1; min-height: 0;
+}
+.cat-pack-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  contain: content;
+}
+.cat-pack-card.installed { opacity: 0.8; }
+.cat-pack-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cat-pack-title { font-size: 15px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.cat-pack-kind {
+  flex: 0 0 auto; font-size: 11px; color: var(--dim);
+  border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px;
+}
+.cat-pack-stats, .cat-pack-samples { font-size: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cat-pack-samples { opacity: 0.85; }
+.cat-pack-acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
 
 #cat-list {
   list-style: none;
@@ -571,6 +629,31 @@ input[type="range"] { accent-color: var(--accent); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .cat-charter:hover { color: var(--text); border-color: var(--accent); }
+.cat-pack {
+  align-self: flex-start; max-width: 100%;
+  background: none; border: 1px dashed var(--border); border-radius: 999px;
+  color: var(--dim); font-size: 11px; padding: 1px 8px; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cat-pack:hover { color: var(--text); border-color: var(--accent); border-style: solid; }
+
+/* Grouped catalog: a full-width header row per group, its cards below. */
+.cat-group-head {
+  grid-column: 1 / -1;
+  display: flex; align-items: center; gap: 10px; min-width: 0;
+  padding: 6px 4px 4px; margin-top: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.cat-group-head:first-child { margin-top: 0; }
+.cat-group-toggle {
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto;
+  background: none; border: 0; color: var(--text); cursor: pointer; padding: 2px 0; font: inherit;
+}
+.cat-group-chev { color: var(--dim); width: 1em; flex: 0 0 auto; }
+.cat-group-title { font-size: 15px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cat-group-counts { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
+.cat-group-dl { flex: 0 0 auto; }
+.cat-group-head.collapsed { opacity: 0.85; }
 .cat-meta { font-size: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cat-levels { display: flex; flex-wrap: wrap; gap: 4px; }
 .cat-lv {
@@ -696,8 +779,9 @@ input[type="range"] { accent-color: var(--accent); }
 
 @media (pointer: coarse) {
   .cat-side input[type="checkbox"] { width: 24px; height: 24px; }
-  .cat-charter { padding: 4px 10px; font-size: 12px; }
-  #cat-search, #catd-search { font-size: 16px; } /* no iOS focus zoom */
+  .cat-charter, .cat-pack { padding: 4px 10px; font-size: 12px; }
+  .cat-group-toggle { padding: 6px 0; }
+  #cat-search, #catd-search, #catp-search { font-size: 16px; } /* no iOS focus zoom */
 }
 @media (max-width: 640px) {
   #screen-catalog .topbar { flex-wrap: wrap; gap: 8px 12px; }
@@ -705,9 +789,13 @@ input[type="range"] { accent-color: var(--accent); }
   #screen-catalog .topbar .actions { flex: 1 1 100%; }
   #screen-catalog .topbar .actions .btn { flex: 1 1 auto; padding: 7px 8px; font-size: 13px; }
   #cat-bar { padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); }
-  #cat-list { padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); grid-template-columns: minmax(0, 1fr); }
+  #cat-list, #cat-packs-list { padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); grid-template-columns: minmax(0, 1fr); }
+  .cat-packs-bar .catp-dest { margin-left: 0; }
   .cat-batch label { margin-left: 0; }
   #cat-bar select { max-width: 45vw; }
+  .cat-group-head { flex-wrap: wrap; }
+  .cat-group-counts { flex-basis: 100%; order: 3; }
+  .cat-pack-banner { flex-wrap: wrap; }
 }
 
 .btn:disabled { opacity: 0.4; cursor: default; }
