@@ -7,6 +7,8 @@ import {
   isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
   downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, lookupItunesPreview,
+  packKeyOf, buildPacks, groupCatalogEntries, difficultyTier, difficultyHalfStep, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
+  dedupeDownloadList, filterPacks,
 } from '../js/catalog.js';
 import fs from 'node:fs';
 import { createSearchEngine } from '../js/search.js';
@@ -887,6 +889,20 @@ test('createDownloadQueue: duplicates and installed songs are skipped', async ()
   assert.equal(q.getState().counts.skipped, 1);
 });
 
+test('createDownloadQueue: a song an earlier item installed (packed ZIP) is skipped when its turn comes', async () => {
+  const installed = new Set();
+  const ran = [];
+  const q = createDownloadQueue({
+    runItem: async (e) => { ran.push(e.uid); await tick(); installed.add('a').add('b'); }, // the ZIP held both
+    isInstalled: (e) => installed.has(e.uid),
+  });
+  q.enqueue([E('a'), E('b'), E('c')]);
+  await q.whenIdle();
+  assert.deepEqual(ran, ['a', 'c']);
+  assert.deepEqual(q.getState().items.map((i) => [i.uid, i.status]), [['a', 'done'], ['b', 'skipped'], ['c', 'done']]);
+  assert.equal(q.getState().running, null);
+});
+
 test('createDownloadQueue: cancel a queued item, the running one, or all', async () => {
   const ran = [];
   const q = createDownloadQueue({
@@ -1203,4 +1219,309 @@ test('lookupItunesPreview asks the JP store for CJK titles, then falls back to U
   ac.abort();
   const abortFetch = async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); };
   await assert.rejects(lookupItunesPreview({ title: 'X Song' }, { fetchFn: abortFetch, signal: ac.signal }), { name: 'AbortError' });
+});
+
+// ---- Phase 1: iTunes-first previews, packs, sorting & grouping ----
+
+test('applySearchIndex keeps an .ogg previewUrl and adds itunesPreviewUrl (Safari tier 2)', () => {
+  const { entries } = parseJsonCatalog([
+    { id: '1', title: 'A' },
+    { id: '2', title: 'B', previewUrl: 'https://dtx.furukon.com/uploads/B/pre.ogg' },
+    { id: '3', title: 'C', previewUrl: 'https://example.com/c.mp3' },
+  ], src('p'));
+  const pv = 'https://audio-ssl.itunes.apple.com/a.m4a';
+  applySearchIndex(entries, { songs: { 'p:1': { pv }, 'p:2': { pv }, 'p:3': { ab: 'Album' } } });
+  assert.equal(entries[0].previewUrl, pv);
+  assert.equal(entries[0].itunesPreviewUrl, pv);
+  assert.equal(entries[1].previewUrl, 'https://dtx.furukon.com/uploads/B/pre.ogg');
+  assert.equal(entries[1].itunesPreviewUrl, pv);
+  assert.equal(entries[2].itunesPreviewUrl, undefined);
+});
+
+function itunesByTerm(byTerm) {
+  const terms = [];
+  const fn = async (url) => {
+    const term = new URL(url).searchParams.get('term');
+    terms.push(term);
+    return { ok: true, json: async () => ({ results: byTerm[term] || [] }) };
+  };
+  return { fn, terms };
+}
+
+test('lookupItunesPreview tries the first distinct alias once when artist + title miss', async () => {
+  const { fn, terms } = itunesByTerm({ 'Goose house Shine Bright': [tr('Shine Bright', 'Goose house')] });
+  const url = await lookupItunesPreview({ title: '光るなら', artist: 'Goose house' },
+    { fetchFn: fn, aliases: ['光るなら', 'goose house', 'Shine Bright', 'Third Alias'] });
+  assert.equal(url, 'https://audio.itunes.apple.com/Shine%20Bright.m4a');
+  // title first (JP then US store for CJK), then one alias term; never the third alias
+  assert.deepEqual(terms, ['Goose house 光るなら', 'Goose house 光るなら', 'Goose house Shine Bright']);
+  // the alias result goes through the same artist guard (a non-exact title by someone else is out)
+  const wrong = itunesByTerm({ 'Goose house Shine Bright': [tr('Shine Bright (Cover)', 'Someone Else')] });
+  assert.equal(await lookupItunesPreview({ title: '光るなら', artist: 'Goose house' }, { fetchFn: wrong.fn, aliases: ['Shine Bright'] }), null);
+  // no aliases / no distinct alias: no second lookup
+  const none = itunesByTerm({});
+  assert.equal(await lookupItunesPreview({ title: 'Song', artist: 'Band' }, { fetchFn: none.fn }), null);
+  assert.equal(await lookupItunesPreview({ title: 'Song', artist: 'Band' }, { fetchFn: none.fn, aliases: ['song', ' ', null] }), null);
+  assert.deepEqual(none.terms, ['Band Song', 'Band Song']);
+  // aborting during the alias lookup rejects
+  const abortFn = async (url) => {
+    if (new URL(url).searchParams.get('term').includes('Alias')) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+    return { ok: true, json: async () => ({ results: [] }) };
+  };
+  await assert.rejects(lookupItunesPreview({ title: 'Song', artist: 'Band' }, { fetchFn: abortFn, aliases: ['Alias'] }), { name: 'AbortError' });
+});
+
+test('pack and packKind are read from JSON catalogs', () => {
+  const { entries } = parseJsonCatalog({ songs: [
+    { id: '1', title: 'A', pack: 'GITADORA FUZZ-UP', packKind: 'game' },
+    { id: '2', title: 'B', pack: '  Misc  ', packKind: 'bogus' },
+    { id: '3', title: 'C', packKind: 'game' },
+  ] }, src('s'));
+  assert.deepEqual(entries.map((e) => [e.pack, e.packKind]), [['GITADORA FUZZ-UP', 'game'], ['Misc', 'folder'], [null, null]]);
+});
+
+const pe = (uid, extra = {}) => ({
+  uid, sourceId: 'src1', title: uid, artist: '', charter: 'C', direct: true, downloadUrl: `https://x/${uid}.zip`, levels: {}, ...extra,
+});
+
+test('packKeyOf: explicit packs are scoped by source, albums group across sources', () => {
+  const a = packKeyOf(pe('a', { pack: 'Anime', packKind: 'folder' }));
+  const b = packKeyOf(pe('b', { pack: 'anime', packKind: 'folder' }));
+  const c = packKeyOf(pe('c', { pack: 'Anime', packKind: 'folder', sourceId: 'src2' }));
+  assert.equal(a.id, b.id); // same source, same folder (case-folded)
+  assert.notEqual(a.id, c.id); // another charter's "Anime" folder
+  assert.deepEqual([a.label, a.kind], ['Anime', 'folder']);
+  assert.equal(packKeyOf(pe('d', { pack: 'X', packKind: 'nope' })).kind, 'folder');
+  const al1 = packKeyOf(pe('e', { album: 'OK Computer', artist: 'Radiohead' }));
+  const al2 = packKeyOf(pe('f', { album: 'ok computer', artist: 'RADIOHEAD', sourceId: 'src2' }));
+  assert.equal(al1.id, al2.id);
+  assert.deepEqual([al1.label, al1.kind], ['Radiohead — OK Computer', 'album']);
+  assert.equal(packKeyOf(pe('g', { album: 'Solo' })).label, 'Solo');
+  assert.equal(packKeyOf(pe('h', { pack: 'P', album: 'Album' })).label, 'P'); // pack wins
+  assert.equal(packKeyOf(pe('i')), null);
+  assert.equal(packKeyOf(null), null);
+});
+
+test('buildPacks keeps multi-song packs with counts and sizes', () => {
+  const entries = [
+    pe('1', { pack: 'GW', packKind: 'game', size: 100 }),
+    pe('2', { pack: 'GW', packKind: 'game', size: 50, direct: false }),
+    pe('3', { pack: 'GW', packKind: 'game', charter: 'Other' }),
+    pe('4', { pack: 'Lonely', packKind: 'folder' }),
+    pe('5', { album: 'Album', artist: 'Band', sourceId: 'a' }),
+    pe('6', { album: 'Album', artist: 'Band', sourceId: 'b' }),
+    pe('7'),
+  ];
+  const packs = buildPacks(entries);
+  assert.equal(packs.size, 2);
+  const gw = packs.get(packKeyOf(entries[0]).id);
+  assert.deepEqual([gw.label, gw.kind, gw.totalCount, gw.directCount, gw.totalBytes, gw.sourceId, gw.charter],
+    ['GW', 'game', 3, 2, 150, 'src1', '']);
+  assert.deepEqual(gw.entries.map((e) => e.uid), ['1', '2', '3']);
+  const album = packs.get(packKeyOf(entries[4]).id);
+  assert.deepEqual([album.kind, album.totalCount, album.sourceId, album.charter], ['album', 2, '', 'C']);
+  assert.equal(buildPacks([]).size, 0);
+  // two charters' charts of one single are versions, not an album pack …
+  const single = [pe('s1', { title: 'Gurenge', album: 'Gurenge - Single', artist: 'LiSA' }),
+    pe('s2', { title: 'Gurenge (EXTREME)', album: 'Gurenge - Single', artist: 'LiSA', sourceId: 'b' })];
+  assert.equal(buildPacks(single).size, 0);
+  // … but one source's explicit pack of the same song twice still is a pack
+  assert.equal(buildPacks(single.map((e) => ({ ...e, pack: 'Pk', sourceId: 'x' }))).size, 1);
+});
+
+// yuunagi pattern: several sheet rows (songs) all linking to one packed ZIP.
+const TSUKU = 'https://drive.google.com/file/d/1TSUKUzzzzzzzzzzzzzzzzzzzzzzzzzzz/view?usp=sharing';
+const packEntries = () => [
+  ...['光の中へ', '青い春と西の空', '月並みに輝け', 'Four', 'Five'].map((t, i) => pe(`t${i}`, {
+    title: t, artist: 'Tsukuyomi', pack: 'Tsukuyomi collection', packKind: 'pack', url: TSUKU, downloadUrl: TSUKU,
+    size: 180 << 20, charter: 'yuunagi', sourceId: 'yuunagi',
+  })),
+  pe('g1', { title: 'Game One', pack: 'GITADORA GALAXY WAVE', packKind: 'game', size: 10, charter: 'A' }),
+  pe('g2', { title: 'Game Two', pack: 'GITADORA GALAXY WAVE', packKind: 'game', size: 20, charter: 'B' }),
+  pe('g3', { title: 'Game Three', pack: 'GITADORA GALAXY WAVE', packKind: 'game', direct: false, downloadUrl: null }),
+  pe('a1', { title: 'Paranoid Android', album: 'OK Computer', artist: 'Radiohead', charter: '' }),
+  pe('a2', { title: 'Karma Police', album: 'OK Computer', artist: 'Radiohead', charter: '' }),
+];
+
+test('buildPacks: archiveCount, sharedArchive, sampleTitles, shared ZIP size counted once', () => {
+  const packs = buildPacks(packEntries());
+  const tsuku = [...packs.values()].find((p) => p.label === 'Tsukuyomi collection');
+  assert.deepEqual([tsuku.totalCount, tsuku.directCount, tsuku.archiveCount, tsuku.sharedArchive],
+    [5, 5, 1, true]);
+  assert.equal(tsuku.totalBytes, 180 << 20); // one ZIP, not 5 × 180 MB
+  assert.deepEqual(tsuku.sampleTitles, ['光の中へ', '青い春と西の空', '月並みに輝け']);
+  const game = [...packs.values()].find((p) => p.kind === 'game');
+  assert.deepEqual([game.totalCount, game.directCount, game.archiveCount, game.sharedArchive, game.totalBytes],
+    [3, 2, 2, false, 30]);
+  assert.deepEqual(game.sampleTitles, ['Game One', 'Game Two', 'Game Three']);
+  // duplicate titles are sampled once
+  const dup = buildPacks([pe('x', { pack: 'P', title: 'Same' }), pe('y', { pack: 'P', title: 'same' }), pe('z', { pack: 'P', title: 'Other' })]);
+  assert.deepEqual([...dup.values()][0].sampleTitles, ['Same', 'Other']);
+});
+
+test('dedupeDownloadList: one entry per archive, order kept', () => {
+  const list = packEntries();
+  const out = dedupeDownloadList(list);
+  assert.deepEqual(out.map((e) => e.uid), ['t0', 'g1', 'g2', 'g3', 'a1', 'a2']);
+  // a Drive view link and its download link are the same archive
+  const viaFile = dedupeDownloadList([pe('p', { downloadUrl: TSUKU }),
+    pe('q', { downloadUrl: 'https://drive.usercontent.google.com/download?id=1TSUKUzzzzzzzzzzzzzzzzzzzzzzzzzzz&export=download' })]);
+  assert.deepEqual(viaFile.map((e) => e.uid), ['p']);
+  assert.deepEqual(dedupeDownloadList([]), []);
+  assert.deepEqual(dedupeDownloadList(null), []);
+});
+
+test('filterPacks: kind / query filters, live library status, sorts', () => {
+  const packs = buildPacks(packEntries());
+  const labels = (opts) => filterPacks(packs, opts).map((p) => p.label);
+  assert.deepEqual(labels(), ['Tsukuyomi collection', 'GITADORA GALAXY WAVE', 'Radiohead — OK Computer']); // most songs
+  assert.deepEqual(labels({ sort: 'name' }), ['GITADORA GALAXY WAVE', 'Radiohead — OK Computer', 'Tsukuyomi collection']);
+  // charter: single-charter packs by name, mixed / none last
+  assert.deepEqual(labels({ sort: 'charter' }), ['Tsukuyomi collection', 'GITADORA GALAXY WAVE', 'Radiohead — OK Computer']);
+  // size: biggest first, unknown size last
+  assert.deepEqual(labels({ sort: 'size' }), ['Tsukuyomi collection', 'GITADORA GALAXY WAVE', 'Radiohead — OK Computer']);
+  assert.deepEqual(labels({ sort: 'bogus' }), labels({ sort: 'songs' }));
+  assert.deepEqual(labels({ kind: 'game' }), ['GITADORA GALAXY WAVE']);
+  assert.deepEqual(labels({ kind: 'album' }), ['Radiohead — OK Computer']);
+  assert.deepEqual(labels({ kind: 'folder' }), []);
+  assert.deepEqual(labels({ query: 'tsukuyomi' }), ['Tsukuyomi collection']);  // pack label
+  assert.deepEqual(labels({ query: '月並み' }), ['Tsukuyomi collection']);      // a song inside
+  assert.deepEqual(labels({ query: 'karma' }), ['Radiohead — OK Computer']);
+  assert.deepEqual(labels({ query: 'YUUNAGI' }), ['Tsukuyomi collection']);    // charter
+  assert.deepEqual(labels({ query: 'radiohead', kind: 'game' }), []);
+  assert.deepEqual(labels({ query: 'nothing like this' }), []);
+  // iterables work as well as the Map
+  assert.equal(filterPacks([...packs.values()]).length, 3);
+
+  const fresh = filterPacks(packs).find((p) => p.label === 'Tsukuyomi collection');
+  assert.deepEqual([fresh.installedCount, fresh.remainingCount, fresh.remainingArchives], [0, 5, 1]);
+  const matcher = buildInstalledMatcher([{ title: '光の中へ', artist: 'Tsukuyomi' }, { title: 'Game One', artist: '' }]);
+  const live = filterPacks(packs, { matcher });
+  const t = live.find((p) => p.label === 'Tsukuyomi collection');
+  assert.deepEqual([t.installedCount, t.remainingCount, t.remainingArchives], [1, 4, 1]);
+  assert.deepEqual(t.remainingEntries.map((e) => e.uid), ['t1', 't2', 't3', 't4']);
+  const g = live.find((p) => p.kind === 'game');
+  assert.deepEqual([g.installedCount, g.remainingCount, g.remainingArchives], [1, 1, 1]); // g3 is external
+  // the whole ZIP imported: every song links to it
+  const all = buildInstalledMatcher([{ title: 'x', catalog: { uid: 'other', url: TSUKU } }]);
+  const done = filterPacks(packs, { matcher: all }).find((p) => p.label === 'Tsukuyomi collection');
+  assert.deepEqual([done.installedCount, done.remainingCount, done.remainingArchives], [5, 0, 0]);
+});
+
+test('filterCatalog: pack filter, sortDir, bpm / pack sorts and missing values last', () => {
+  const entries = [
+    pe('a', { title: 'Alpha', bpm: 180, level: 7, pack: 'P2', addedAt: 3 }),
+    pe('b', { title: 'Bravo', bpm: null, level: null, addedAt: null }),
+    pe('c', { title: 'Charlie', bpm: 120, level: 3, pack: 'P1', addedAt: 1 }),
+    pe('d', { title: 'Delta', bpm: 150, level: 9, pack: 'P2', addedAt: 2 }),
+  ].map((e, i) => ({ ...e, order: i }));
+  const ids = (opts) => filterCatalog(entries, opts).map((e) => e.uid).join('');
+  assert.deepEqual(CATALOG_SORT_KEYS, ['newest', 'relevance', 'title', 'artist', 'charter', 'level', 'bpm', 'pack']);
+  assert.equal(defaultSortDir('newest'), 'desc');
+  assert.equal(defaultSortDir('level'), 'desc');
+  for (const s of ['title', 'artist', 'charter', 'pack', 'bpm']) assert.equal(defaultSortDir(s), 'asc', s);
+  // bpm: asc by default, desc on request, null last both ways
+  assert.equal(ids({ sort: 'bpm' }), 'cdab');
+  assert.equal(ids({ sort: 'bpm', sortDir: 'desc' }), 'adcb');
+  // level: desc by default
+  assert.equal(ids({ sort: 'level' }), 'dacb');
+  assert.equal(ids({ sort: 'level', sortDir: 'asc' }), 'cadb');
+  // newest: missing dates last either way
+  assert.equal(ids({ sort: 'newest' }), 'adcb');
+  assert.equal(ids({ sort: 'newest', sortDir: 'asc' }), 'cdab');
+  // title
+  assert.equal(ids({ sort: 'title' }), 'abcd');
+  assert.equal(ids({ sort: 'title', sortDir: 'desc' }), 'dcba');
+  // pack: by label, songs of a pack together in source order, no pack last
+  assert.equal(ids({ sort: 'pack' }), 'cadb');
+  assert.equal(ids({ sort: 'pack', sortDir: 'desc' }), 'adcb');
+  // pack filter
+  const p2 = packKeyOf(entries[0]).id;
+  assert.equal(ids({ pack: p2 }), 'ad');
+  assert.equal(ids({ pack: p2, sort: 'bpm', sortDir: 'desc' }), 'ad');
+  assert.equal(ids({ pack: 'p:nope:x' }), '');
+  // unknown sort: newest
+  assert.equal(ids({ sort: 'bogus' }), 'adcb');
+});
+
+test('difficultyTier buckets 0–10 levels', () => {
+  assert.equal(difficultyTier(0).key, 'beginner');
+  assert.equal(difficultyTier(2.99).key, 'beginner');
+  assert.equal(difficultyTier(3).key, 'intermediate');
+  assert.equal(difficultyTier(5).key, 'advanced');
+  assert.equal(difficultyTier(7).key, 'expert');
+  assert.equal(difficultyTier(8.49).key, 'expert');
+  assert.equal(difficultyTier(8.5).key, 'master');
+  assert.equal(difficultyTier(10).key, 'master');
+  assert.equal(difficultyTier(null).key, 'unrated');
+  assert.equal(difficultyTier(undefined).key, 'unrated');
+});
+
+test('groupCatalogEntries: every mode, counts, order and the empty bucket', () => {
+  const entries = [
+    pe('1', { title: 'Song A', artist: 'Band', charter: 'X', genre: 'Rock', album: 'LP', level: 9, size: 10, pack: 'Pk', packKind: 'pack' }),
+    pe('2', { title: 'Song B', artist: '', charter: '', genre: '', level: null, direct: false }),
+    pe('3', { title: 'Song A (EXTREME)', artist: 'band', charter: 'Y', genre: 'rock', album: 'lp', level: 2, size: 5, sourceId: 'src2' }),
+    pe('4', { title: 'Song C', artist: 'Band', charter: 'X', genre: 'Pop', level: 6, pack: 'Pk', packKind: 'pack' }),
+  ];
+  assert.deepEqual(CATALOG_GROUPS, ['', 'pack', 'album', 'artist', 'song', 'charter', 'genre', 'level05', 'difficulty']);
+  const view = (by, m = null, o) => groupCatalogEntries(entries, by, m, o).map((g) => [g.label, g.entries.map((e) => e.uid).join('')]);
+
+  // flat
+  const flat = groupCatalogEntries(entries, '');
+  assert.equal(flat.length, 1);
+  assert.deepEqual([flat[0].key, flat[0].entries.length], ['', 4]);
+
+  assert.deepEqual(view('pack'), [['Pk', '14'], ['band — lp', '3'], ['No pack / folder', '2']]);
+  assert.deepEqual(view('album'), [['LP — Band', '13'], ['No album', '24']]);
+  assert.deepEqual(view('artist'), [['Band', '134'], ['Unknown artist', '2']]);
+  // song: different charters' charts of one song, difficulty suffix ignored
+  assert.deepEqual(view('song'), [['Song A — Band', '13'], ['Song B', '2'], ['Song C — Band', '4']]);
+  assert.deepEqual(view('charter'), [['X', '14'], ['Y', '3'], ['Unknown charter', '2']]);
+  assert.deepEqual(view('genre'), [['Rock', '13'], ['Pop', '4'], ['No genre / game', '2']]);
+  // difficulty: canonical tier order, reversed for desc, Unrated last
+  assert.deepEqual(view('difficulty').map(([l]) => l), ['Beginner (0–3)', 'Advanced (5–7)', 'Master (8.5+)', 'Unrated']);
+  assert.deepEqual(view('difficulty', null, { sortDir: 'desc' }).map(([l]) => l), ['Master (8.5+)', 'Advanced (5–7)', 'Beginner (0–3)', 'Unrated']);
+
+  // counts: installed songs are not downloadable; non-direct ones neither
+  const matcher = buildInstalledMatcher([{ title: 'Song C', artist: 'Band' }]);
+  const [pk] = groupCatalogEntries(entries, 'pack', matcher);
+  assert.deepEqual([pk.key, pk.kind, pk.downloadableCount, pk.installedCount, pk.totalBytes], [packKeyOf(entries[0]).id, 'pack', 1, 1, 10]);
+  const none = groupCatalogEntries(entries, 'pack', matcher).at(-1);
+  assert.deepEqual([none.key, none.downloadableCount, none.installedCount], ['', 0, 0]);
+  // groups follow the incoming (sorted) order
+  const rev = groupCatalogEntries([...entries].reverse(), 'charter').map((g) => g.label);
+  assert.deepEqual(rev, ['X', 'Y', 'Unknown charter']);
+  assert.deepEqual(groupCatalogEntries([], 'pack'), []);
+});
+
+test('difficultyHalfStep buckets levels in 0.5 steps', () => {
+  const b = (lv) => { const t = difficultyHalfStep(lv); return [t.key, t.label]; };
+  assert.deepEqual(b(0), ['lv-0', 'Lv 0.00–0.49']);
+  assert.deepEqual(b(0.49), ['lv-0', 'Lv 0.00–0.49']);
+  assert.deepEqual(b(0.5), ['lv-1', 'Lv 0.50–0.99']);
+  assert.deepEqual(b(6.99), ['lv-13', 'Lv 6.50–6.99']);
+  assert.deepEqual(b(7.0), ['lv-14', 'Lv 7.00–7.49']);
+  assert.deepEqual(b(9.5), ['lv-19', 'Lv 9.50–10.00']);
+  assert.deepEqual(b(10.0), ['lv-19', 'Lv 9.50–10.00']);
+  assert.deepEqual(b(null), ['unrated', 'Unrated']);
+});
+
+test('groupCatalogEntries level05: ordered by value, reversed for desc, Unrated last', () => {
+  const entries = [
+    pe('1', { title: 'A', level: 7.2 }),
+    pe('2', { title: 'B', level: null }),
+    pe('3', { title: 'C', level: 0.3 }),
+    pe('4', { title: 'D', level: 9.8 }),
+    pe('5', { title: 'E', level: 7.4 }),
+    pe('6', { title: 'F', level: 6.99 }),
+  ];
+  const view = (o) => groupCatalogEntries(entries, 'level05', null, o).map((g) => [g.label, g.entries.map((e) => e.uid).join('')]);
+  assert.deepEqual(view({ sortDir: 'asc' }), [
+    ['Lv 0.00–0.49', '3'], ['Lv 6.50–6.99', '6'], ['Lv 7.00–7.49', '15'], ['Lv 9.50–10.00', '4'], ['Unrated', '2'],
+  ]);
+  assert.deepEqual(view({ sortDir: 'desc' }), [
+    ['Lv 9.50–10.00', '4'], ['Lv 7.00–7.49', '15'], ['Lv 6.50–6.99', '6'], ['Lv 0.00–0.49', '3'], ['Unrated', '2'],
+  ]);
+  assert.equal(groupCatalogEntries(entries, 'level05')[0].kind, 'difficulty');
 });

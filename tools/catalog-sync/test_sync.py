@@ -1050,5 +1050,223 @@ class TestBrowserParser(unittest.TestCase):
         self.assertEqual((rar['host'], rar['format'], rar['charter'], rar['folder']), ('gdrive', 'rar', '緑茶シンドローム', 'Rar'))
 
 
+class TestPacks(unittest.TestCase):
+    """pack / packKind: whole-pack metadata for the catalog's pack pills, grouping and downloads."""
+
+    def test_kind_and_folder_pack(self):
+        self.assertEqual(sync.pack_kind_of('GITADORA HIGH-VOLTAGE'), 'game')
+        self.assertEqual(sync.pack_kind_of('DrumMania V6'), 'game')
+        self.assertEqual(sync.pack_kind_of('Rock Band 4 DLC'), 'game')
+        self.assertEqual(sync.pack_kind_of('Fortnite Festival'), 'game')
+        self.assertEqual(sync.pack_kind_of('GF&DM 10th'), 'game')
+        self.assertEqual(sync.pack_kind_of('Radiohead - OK Computer'), 'album')
+        self.assertEqual(sync.pack_kind_of('Requests / Queen - Greatest Hits'), 'album')
+        self.assertEqual(sync.pack_kind_of('Anime & Games'), 'folder')
+        plain = {'id': 'p'}
+        self.assertEqual(sync.folder_pack([], plain), {})
+        self.assertEqual(sync.folder_pack(['DTXFiles.GITADORA', 'A-Z', 'A'], plain),
+                         {'pack': 'GITADORA / A-Z', 'packKind': 'game'})  # 2 levels, DTXFiles. prefix dropped
+        self.assertEqual(sync.folder_pack(['Misc'], plain), {'pack': 'Misc', 'packKind': 'folder'})
+        album_src = {'id': 'a', 'pack': 'Radiohead - OK Computer', 'packKind': 'album'}
+        self.assertEqual(sync.folder_pack([], album_src), {'pack': 'Radiohead - OK Computer', 'packKind': 'album'})
+        self.assertEqual(sync.folder_pack(['Bonus'], album_src),
+                         {'pack': 'Radiohead - OK Computer / Bonus', 'packKind': 'album'})
+
+    def test_fields_and_sources(self):
+        self.assertIn('pack', sync.SONG_FIELDS)
+        self.assertIn('packKind', sync.SONG_FIELDS)
+        for sid, pack, kind in [('approved-fuzzup', 'GITADORA FUZZ-UP', 'game'),
+                                ('approved-gw', 'GITADORA GALAXY WAVE', 'game'),
+                                ('approved-gwd', 'GITADORA GALAXY WAVE DELTA', 'game'),
+                                ('approved-classic-od', 'GFDM Classic', 'game'),
+                                ('sumbuddy-somewhere', 'Origami Angel - Somewhere City', 'album'),
+                                ('sumbuddy-okc', 'Radiohead - OK Computer', 'album')]:
+            self.assertEqual((src(sid)['pack'], src(sid)['packKind']), (pack, kind), sid)
+        self.assertNotIn('pack', src('raelin30'))
+        s = sync.make_song({'title': 'Airbag'}, src('sumbuddy-okc'))
+        self.assertEqual((s['pack'], s['packKind']), ('Radiohead - OK Computer', 'album'))
+        s = sync.make_song({'title': 'T', 'pack': 'Some Pack'}, src('raelin30'))
+        self.assertEqual((s['pack'], s['packKind']), ('Some Pack', 'folder'))  # unknown kind: inferred
+        self.assertNotIn('pack', sync.make_song({'title': 'T'}, src('raelin30')))
+
+    def test_drive(self):
+        pages = {'ROOT': DRIVE_HTML, '1SUBFOLDERAAAAAAAAAAAAAAAAAAAAAAA': SUB_HTML, '1DEEPAAAAAAAAAAAAAAAAAAAAAAAAAAAA': ''}
+        source = {'id': 'test', 'name': 'Test', 'type': 'gdrive-folder', 'folderId': 'ROOT', 'charter': 'Tester'}
+        q, r = finish(sync.walk_drive_folder('ROOT', source, lambda u: pages[u.split('id=')[1]], max_depth=1, delay=0), source)
+        self.assertNotIn('pack', q)  # the root: no pack
+        self.assertEqual((r['pack'], r['packKind']), ('Anime & Games', 'folder'))
+        # A single-pack source: songs at its root are in its pack.
+        (g,) = finish(sync.walk_drive_folder('1SUBFOLDERAAAAAAAAAAAAAAAAAAAAAAA', src('approved-gw'),
+                                             lambda u: SUB_HTML if 'SUBFOLDER' in u else '', delay=0), src('approved-gw'))
+        self.assertEqual((g['pack'], g['packKind']), ('GITADORA GALAXY WAVE', 'game'))
+        # A loose song folder: its parent folders are the pack.
+        f = sync.drive_song_folder('1SONG', 'Artist - Song', ['Rock Band DLC'], source)
+        self.assertEqual((f['pack'], f['packKind']), ('Rock Band DLC', 'game'))
+        self.assertNotIn('pack', sync.drive_song_folder('1SONG', 'Artist - Song', [], source))
+
+    def test_onedrive(self):
+        ref = {'driveId': 'abcd1234'}
+        root = {'id': 'ABCD1234!100', 'name': 'Root', 'folder': {}, 'parentReference': ref}
+        tree = {
+            'ABCD1234!100': [{'id': 'ABCD1234!1', 'name': 'A - Root.zip', 'file': {}, 'parentReference': ref},
+                             {'id': 'ABCD1234!200', 'name': 'DTXFiles.GITADORA', 'folder': {}, 'parentReference': ref}],
+            'ABCD1234!200': [{'id': 'ABCD1234!3', 'name': 'B - Sub.rar', 'file': {}, 'parentReference': ref},
+                             {'id': 'ABCD1234!300', 'name': 'deeper', 'folder': {}, 'parentReference': ref}],
+            'ABCD1234!300': [{'id': 'ABCD1234!4', 'name': 'C - Deep.7z', 'file': {}, 'parentReference': ref}],
+        }
+        source = {'id': 'od', 'name': 'OD', 'type': 'onedrive-folder', 'url': 'https://1drv.ms/f/s/abc', 'charter': 'C'}
+        songs = finish(sync.walk_onedrive(root, SID, source, lambda d, i: tree[i], delay=0), source)
+        by = {s['title']: s for s in songs}
+        self.assertNotIn('pack', by['Root'])
+        self.assertEqual((by['Sub']['pack'], by['Sub']['packKind']), ('GITADORA', 'game'))
+        self.assertEqual((by['Deep']['pack'], by['Deep']['packKind']), ('GITADORA / deeper', 'game'))
+
+    def test_onedrive_page_labels_are_game_packs(self):
+        seen = []
+        orig_text, orig_folder = sync.http_text, sync.fetch_onedrive_folder
+        page = '<a href="https://1drv.ms/f/s!AAA">DrumMania V6</a> <a href="https://1drv.ms/f/s!BBB">GITADORA HIGH-VOLTAGE</a>'
+
+        def fake_folder(source, timeout):
+            seen.append(source)
+            return [sync.onedrive_file_song({'id': source['url'][-3:], 'name': 'X - Song.zip'}, [], source, source['url'])]
+        sync.http_text = lambda url, timeout=None: page
+        sync.fetch_onedrive_folder = fake_folder
+        try:
+            raw = sync.fetch_onedrive_page(src('approved-official-od'), 5)
+        finally:
+            sync.http_text, sync.fetch_onedrive_folder = orig_text, orig_folder
+        self.assertEqual([(s['pack'], s['packKind']) for s in seen],
+                         [('DrumMania V6', 'game'), ('GITADORA HIGH-VOLTAGE', 'game')])
+        # build_catalog makes songs with the page source (no pack): the raw song carries it.
+        songs = finish(raw, src('approved-official-od'))
+        self.assertEqual([s['pack'] for s in songs], ['DrumMania V6', 'GITADORA HIGH-VOLTAGE'])
+        self.assertTrue(all(s['packKind'] == 'game' for s in songs))
+
+    def test_mega(self):
+        source = {'id': 'mega-t', 'name': 'T', 'type': 'mega-folder', 'charter': 'C',
+                  'url': f'https://mega.nz/folder/FOLDERID#{FOLDER_KEY_B64}'}
+        nodes = MEGA_NODES + [mega_node('SONG0000', 'SUB00000', 'Artist - Loose Song'),
+                              mega_node('FILE0010', 'SONG0000', 'mas.dtx', 3000)]
+        songs = finish(sync.parse_mega_folder_nodes(nodes, 'FOLDERID', FOLDER_KEY_B64, source), source)
+        by = {s['uid'].split(':', 1)[1]: s for s in songs}
+        self.assertNotIn('pack', by['FILE0001'])  # root
+        self.assertEqual((by['FILE0002']['pack'], by['FILE0002']['packKind']), ('GITADORA / Deep', 'game'))
+        self.assertEqual((by['SONG0000']['pack'], by['SONG0000']['packKind']), ('GITADORA', 'game'))
+
+    def test_mediafire(self):
+        pages = {
+            ('ROOT', 'files'): mf_page('files', [{'quickkey': 'q1', 'filename': 'GLAY - Freeze.zip'}]),
+            ('ROOT', 'folders'): mf_page('folders', [{'folderkey': 'SUB', 'name': 'Rock & Pop'},
+                                                     {'folderkey': 'ALB', 'name': 'Queen - Innuendo'}]),
+            ('SUB', 'files'): mf_page('files', [{'quickkey': 'q4', 'filename': 'A - B.7z'}]),
+            ('SUB', 'folders'): mf_page('folders', []),
+            ('ALB', 'files'): mf_page('files', [{'quickkey': 'q5', 'filename': 'Queen - Innuendo.zip'}]),
+            ('ALB', 'folders'): mf_page('folders', []),
+        }
+
+        def get(url):
+            q = dict(__import__('urllib.parse').parse.parse_qsl(url.split('?', 1)[1]))
+            return pages[(q['folder_key'], q['content_type'])]
+        source = {**src('mf-oe'), 'folderKey': 'ROOT'}
+        by = {s['id'].split(':')[1]: s for s in finish(sync.walk_mediafire(source, get, delay=0), source)}
+        self.assertNotIn('pack', by['q1'])
+        self.assertEqual((by['q4']['pack'], by['q4']['packKind']), ('Rock & Pop', 'folder'))
+        self.assertEqual((by['q5']['pack'], by['q5']['packKind']), ('Queen - Innuendo', 'album'))
+
+    def test_archive_org(self):
+        meta = {'metadata': {'identifier': 'raredtxgda', 'creator': 'djlain'},
+                'files': [{'name': 'Some Charter/Artist A - Song.zip'}, {'name': 'Loose Song.7z'},
+                          {'name': 'GITADORA/Tri-Boost/X - Y.zip'}]}
+        a, b, c = finish(sync.parse_archive_metadata(meta, src('djlain-1')), src('djlain-1'))
+        self.assertEqual((a['pack'], a['packKind']), ('Some Charter', 'folder'))
+        self.assertNotIn('pack', b)
+        self.assertEqual((c['pack'], c['packKind']), ('GITADORA / Tri-Boost', 'game'))
+
+    def test_fc2_pack_post(self):
+        source = src('fc2-qudamnet')
+        songs = finish(sync.parse_fc2_post(FC2_POST1, f'{FC2_BASE}/blog-entry-1.html', 'Summer  Pack 2024', source), source)
+        self.assertEqual(len(songs), 2)
+        self.assertEqual({(s['pack'], s['packKind']) for s in songs}, {('Summer Pack 2024', 'pack')})
+        # a single-song post (mirror links) is no pack
+        mirrors = FC2_POST1.replace('Song One / Band One', 'MediaFire').replace('Song Two', 'MEGA')
+        (m,) = finish(sync.parse_fc2_post(mirrors, f'{FC2_BASE}/blog-entry-1.html', 'Real Song / Real Band', source), source)
+        self.assertNotIn('pack', m)
+
+    def test_xlsx_tabs(self):
+        head = ['Title', 'Artist', 'Download']
+        data = build_xlsx([('Anime', [head, ['A Song', 'X', 'DL']], {'C2': DRIVE_A}),
+                           ('Sheet2', [head, ['B Song', 'Y', 'DL']], {'C2': DRIVE_B}),
+                           ('Vocaloid', [head, ['C Song', 'Z', 'DL']], {'C2': 'https://example.com/c.zip'})])
+        source = src('yuunagi')
+        a, b, c = finish(sync.parse_xlsx(data, source), source)
+        self.assertEqual((a['pack'], a['packKind']), ('Anime', 'pack'))
+        self.assertNotIn('pack', b)  # a generic tab name is no pack
+        self.assertEqual(b['genre'], 'Sheet2')
+        self.assertEqual((c['pack'], c['packKind']), ('Vocaloid', 'pack'))
+        (single,) = finish(sync.parse_xlsx(build_xlsx([('Anime', [head, ['A Song', 'X', 'DL']], {'C2': DRIVE_A})]), source), source)
+        self.assertNotIn('pack', single)  # a single tab: no pack
+
+    def test_dedupe_keeps_pack(self):
+        sheet = sync.make_song({'title': 'Real Title', 'artist': 'A', 'url': DRIVE_A, 'levels': {'ext': 7.1}}, src('yuunagi'))
+        folder = sync.make_song({'title': 'real title', 'url': DRIVE_A, 'pack': 'GITADORA / Tri-Boost',
+                                 'packKind': 'game'}, src('raelin30'))
+        (out,) = sync.dedupe([(folder, 'gdrive-folder'), (sheet, 'google-sheet')])
+        self.assertEqual(out['sourceId'], 'yuunagi')
+        self.assertEqual((out['pack'], out['packKind']), ('GITADORA / Tri-Boost', 'game'))
+        # the winner's own pack is kept
+        own = sync.make_song({'title': 'Real Title', 'url': DRIVE_A, 'levels': {'ext': 7.1}, 'pack': 'Mine',
+                              'packKind': 'pack'}, src('yuunagi'))
+        (out2,) = sync.dedupe([(folder, 'gdrive-folder'), (own, 'google-sheet')])
+        self.assertEqual((out2['pack'], out2['packKind']), ('Mine', 'pack'))
+
+    def test_shared_archive_packs(self):
+        # yuunagi pattern: a single-tab sheet where several rows link to one packed ZIP
+        lantern = 'https://drive.google.com/file/d/1LANTERNxxxxxxxxxxxxxxxxxxxxxxxxx/view?usp=sharing'
+        ray = 'https://drive.google.com/file/d/1RAYyyyyyyyyyyyyyyyyyyyyyyyyyyyyy/view?usp=sharing'
+        source = src('yuunagi')
+        rows = [{'title': t, 'url': lantern, 'filename': 'Magic Lantern releases.zip' if i == 1 else None}
+                for i, t in enumerate(['光の中へ', '青い春と西の空', '月並みに輝け', 'Lantern Four'])]
+        rows += [{'title': 'ray', 'url': ray, 'filename': 'ray.zip'},
+                 {'title': 'ray (short ver.)', 'url': ray},
+                 {'title': 'Solo', 'url': DRIVE_A},
+                 {'title': 'Solo Two', 'url': DRIVE_B},
+                 {'title': 'Solo Two', 'url': DRIVE_B}]  # a duplicate row is no pack
+        songs = sync.unique_uids(sync.tag_shared_archive_packs([sync.make_song(r, source) for r in rows]))
+        by = {}
+        for s in songs:
+            by.setdefault(s['title'], []).append(s)
+        for t in ['光の中へ', '青い春と西の空', '月並みに輝け', 'Lantern Four']:
+            self.assertEqual((by[t][0]['pack'], by[t][0]['packKind']), ('Magic Lantern releases', 'pack'))
+        self.assertEqual((by['ray'][0]['pack'], by['ray'][0]['packKind']), ('ray', 'pack'))
+        self.assertEqual(by['ray (short ver.)'][0]['pack'], 'ray')
+        self.assertNotIn('pack', by['Solo'][0])
+        self.assertNotIn('pack', by['Solo Two'][0])
+        self.assertEqual(len({s['uid'] for s in songs}), len(songs))
+        # a raw Drive folder listing of the single-song file still merges with its sheet row
+        listing = sync.make_song({'title': 'solo v2', 'url': DRIVE_A, 'filename': 'Solo.zip', 'size': 1234},
+                                 src('raelin30'))
+        # the same packed song listed by another source merges too
+        again = sync.make_song({'title': '光の中へ', 'url': lantern, 'size': 99}, src('raelin30'))
+        out = sync.dedupe([(s, 'google-sheet') for s in songs] + [(listing, 'gdrive-folder'),
+                                                                   (again, 'gdrive-folder')])
+        titles = [s['title'] for s in out]
+        self.assertEqual(sorted(titles), sorted(['光の中へ', '青い春と西の空', '月並みに輝け', 'Lantern Four',
+                                                 'ray', 'ray (short ver.)', 'Solo', 'Solo Two']))
+        solo = next(s for s in out if s['title'] == 'Solo')
+        self.assertEqual((solo['sourceId'], solo['filename'], solo['size']), ('yuunagi', 'Solo.zip', 1234))
+        hikari = next(s for s in out if s['title'] == '光の中へ')
+        self.assertEqual((hikari['sourceId'], hikari['size'], hikari['pack']), ('yuunagi', 99, 'Magic Lantern releases'))
+
+    def test_build_tags_shared_archives(self):
+        sources = [{'id': 'sheet', 'name': 'Sheet', 'type': 'fake'}]
+        tsuku = 'https://drive.google.com/file/d/1TSUKUzzzzzzzzzzzzzzzzzzzzzzzzzzz/view?usp=sharing'
+
+        def fake(source, timeout):
+            return [{'title': f'Song {i}', 'url': tsuku, 'filename': 'Tsukuyomi collection.zip'} for i in range(9)]
+        cat = sync.build_catalog(sources, fetchers={'fake': fake}, log=lambda *_: None)
+        self.assertEqual(len(cat['songs']), 9)
+        self.assertEqual({(s['pack'], s['packKind']) for s in cat['songs']}, {('Tsukuyomi collection', 'pack')})
+
+
 if __name__ == '__main__':
     unittest.main()
