@@ -1304,9 +1304,11 @@ function libSongItem(s, { pathChip = false } = {}) {
     boxPathText: pathChip ? boxPathText(songBox(s)) : '',
     matchHint: hint ? matchHintBadge(hint) : null,
     selected: settings.aesthetic !== 'modern' && s.id === selectedLibSongId,
+    previewing: s.id === libPreviewId,
     fmtSize, fmtLevel, songInfoText,
     onOpenChart: openChartFromLibrary,
     onSelectSong: (song) => selectLibSong(song.id),
+    onPreviewSong: (song, opts) => toggleLibPreview(song, opts),
     onMenu: showCardMenu,
     onOpenBox: (song) => { clearSearch(); enterBox(songBox(song)); },
     // Arcade: clicking the selected wheel row plays the showcase's difficulty.
@@ -6047,6 +6049,159 @@ function teardownYouTubePreview() {
   $('cat-yt-dock').hidden = true;
 }
 
+// ---- library: click-to-preview (AUDIO_CONTRACT §7) ----
+// Isolated from player.js's AudioContext. Prefers local #PREVIEW / BGM / GP
+// recording via standalone previewAudio (with a lazy isolated AudioContext +
+// SoundBank.decode fallback for Safari .ogg / BandJAM .xa blobs), else iTunes.
+
+let libPreviewId = null;
+let libPreviewGen = 0;
+let libPreviewBlobUrl = null;
+let libPreviewCtx = null;
+let libPreviewSource = null;
+let libPreviewStopTimer = 0;
+const LIB_PREVIEW_AUDIO_RE = /\.(mp3|m4a|aac|ogg|oga|wav|flac|xa)$/i;
+const isXaPath = (p) => /\.xa$/i.test(String(p || ''));
+
+function paintLibPreviewState() {
+  for (const li of el.songList.querySelectorAll(':scope > li[data-song-id]')) {
+    li.classList.toggle('is-previewing', libPreviewId != null && li.dataset.songId === libPreviewId);
+  }
+}
+
+async function resolveLibPreviewBlob(song) {
+  const stored = await getSongFiles(song.id);
+  if (!stored.length) return null;
+  const fileMap = new Map(stored.map((f) => [f.path, f.blob]));
+  // 1. Guitar Pro synced recording
+  if (song.sync?.audioPath && fileMap.has(song.sync.audioPath)) {
+    return { blob: fileMap.get(song.sync.audioPath), path: song.sync.audioPath, fullTrack: true };
+  }
+  // 2. Explicit #PREVIEW from the first DTX chart header
+  const firstChart = song.dtxs?.[0];
+  if (firstChart?.path && fileMap.has(firstChart.path)) {
+    try {
+      const h = parseDTX(await readText(fileMap.get(firstChart.path)), { headersOnly: true });
+      if (h.preview) {
+        const resolve = makeResolver(fileMap, dirname(firstChart.path));
+        const hit = resolve(h.preview);
+        if (hit && fileMap.has(hit)) return { blob: fileMap.get(hit), path: hit, fullTrack: false };
+      }
+    } catch { /* fall through to audio file scan */ }
+  }
+  // 3. Dedicated preview-named audio or largest BGM track (>= 100 KB)
+  let namedPre = null;
+  let namedBgm = null;
+  let largest = null;
+  for (const f of stored) {
+    if (!LIB_PREVIEW_AUDIO_RE.test(f.path)) continue;
+    const base = basename(f.path);
+    if (/\b(pre|preview)\b/i.test(base) && (!namedPre || f.blob.size > namedPre.blob.size)) {
+      namedPre = { blob: f.blob, path: f.path, fullTrack: false };
+    } else if (/\b(bgm|song|music|full|backing)\b/i.test(base) && (!namedBgm || f.blob.size > namedBgm.blob.size)) {
+      namedBgm = { blob: f.blob, path: f.path, fullTrack: true };
+    }
+    if (f.blob.size >= 100 * 1024 && (!largest || f.blob.size > largest.blob.size)) {
+      largest = { blob: f.blob, path: f.path, fullTrack: true };
+    }
+  }
+  return namedPre || namedBgm || largest;
+}
+
+async function playLibPreviewDecoded(blob, fullTrack, gen) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return false;
+  if (!libPreviewCtx || libPreviewCtx.state === 'closed') libPreviewCtx = new AC();
+  if (libPreviewCtx.state === 'suspended') await libPreviewCtx.resume();
+  const bank = new SoundBank(libPreviewCtx);
+  const buf = await bank.decode(blob);
+  if (gen !== libPreviewGen) return false;
+  const dur = buf.duration || 0;
+  const offset = fullTrack && dur > 45 ? Math.min(dur * 0.22, Math.max(0, dur - 30)) : 0;
+  const playDur = fullTrack ? Math.min(30, Math.max(0.1, dur - offset)) : Math.max(0.1, dur);
+  const src = libPreviewCtx.createBufferSource();
+  const gain = libPreviewCtx.createGain();
+  src.buffer = buf;
+  gain.gain.setValueAtTime(1, libPreviewCtx.currentTime);
+  if (playDur > 1.2) {
+    gain.gain.setValueAtTime(1, libPreviewCtx.currentTime + playDur - 0.6);
+    gain.gain.linearRampToValueAtTime(0, libPreviewCtx.currentTime + playDur);
+  }
+  src.connect(gain);
+  gain.connect(libPreviewCtx.destination);
+  libPreviewSource = src;
+  src.onended = () => { if (gen === libPreviewGen) stopPreview(); };
+  src.start(0, offset, playDur);
+  return true;
+}
+
+function toggleLibPreview(song, { toggle = true } = {}) {
+  if (!song?.id) return;
+  if (toggle && libPreviewId === song.id) { stopPreview(); return; }
+  if (!toggle && libPreviewId === song.id) return;
+  startLibPreview(song);
+}
+
+async function startLibPreview(song) {
+  stopPreview();
+  const gen = ++libPreviewGen;
+  libPreviewId = song.id;
+  paintLibPreviewState();
+  try {
+    const local = await resolveLibPreviewBlob(song);
+    if (gen !== libPreviewGen) return;
+    if (local) {
+      const canNative = !isXaPath(local.path) && (!isOggUrl(local.path) || !!previewAudio.canPlayType('audio/ogg'));
+      if (canNative) {
+        const url = URL.createObjectURL(local.blob);
+        libPreviewBlobUrl = url;
+        previewAudio.src = url;
+        if (local.fullTrack) {
+          const seekOnce = () => {
+            if (gen !== libPreviewGen) return;
+            const dur = previewAudio.duration;
+            if (Number.isFinite(dur) && dur > 45) {
+              try { previewAudio.currentTime = Math.min(dur * 0.22, Math.max(0, dur - 30)); } catch { /* ignore */ }
+            }
+          };
+          previewAudio.addEventListener('loadedmetadata', seekOnce, { once: true });
+          libPreviewStopTimer = setTimeout(() => { if (gen === libPreviewGen) stopPreview(); }, 30000);
+        }
+        try {
+          await previewAudio.play();
+          return;
+        } catch (err) {
+          if (gen !== libPreviewGen || err?.name === 'AbortError') return;
+          releasePreviewAudio();
+        }
+      }
+      if (await playLibPreviewDecoded(local.blob, local.fullTrack, gen)) return;
+    }
+    // Fallback for chart-only / keysound-only songs: stored preview URL or iTunes lookup
+    const fallbackUrl = safeUrl(song.previewUrl) || safeUrl(song.itunesPreviewUrl);
+    if (fallbackUrl) {
+      previewAudio.src = fallbackUrl;
+      await previewAudio.play();
+      return;
+    }
+    if (String(song.artist || '').trim()) {
+      const ac = new AbortController();
+      previewAbort = ac;
+      const url = await lookupItunesPreview({ title: song.title, artist: song.artist }, { signal: ac.signal });
+      previewAbort = null;
+      if (gen !== libPreviewGen) return;
+      if (url) {
+        previewAudio.src = url;
+        await previewAudio.play();
+        return;
+      }
+    }
+  } catch (err) {
+    if (err?.name !== 'AbortError') console.warn('library preview failed', err);
+  }
+  if (gen === libPreviewGen) stopPreview();
+}
+
 // Stop every tier at once (AUDIO_CONTRACT §7: on another preview, the stop
 // button, closing the catalog, opening the player or the editor).
 function stopPreview() {
@@ -6055,10 +6210,21 @@ function stopPreview() {
   previewEntry = null;
   previewMode = null;
   previewTier = null;
+  const hadLib = libPreviewId != null;
+  libPreviewId = null;
+  libPreviewGen++;
+  clearTimeout(libPreviewStopTimer);
+  libPreviewStopTimer = 0;
+  if (libPreviewSource) {
+    try { libPreviewSource.onended = null; libPreviewSource.stop(); libPreviewSource.disconnect(); } catch { /* ignore */ }
+    libPreviewSource = null;
+  }
   if (previewAbort) { previewAbort.abort(); previewAbort = null; }
   releasePreviewAudio();
+  if (libPreviewBlobUrl) { URL.revokeObjectURL(libPreviewBlobUrl); libPreviewBlobUrl = null; }
   teardownYouTubePreview();
   repaintCard(uid);
+  if (hadLib) paintLibPreviewState();
 }
 
 previewAudio.addEventListener('ended', () => stopPreview());
@@ -6276,6 +6442,7 @@ function catalogLibraryChanged() {
 // ---- catalog: screen ----
 
 async function openCatalog() {
+  stopPreview();
   if (openMenu) closeCardMenu();
   if (!el.screenPlayer.hidden) backToSelect(); // pauses; leaving the stage drops YouTube backing (§8)
   showScreen('catalog');

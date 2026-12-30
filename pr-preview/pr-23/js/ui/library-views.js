@@ -840,8 +840,8 @@ export function renderCatalogArcadeShowcase(container, {
 // ---- Song rows/cards -------------------------------------------------------
 
 export function renderSongItem(song, aesthetic = 'modern', {
-  pathChip = false, boxPathText = '', matchHint = null, selected = false,
-  fmtSize, fmtLevel, songInfoText, onOpenChart, onSelectSong, onMenu, onOpenBox,
+  pathChip = false, boxPathText = '', matchHint = null, selected = false, previewing = false,
+  fmtSize, fmtLevel, songInfoText, onOpenChart, onSelectSong, onPreviewSong = null, onMenu, onOpenBox,
   selectedChart = null, onPlaySelected = null, jacketUrl = null,
 } = {}) {
   const li = el('li');
@@ -897,7 +897,7 @@ export function renderSongItem(song, aesthetic = 'modern', {
     const charts = tieredCharts(song);
     const top = hardestChart(song);
     const topTier = top ? diffTier(chartName(top), song.dtxs.indexOf(top)) : 'bsc';
-    li.className = 'arcade-row' + (selected ? ' is-selected' : '');
+    li.className = 'arcade-row' + (selected ? ' is-selected' : '') + (previewing ? ' is-previewing' : '');
     li.dataset.tier = topTier;
     li.tabIndex = 0;
     li.setAttribute('aria-selected', String(!!selected));
@@ -934,7 +934,11 @@ export function renderSongItem(song, aesthetic = 'modern', {
       const d = (selectedChart && song.dtxs?.find((x) => x === selectedChart || x.path === selectedChart.path)) || top;
       if (d) onOpenChart?.(song, d);
     };
-    li.addEventListener('click', () => (li.classList.contains('is-selected') ? launch() : onSelectSong?.(song)));
+    li.addEventListener('click', (ev) => {
+      if (ev.target.closest('button, a, input, label, select, textarea')) return;
+      if (li.classList.contains('is-selected')) launch();
+      else { onSelectSong?.(song); onPreviewSong?.(song, { toggle: false }); }
+    });
     li.addEventListener('dblclick', launch);
     li.addEventListener('keydown', (e) => {
       if (e.target !== li) return;
@@ -945,7 +949,12 @@ export function renderSongItem(song, aesthetic = 'modern', {
   }
 
   // modern
-  li.className = 'song-card';
+  li.className = 'song-card' + (previewing ? ' is-previewing' : '');
+  li.addEventListener('click', (ev) => {
+    if (ev.target.closest('button, a, input, label, select, textarea')) return;
+    if (window.getSelection?.().toString()) return;
+    onPreviewSong?.(song, { toggle: true });
+  });
   const art = artTile(song, 'art', { jacketUrl, jacket: true });
   const hover = el('button', 'art-play');
   hover.type = 'button';
