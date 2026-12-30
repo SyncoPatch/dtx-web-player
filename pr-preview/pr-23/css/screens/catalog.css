@@ -581,6 +581,59 @@
       box-shadow: var(--shadow-1);
     }
   }
+  /* Persistent sidebar/topbar/tabbar already navigates between Library and
+     Catalog, so the redundant inline Back arrow is hidden in Modern & Arcade. */
+  [data-style="modern"] #cat-back,
+  [data-style="arcade"] #cat-back {
+    display: none;
+  }
+
+  /* Modern ≥820px: single unified Catalog toolbar row (no redundant heading). */
+  @media (min-width: 820px) {
+    [data-style="modern"] #screen-catalog .screen-header {
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: var(--sp-2);
+    }
+    [data-style="modern"] #screen-catalog .screen-header #cat-head { display: none; }
+    [data-style="modern"] #screen-catalog .screen-header .cat-views { order: 0; flex: none; }
+    [data-style="modern"] #screen-catalog .screen-header .cat-toolbar {
+      order: 1;
+      flex: 1 1 auto;
+      width: auto;
+      min-width: 0;
+    }
+    [data-style="modern"] #screen-catalog .screen-header .lib-toolbar { flex-wrap: nowrap; gap: 6px; }
+    [data-style="modern"] #screen-catalog .screen-header .search { flex: 1 1 180px; min-width: 120px; max-width: 460px; }
+    [data-style="modern"] #screen-catalog .screen-header .screen-actions { order: 2; flex: none; flex-wrap: nowrap; gap: 6px; }
+  }
+
+  [data-style="modern"] #screen-catalog .cat-card {
+    position: relative;
+  }
+  [data-style="modern"] #screen-catalog .cat-card .cat-side input[type="checkbox"] {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 2;
+    opacity: 0.45;
+  }
+  [data-style="modern"] #screen-catalog .cat-card:hover .cat-side input[type="checkbox"],
+  [data-style="modern"] #screen-catalog .cat-card:focus-within .cat-side input[type="checkbox"],
+  [data-style="modern"] #screen-catalog .cat-card.selected .cat-side input[type="checkbox"] {
+    opacity: 1;
+  }
+  [data-style="modern"] #screen-catalog .cat-card:not(.no-side):has(.cat-side input[type="checkbox"]:not([hidden])) .cat-title {
+    padding-right: 26px;
+  }
+  [data-style="modern"] #screen-catalog .cat-card:not(:has(.cat-banner)) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  [data-style="modern"] #screen-catalog .cat-card:not(:has(.cat-banner)) .cat-side {
+    width: 0;
+    height: 0;
+    overflow: visible;
+  }
   [data-style="modern"] #screen-catalog .cat-card.selected {
     border-color: var(--accent);
     background: color-mix(in srgb, var(--accent) 7%, var(--surface-1));
@@ -607,7 +660,36 @@
     background: var(--accent-soft);
   }
   [data-style="modern"] #screen-catalog .cat-pack { border-style: dashed; border-color: var(--border); background: transparent; }
-  [data-style="modern"] #screen-catalog .cat-lv { border-radius: 6px; }
+  /* Consistent difficulty chips matching Modern Library's calm tinted dot pills. */
+  [data-style="modern"] #screen-catalog .cat-lv {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--diff) 12%, var(--surface-2));
+    border: 1px solid color-mix(in srgb, var(--diff) 32%, transparent);
+    color: var(--text);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  [data-style="modern"] #screen-catalog .cat-lv::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--diff);
+    flex: none;
+  }
+  [data-mode="light"][data-style="modern"] #screen-catalog .cat-lv {
+    background: color-mix(in srgb, var(--diff) 10%, var(--surface-1));
+    border-color: color-mix(in srgb, var(--diff) 48%, var(--border));
+    color: var(--text);
+  }
+  [data-mode="light"][data-style="modern"] #screen-catalog .cat-lv::before {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--diff) 70%, #000);
+  }
   [data-style="modern"] #screen-catalog #cat-filters :is(select, input) { border-radius: 8px; }
   /* Batch bar stays quiet so songs are front and centre. */
   [data-style="modern"] #screen-catalog .cat-batch {
@@ -616,6 +698,11 @@
     border-bottom: 1px solid var(--border);
     background: transparent;
     box-shadow: none;
+  }
+  .cat-batch .cat-status {
+    margin-right: var(--sp-2);
+    font-size: var(--fs-xs);
+    color: var(--text-3);
   }
   [data-style="modern"] #screen-catalog .cat-actions .btn,
   [data-style="modern"] #screen-catalog .cat-pack-acts .btn { border-radius: 10px; }
@@ -744,9 +831,19 @@
     transition: transform var(--dur-2) var(--ease-out), margin-left var(--dur-2) var(--ease-out),
       border-color var(--dur-1), background-color var(--dur-1);
   }
-  /* Skin "5_bar score.png" behind the bar text. */
+  /* Skin "5_bar score.png" behind the bar text: mode-aware readability scrim
+     + right-anchored cover so the left jacket cutout never slices titles. */
   [data-style="arcade"][data-has-menu-skin="true"] .cat-card {
-    background: var(--skin-bar-score, none) center / 100% 100% no-repeat, var(--surface-1);
+    background:
+      linear-gradient(90deg, rgba(12, 15, 22, 0.80) 0%, rgba(12, 15, 22, 0.64) 60%, rgba(12, 15, 22, 0.48) 100%),
+      var(--skin-bar-score, none) right center / cover no-repeat,
+      var(--surface-1);
+  }
+  [data-style="arcade"][data-mode="light"][data-has-menu-skin="true"] .cat-card {
+    background:
+      linear-gradient(90deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.86) 62%, rgba(255, 255, 255, 0.74) 100%),
+      var(--skin-bar-score, none) right center / cover no-repeat,
+      var(--surface-1);
   }
   /* 3px right-edge accent stripe. */
   [data-style="arcade"] .cat-card::after {
@@ -775,18 +872,19 @@
   }
   [data-style="arcade"] .cat-artist { font-size: 12px; color: var(--text-2); }
   [data-style="arcade"] .cat-lv {
-    min-width: 54px;
-    padding: 1px 8px;
+    min-width: auto;
+    padding: 1px 6px;
     border: 1px solid color-mix(in srgb, var(--diff) 55%, transparent);
     border-radius: 2px;
     background: color-mix(in srgb, var(--diff) 16%, transparent);
     box-shadow: none;
     color: var(--text);
     font-family: var(--arc-num, var(--font-display));
-    font-size: 16px;
+    font-size: 12.5px;
     font-weight: 700;
     text-align: center;
     text-shadow: none;
+    white-space: nowrap;
   }
 
   /* ==== Arcade: split-screen music select ===============================
@@ -811,10 +909,9 @@
   }
 
   @media (min-width: 820px) {
-    /* 40px utility rail (shared rail rules live in library.css): back ·
-       status · Songs/Packs · search/filters/sort/group · Sources · Refresh. */
-    [data-style="arcade"] #screen-catalog .screen-header .cat-head { flex: 0 1 auto; min-width: 0; max-width: 200px; }
-    [data-style="arcade"] #screen-catalog .screen-header .cat-status { font-size: 10px; letter-spacing: 0.06em; }
+    /* 40px utility rail: Songs/Packs · search/filters/sort/group · Sources · Refresh.
+       #cat-head and #cat-back are hidden; #cat-status lives quietly in .cat-batch. */
+    [data-style="arcade"] #screen-catalog .screen-header #cat-head { display: none; }
     [data-style="arcade"] #screen-catalog .screen-header .cat-views { flex: none; }
     [data-style="arcade"] #screen-catalog .screen-header .cat-toolbar { order: 1; flex: 1 1 auto; width: auto; min-width: 0; }
     [data-style="arcade"] #screen-catalog .screen-header .screen-actions { order: 2; flex: none; }
@@ -1108,7 +1205,16 @@
     transform: none;
   }
   [data-style="arcade"][data-has-menu-skin="true"] #cat-list .cat-card.is-active {
-    background: var(--skin-bar-selected, none) center / 100% 100% no-repeat, var(--surface-2);
+    background:
+      linear-gradient(90deg, rgba(20, 24, 34, 0.76) 0%, rgba(20, 24, 34, 0.58) 60%, rgba(20, 24, 34, 0.44) 100%),
+      var(--skin-bar-selected, none) right center / cover no-repeat,
+      var(--surface-2);
+  }
+  [data-style="arcade"][data-mode="light"][data-has-menu-skin="true"] #cat-list .cat-card.is-active {
+    background:
+      linear-gradient(90deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.86) 62%, rgba(255, 255, 255, 0.76) 100%),
+      var(--skin-bar-selected, none) right center / cover no-repeat,
+      var(--surface-2);
   }
   [data-style="arcade"] #cat-list .cat-card.is-active::after { background: var(--accent); }
   [data-style="arcade"] #cat-list .cat-card.is-active .cat-title { font-weight: var(--fw-bold); }
@@ -1142,13 +1248,16 @@
   }
   [data-style="arcade"] #cat-list .cat-group-counts { color: var(--text-2); }
 
-  /* With the showcase present the bars stay compact: the monitor carries
-     charter, pack, meta, preview and the full level deck. */
+  /* With the showcase present, hide verbose meta/pack/charter/preview on the
+     row while showing ALL available difficulty chips cleanly side by side. */
   [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-card :is(.cat-meta, .cat-pack, .cat-charter) {
     display: none;
   }
-  [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-lv:not(:last-child) {
-    display: none;
+  [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-main > .cat-levels {
+    gap: 3px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    max-width: 240px;
   }
   [data-style="arcade"] #screen-catalog:has(#cat-arcade-showcase:not([hidden])) #cat-list .cat-actions > :not(.cat-push) {
     display: none;

@@ -768,6 +768,36 @@
     gap: 5px;
     margin-top: 6px;
   }
+  /* Prevent 3+1 orphan wrap on 4-chart Modern grid cards: keep all 4 tinted
+     pills cleanly aligned on a single row; balance 5+ charts in a 3-col grid. */
+  [data-style="modern"] .song-grid[data-view="grid"] .modern-levels:has(> :nth-child(4)):not(:has(> :nth-child(5))) {
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+  [data-style="modern"] .song-grid[data-view="grid"] .modern-levels:has(> :nth-child(4)):not(:has(> :nth-child(5))) .modern-lv-chip {
+    flex: 1 1 0;
+    min-width: 0;
+    justify-content: center;
+    padding: 0 3px;
+    gap: 3px;
+    font-size: 11px;
+  }
+  [data-style="modern"] .song-grid[data-view="grid"] .modern-levels:has(> :nth-child(4)):not(:has(> :nth-child(5))) .modern-lv-dot {
+    width: 5px;
+    height: 5px;
+  }
+  [data-style="modern"] .song-grid[data-view="grid"] .modern-levels:has(> :nth-child(5)) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+  }
+  [data-style="modern"] .song-grid[data-view="grid"] .modern-levels:has(> :nth-child(5)) .modern-lv-chip {
+    min-width: 0;
+    justify-content: center;
+    padding: 0 4px;
+    gap: 3px;
+    font-size: 11px;
+  }
   [data-style="modern"] .modern-lv-chip {
     --diff: var(--accent);
     display: inline-flex;
@@ -834,6 +864,7 @@
     position: absolute;
     right: 8px;
     bottom: 8px;
+    z-index: 3;
     display: grid;
     place-items: center;
     width: 44px;
@@ -845,6 +876,20 @@
     opacity: 0;
     transform: translateY(6px) scale(0.92);
     transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out);
+  }
+  [data-style="modern"] .song-grid[data-view="grid"] .art-mono-mark {
+    transition: opacity var(--dur-1) var(--ease-out);
+  }
+  @media (hover: hover) {
+    [data-style="modern"] .song-grid[data-view="grid"] .song-card:hover .art-mono-mark,
+    [data-style="modern"] .song-grid[data-view="grid"] .song-card:focus-within .art-mono-mark {
+      opacity: 0;
+    }
+  }
+  @media (hover: none) {
+    [data-style="modern"] .song-grid[data-view="grid"] .art-mono-mark {
+      opacity: 0;
+    }
   }
   .art-play .icon { width: 20px; height: 20px; margin-left: 2px; }
   .song-card:hover .art-play,
@@ -1068,6 +1113,43 @@
       max-width: none;
       padding: 0;
       overflow: hidden;
+    }
+  }
+
+  /* Modern ≥820px: sidebar already marks Library, so hide the duplicate root
+     crumb and unify Search · Filters · Sort · View · Import/New box/Export
+     into one clean horizontal row. Nested Box breadcrumbs still appear above. */
+  @media (min-width: 820px) {
+    [data-style="modern"] #screen-select .screen-header {
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--sp-2) var(--sp-3);
+    }
+    [data-style="modern"] #screen-select .screen-header #lib-crumbs:not(:has(.crumb-sep)) {
+      display: none;
+    }
+    [data-style="modern"] #screen-select .screen-header #lib-crumbs:has(.crumb-sep) {
+      flex: 1 0 100%;
+      order: 0;
+      min-height: 28px;
+      font-size: var(--fs-md);
+    }
+    [data-style="modern"] #screen-select .screen-header .lib-toolbar {
+      order: 1;
+      flex: 1 1 420px;
+      width: auto;
+      min-width: 0;
+      flex-wrap: nowrap;
+    }
+    [data-style="modern"] #screen-select .screen-header .lib-toolbar .search {
+      flex: 1 1 200px;
+      min-width: 140px;
+      max-width: 520px;
+    }
+    [data-style="modern"] #screen-select .screen-header .lib-actions {
+      order: 2;
+      flex: none;
+      flex-wrap: nowrap;
     }
   }
 
@@ -2164,12 +2246,33 @@
   }
   [data-style="arcade"] .arcade-row.is-selected .arc-row-thumb { width: 50px; height: 50px; }
   [data-style="arcade"] .arcade-row.is-selected .song-title { font-weight: var(--fw-bold); }
-  /* Skin "5_bar score.png" / "5_bar selected.png" behind the bar text. */
+  /* Skin "5_bar score.png" / "5_bar selected.png" behind the bar text:
+     anchor right & veil with a mode-aware readability scrim so the skin's
+     baked-in left jacket cutout never slices through titles or breaks Light
+     mode ink contrast. */
   [data-style="arcade"][data-has-menu-skin="true"] .arcade-row {
-    background: var(--skin-bar-score, none) center / 100% 100% no-repeat, var(--surface-1);
+    background:
+      linear-gradient(90deg, rgba(12, 15, 22, 0.80) 0%, rgba(12, 15, 22, 0.64) 60%, rgba(12, 15, 22, 0.48) 100%),
+      var(--skin-bar-score, none) right center / cover no-repeat,
+      var(--surface-1);
   }
   [data-style="arcade"][data-has-menu-skin="true"] .arcade-row.is-selected {
-    background: var(--skin-bar-selected, none) center / 100% 100% no-repeat, var(--surface-2);
+    background:
+      linear-gradient(90deg, rgba(20, 24, 34, 0.76) 0%, rgba(20, 24, 34, 0.58) 60%, rgba(20, 24, 34, 0.44) 100%),
+      var(--skin-bar-selected, none) right center / cover no-repeat,
+      var(--surface-2);
+  }
+  [data-style="arcade"][data-mode="light"][data-has-menu-skin="true"] .arcade-row {
+    background:
+      linear-gradient(90deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.86) 62%, rgba(255, 255, 255, 0.74) 100%),
+      var(--skin-bar-score, none) right center / cover no-repeat,
+      var(--surface-1);
+  }
+  [data-style="arcade"][data-mode="light"][data-has-menu-skin="true"] .arcade-row.is-selected {
+    background:
+      linear-gradient(90deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.86) 62%, rgba(255, 255, 255, 0.76) 100%),
+      var(--skin-bar-selected, none) right center / cover no-repeat,
+      var(--surface-2);
   }
 
   /* ---- Folder bars (.box-card in the wheel) --------------------------- */
