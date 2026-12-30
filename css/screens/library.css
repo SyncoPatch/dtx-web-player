@@ -703,6 +703,7 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-lg, 14px);
     background: var(--surface-1);
+    cursor: pointer;
     contain-intrinsic-size: auto 330px;
     transition: transform var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out),
       background-color var(--dur-2), border-color var(--dur-2);
@@ -711,6 +712,13 @@
   [data-style="modern"] .song-grid[data-view="grid"] .song-card:focus-within {
     background: var(--surface-2);
     border-color: var(--border-strong);
+  }
+  [data-style="modern"] .song-card.is-previewing {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  [data-style="modern"] .song-grid[data-view="list"] .song-card {
+    cursor: pointer;
   }
   [data-style="modern"] .song-grid[data-view="grid"] .song-card .art {
     width: 100%;
