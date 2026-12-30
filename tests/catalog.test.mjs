@@ -1726,6 +1726,8 @@ const QUALITY_INDEX = {
     fm2: { m: 'fm', s: 81, st: 4.1, sy: 70, fi: 84, cr: 85, in: 90 },
     fm3: { m: 'fm', s: 66, st: 3.3, sy: 50, fi: 60, cr: 80, in: 80 },
     stem1: { m: 'sm', s: 99, st: 5, cr: 90, in: 100 },
+    stem2: { m: 'sm', cr: 80, in: 100 },
+    stem3: { m: 'sm', cr: 85, in: 85 },
     st1: { m: 'no', cr: 70, in: 60 },
   },
   meta: {
@@ -1774,25 +1776,28 @@ test('applyQualityIndex backfills .dtx metadata without overwriting source value
   assert.equal(keep.noAudio, true); // na: true flags a chart-only package
 });
 
-test('filterCatalog: rating sort keeps unrated / stem charts last; minRating filter', () => {
+test('filterCatalog: rating sort ranks stem first (desc), full-mix first (asc), unrated last; minRating filter', () => {
   const entries = [
     pe('fm1', { title: 'A' }),
-    pe('stem1', { title: 'B' }),
+    pe('stem1', { title: 'B' }), // craft 90 / integrity 100 -> 92.5
     pe('fm3', { title: 'C' }),
     pe('none', { title: 'D' }),
     pe('fm2', { title: 'E' }),
     pe('st1', { title: 'F' }),
     pe('none2', { title: 'G', quality: { mode: 'full-mix', score: null, stars: null } }),
+    pe('stem3', { title: 'H' }), // 85 / 85 -> 85 (ties stem2; byTitle breaks it)
+    pe('stem2', { title: 'I' }), // 80 / 100 -> 85
   ];
   applyQualityIndex(entries, QUALITY_INDEX);
   const ids = (opts) => filterCatalog(entries, opts).map((e) => e.uid).join(',');
   assert.equal(defaultSortDir('rating'), 'desc');
-  assert.equal(ids({ sort: 'rating' }), 'fm1,fm2,fm3,stem1,none,st1,none2');
-  assert.equal(ids({ sort: 'rating', sortDir: 'desc' }), 'fm1,fm2,fm3,stem1,none,st1,none2');
-  assert.equal(ids({ sort: 'rating', sortDir: 'asc' }), 'fm3,fm2,fm1,stem1,none,st1,none2');
+  const desc = 'stem1,stem3,stem2,fm1,fm2,fm3,none,st1,none2';
+  assert.equal(ids({ sort: 'rating' }), desc);
+  assert.equal(ids({ sort: 'rating', sortDir: 'desc' }), desc);
+  assert.equal(ids({ sort: 'rating', sortDir: 'asc' }), 'fm3,fm2,fm1,stem3,stem2,stem1,none,st1,none2');
   assert.equal(ids({ minRating: '4.5', sort: 'title' }), 'fm1');
   assert.equal(ids({ minRating: 4.0, sort: 'title' }), 'fm1,fm2');
   assert.equal(ids({ minRating: '3.0', sort: 'rating' }), 'fm1,fm2,fm3');
-  assert.equal(ids({ minRating: 'stem', sort: 'title' }), 'stem1');
+  assert.equal(ids({ minRating: 'stem', sort: 'title' }), 'stem1,stem3,stem2');
   assert.equal(ids({ minRating: '', sort: 'title' }).split(',').length, entries.length);
 });

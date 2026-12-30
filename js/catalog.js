@@ -1359,8 +1359,12 @@ function byText(a, b, s) {
 const byTitle = (a, b) => coll.compare(a.title, b.title) || coll.compare(a.artist, b.artist);
 const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0);
 const packLabel = (e) => packKeyOf(e)?.label || '';
-// Rating tiers: audio-rated full-mix (0), stem (1), static / unrated (2). Tiers never flip with direction.
-const ratingTier = (e) => (e.quality?.mode === 'full-mix' && e.quality.score != null ? 0 : e.quality?.mode === 'stem' ? 1 : 2);
+// Rating tiers: desc = stem (0), audio-rated full-mix (1), static / unrated (2);
+// asc = full-mix (0), stem (1), static / unrated (2). Static / unrated always sorts last.
+const isStemRated = (e) => e.quality?.mode === 'stem';
+const isFullMixRated = (e) => e.quality?.mode === 'full-mix' && e.quality.score != null;
+const ratingTier = (e, s) => (isStemRated(e) ? (s < 0 ? 0 : 1) : isFullMixRated(e) ? (s < 0 ? 1 : 0) : 2);
+const stemValue = (e) => (e.quality.craft ?? 0) * 0.75 + (e.quality.integrity ?? 0) * 0.25;
 
 // sort -> (a, b, s) comparator; s = 1 ascending, -1 descending.
 const CATALOG_SORTS = {
@@ -1371,9 +1375,11 @@ const CATALOG_SORTS = {
   level: (a, b, s) => byNum(a.level, b.level, s) || byTitle(a, b),
   bpm: (a, b, s) => byNum(a.bpm, b.bpm, s) || byTitle(a, b),
   rating: (a, b, s) => {
-    const ta = ratingTier(a), tb = ratingTier(b);
+    const ta = ratingTier(a, s), tb = ratingTier(b, s);
     if (ta !== tb) return ta - tb;
-    return (ta === 0 ? s * (a.quality.score - b.quality.score) : 0) || byTitle(a, b);
+    if (isStemRated(a)) return s * (stemValue(a) - stemValue(b)) || byTitle(a, b);
+    if (isFullMixRated(a)) return s * (a.quality.score - b.quality.score) || byTitle(a, b);
+    return byTitle(a, b);
   },
   pack: (a, b, s) => byText(packLabel(a), packLabel(b), s) || coll.compare(a.sourceId || '', b.sourceId || '') || byOrder(a, b) || byTitle(a, b),
 };
