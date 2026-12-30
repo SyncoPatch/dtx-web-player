@@ -6062,10 +6062,21 @@ let libPreviewSource = null;
 let libPreviewStopTimer = 0;
 const LIB_PREVIEW_AUDIO_RE = /\.(mp3|m4a|aac|ogg|oga|wav|flac|xa)$/i;
 const isXaPath = (p) => /\.xa$/i.test(String(p || ''));
+const AUDIO_MIME_BY_EXT = {
+  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.opus': 'audio/ogg',
+  '.wav': 'audio/wav', '.flac': 'audio/flac', '.webm': 'audio/webm',
+};
+function typedAudioBlob(blob, path) {
+  if (blob?.type) return blob;
+  const m = String(path || '').toLowerCase().match(/\.[a-z0-9]+$/);
+  const type = m ? AUDIO_MIME_BY_EXT[m[0]] : '';
+  return type ? new Blob([blob], { type }) : blob;
+}
 
 function paintLibPreviewState() {
   for (const li of el.songList.querySelectorAll(':scope > li[data-song-id]')) {
-    li.classList.toggle('is-previewing', libPreviewId != null && li.dataset.songId === libPreviewId);
+    li.classList.toggle('is-previewing', libPreviewId != null && li.dataset.songId === String(libPreviewId));
   }
 }
 
@@ -6073,35 +6084,51 @@ async function resolveLibPreviewBlob(song) {
   const stored = await getSongFiles(song.id);
   if (!stored.length) return null;
   const fileMap = new Map(stored.map((f) => [f.path, f.blob]));
+  // pathMap maps path -> { path, blob } so makeResolver returns both path and blob!
+  const pathMap = new Map(stored.map((f) => [f.path, f]));
   // 1. Guitar Pro synced recording
   if (song.sync?.audioPath && fileMap.has(song.sync.audioPath)) {
     return { blob: fileMap.get(song.sync.audioPath), path: song.sync.audioPath, fullTrack: true };
   }
-  // 2. Explicit #PREVIEW from the first DTX chart header
+  // 2. Attached DTX backing recording
+  const attached = attachedDtxAudio(song, fileMap);
+  if (attached) {
+    return { blob: fileMap.get(attached.path), path: attached.path, fullTrack: true };
+  }
+  // 3. Explicit #PREVIEW or BGM channel (0x01) WAV from the first DTX chart
   const firstChart = song.dtxs?.[0];
   if (firstChart?.path && fileMap.has(firstChart.path)) {
     try {
-      const h = parseDTX(await readText(fileMap.get(firstChart.path)), { headersOnly: true });
-      if (h.preview) {
-        const resolve = makeResolver(fileMap, dirname(firstChart.path));
-        const hit = resolve(h.preview);
-        if (hit && fileMap.has(hit)) return { blob: fileMap.get(hit), path: hit, fullTrack: false };
+      const resolve = makeResolver(pathMap, dirname(firstChart.path));
+      const dtx = parseDTX(await readText(fileMap.get(firstChart.path)));
+      if (dtx.preview) {
+        const hit = resolve(dtx.preview);
+        if (hit?.blob) return { blob: hit.blob, path: hit.path, fullTrack: false };
+      }
+      // First BGM chip (channel 0x01) is the song's backing track
+      for (const c of dtx.chips) {
+        if (c.ch !== 0x01) continue;
+        const def = dtx.wavs.get(c.wav);
+        if (!def?.file) continue;
+        const hit = resolve(def.file);
+        if (hit?.blob) return { blob: hit.blob, path: hit.path, fullTrack: true };
       }
     } catch { /* fall through to audio file scan */ }
   }
-  // 3. Dedicated preview-named audio or largest BGM track (>= 100 KB)
+  // 4. Preview-named clip, BGM-named file, or largest non-drum-stem audio (>= 24 KB)
   let namedPre = null;
   let namedBgm = null;
   let largest = null;
   for (const f of stored) {
     if (!LIB_PREVIEW_AUDIO_RE.test(f.path)) continue;
     const base = basename(f.path);
-    if (/\b(pre|preview)\b/i.test(base) && (!namedPre || f.blob.size > namedPre.blob.size)) {
+    if (/(^|[^a-z])(pre|preview)([^a-z]|$)/i.test(base) && (!namedPre || f.blob.size > namedPre.blob.size)) {
       namedPre = { blob: f.blob, path: f.path, fullTrack: false };
-    } else if (/\b(bgm|song|music|full|backing)\b/i.test(base) && (!namedBgm || f.blob.size > namedBgm.blob.size)) {
+    } else if (/(^|[^a-z])(bgm|song|music|full|backing)([^a-z]|$)/i.test(base) && (!namedBgm || f.blob.size > namedBgm.blob.size)) {
       namedBgm = { blob: f.blob, path: f.path, fullTrack: true };
     }
-    if (f.blob.size >= 100 * 1024 && (!largest || f.blob.size > largest.blob.size)) {
+    const isDrumStem = /(^|\/)_?stems\/drums\./i.test(f.path);
+    if (!isDrumStem && f.blob.size >= 24 * 1024 && (!largest || f.blob.size > largest.blob.size)) {
       largest = { blob: f.blob, path: f.path, fullTrack: true };
     }
   }
@@ -6117,6 +6144,7 @@ async function playLibPreviewDecoded(blob, fullTrack, gen) {
   const buf = await bank.decode(blob);
   if (gen !== libPreviewGen) return false;
   const dur = buf.duration || 0;
+  if (dur <= 0.05) return false;
   const offset = fullTrack && dur > 45 ? Math.min(dur * 0.22, Math.max(0, dur - 30)) : 0;
   const playDur = fullTrack ? Math.min(30, Math.max(0.1, dur - offset)) : Math.max(0.1, dur);
   const src = libPreviewCtx.createBufferSource();
@@ -6147,13 +6175,22 @@ async function startLibPreview(song) {
   const gen = ++libPreviewGen;
   libPreviewId = song.id;
   paintLibPreviewState();
+  // Unlock standalone preview AudioContext synchronously inside the click
+  // gesture so Safari/iPadOS .ogg / .xa decoding never stalls after await.
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (AC) {
+    try {
+      if (!libPreviewCtx || libPreviewCtx.state === 'closed') libPreviewCtx = new AC();
+      if (libPreviewCtx.state === 'suspended') libPreviewCtx.resume().catch(() => {});
+    } catch { /* ignore */ }
+  }
   try {
     const local = await resolveLibPreviewBlob(song);
     if (gen !== libPreviewGen) return;
     if (local) {
       const canNative = !isXaPath(local.path) && (!isOggUrl(local.path) || !!previewAudio.canPlayType('audio/ogg'));
       if (canNative) {
-        const url = URL.createObjectURL(local.blob);
+        const url = URL.createObjectURL(typedAudioBlob(local.blob, local.path));
         libPreviewBlobUrl = url;
         previewAudio.src = url;
         if (local.fullTrack) {
@@ -6172,7 +6209,10 @@ async function startLibPreview(song) {
           return;
         } catch (err) {
           if (gen !== libPreviewGen || err?.name === 'AbortError') return;
+          clearTimeout(libPreviewStopTimer);
+          libPreviewStopTimer = 0;
           releasePreviewAudio();
+          if (libPreviewBlobUrl) { URL.revokeObjectURL(libPreviewBlobUrl); libPreviewBlobUrl = null; }
         }
       }
       if (await playLibPreviewDecoded(local.blob, local.fullTrack, gen)) return;
