@@ -153,7 +153,11 @@ class TestLeftOvers(unittest.TestCase):
         self.assertEqual(a.fill('GITADORA NEX+AGE', ['Gurenge', 'SADAME']), {'Gurenge': 'LiSA', 'SADAME': '池田山葵'})
         self.assertEqual(a.fill('DrumMania V6', ['Gurenge']), {})        # another release's song
         self.assertEqual(artists(['Light', 'A', ['nexage']]).fill('GITADORA NEX+AGE', ['Gurenge']), {})
-        for release in wiki.SAME_SONG:
+        a = artists(['SA-DA-ME', 'good-cool', ['dm9'], 9], ['SA-DA-ME', 'School', ['dm9'], 5])
+        self.assertEqual(a.fill('drummania 9thMIX', ['SA-DA-ME']), {'SA-DA-ME': 'good-cool feat. すわひでお'})
+        self.assertEqual(a.fill('DrumMania XG2', ['Okuru Kotoba']), {'Okuru Kotoba': 'FLOW'})
+        self.assertEqual(a.fill('DrumMania V', ['Okuru Kotoba']), {})
+        for release in (*wiki.SAME_SONG, *wiki.KNOWN_ARTIST):
             self.assertRegex(release, r'^(dm\d+|v\d?|xg\d?|eemall)$|^(' + '|'.join(wiki._GITADORA) + ')$')
 
     def test_a_song_listed_twice_is_one_song(self):
@@ -182,10 +186,10 @@ class TestEnrich(unittest.TestCase):
         self.assertEqual(en.cache['bemaniwiki']['ts'], NOW)
 
     def test_no_same_title_guess_for_a_song_the_wiki_cannot_settle(self):
-        rows = [['Sadame', 'Yamaaoi', ['nexage'], 1], ['SA-DA-ME', 'good-cool', ['dm9'], 9], ['SA-DA-ME', 'School', ['dm9'], 5]]
+        rows = [['Sadame', 'Yamaaoi', ['nexage'], 1], ['SA-DA-ME', 'good-cool', ['v'], 9], ['SA-DA-ME', 'School', ['v'], 5]]
         a = wiki.SongArtists(rows, enrich.key_of, lambda s: None, enrich._edit_close)
         songs = [{'uid': str(i), 'title': t, 'pack': p, 'packKind': 'game', 'sourceId': 'approved-official-od'}
-                 for i, (t, p) in enumerate((('Sadame', 'GITADORA NEX+AGE'), ('SA-DA-ME', 'drummania 9thMIX')))]
+                 for i, (t, p) in enumerate((('Sadame', 'GITADORA NEX+AGE'), ('SA-DA-ME', 'DrumMania V')))]
         songs, recs = enrich.apply_wiki_artists(songs, a)
         self.assertEqual(recs, {'0': {'ar': 'Yamaaoi'}})
         self.assertNotIn('ar', enrich.backfill(songs).get('1', {}))

@@ -225,7 +225,8 @@ with `pykakasi` installed), and a near spelling counts only within the release a
 only when one song is clearly closest. What is still left on both sides is paired
 up, surest first: English titles with katakana by their consonants ("Blue Bird" /
 ブルーバード), and shortened titles with the start of the full one. Titles that no rule
-can match ("Gurenge" / 紅蓮華) are in `SAME_SONG`, checked by hand. A title with two
+can match ("Gurenge" / 紅蓮華) are in `SAME_SONG`, and
+artists the wiki lacks or disagrees on in `KNOWN_ARTIST`, both checked by hand. A title with two
 different artists is left blank. If the wiki can't be read, the cached lists stay in use.
 
 `rate.mjs --search-index <search-index.json>` spends up to half of each run on

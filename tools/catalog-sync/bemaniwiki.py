@@ -238,6 +238,12 @@ SAME_SONG = {
     'galaxywavedelta': {'Ryuu Ginzureba Kumo Okori': '龍吟雲起 虎嘯風生 feat. Nana Takahashi / 709sec.', 'VENOM': 'VENΦM'},
 }
 
+# Artists confirmed by hand where the wiki names two, or lacks the song. release -> {the pack's title: artist}
+KNOWN_ARTIST = {
+    'dm9': {'SA-DA-ME': 'good-cool feat. すわひでお'},
+    'xg2': {'Okuru Kotoba': 'FLOW'},        # 贈る言葉, covered by PON
+}
+
 
 def _alike(a, b):
     return SequenceMatcher(None, a, b, autojunk=False).ratio()
@@ -387,4 +393,6 @@ class SongArtists:
         found.update({t: self._nearest(t, left) for t, rows in found.items() if not rows})
         found.update(self._pair_left([t for t, rows in found.items() if not rows], unclaimed()))
         picked = {t: self._pick(rows, release) for t, rows in found.items() if rows}
+        known = {self.key(t): artist for t, artist in KNOWN_ARTIST.get(release, {}).items()}
+        picked.update({t: known[self.key(t)] for t in titles if self.key(t) in known})
         return {t: artist for t, artist in picked.items() if artist}
