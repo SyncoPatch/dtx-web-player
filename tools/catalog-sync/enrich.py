@@ -305,6 +305,13 @@ class Readings:
             return out
         return self._romaji_fallback(text)
 
+    def others(self, text):
+        """Less usual romanizations: every kanji in its on reading, and pinyin for a title without kana."""
+        nf = unicodedata.normalize('NFKC', _s(text))
+        if not RE_HAN_RUN.search(nf):
+            return []
+        return [self._romaji_fallback(nf)] + ([] if RE_KANA.search(nf) else [self.pinyin(nf)])
+
     def _romaji_fallback(self, nf):
         out = []
         for chunk in fold_text(nf).split(' '):
@@ -950,7 +957,7 @@ class Enricher:
             if rows:
                 self.cache['bemaniwiki'] = {'v': bemaniwiki.VERSION, 'ts': int(self.now()), 'rows': rows}
         rows = (self.cache.get('bemaniwiki') or {}).get('rows')
-        return bemaniwiki.SongArtists(rows, self.key, self.readings.romaji, _edit_close) if rows else None
+        return bemaniwiki.SongArtists(rows, self.key, self.readings.romaji, _edit_close, self.readings.others) if rows else None
 
     def run(self, catalog, max_lookups=0, new_uids=None, quality=None, refresh_wiki=False):
         """new_uids: songs added since the previous catalog; looked up first.

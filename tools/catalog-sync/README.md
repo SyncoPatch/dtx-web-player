@@ -221,8 +221,10 @@ into `enrich-cache.json` at most once a month. The wiki files each song under th
 release it first appeared in, as the packs do, so a pack is compared with that
 release's songs first. Romanized titles are matched to the Japanese ones (better
 with `pykakasi` installed), and a near spelling counts only within the release and
-only when one song is clearly closest. A title with two different artists is left
-blank. If the wiki can't be read, the cached lists stay in use.
+only when one song is clearly closest. What is still left on both sides is paired
+up, surest first: English titles with katakana by their consonants ("Blue Bird" /
+ブルーバード), and shortened titles with the start of the full one. A title with two
+different artists is left blank. If the wiki can't be read, the cached lists stay in use.
 
 `rate.mjs --search-index <search-index.json>` spends up to half of each run on
 official songs that still have no artist, so their `#ARTIST` is read first.

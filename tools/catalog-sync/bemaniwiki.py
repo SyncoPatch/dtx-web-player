@@ -193,15 +193,41 @@ def loose_romaji(key):
     return re.sub(r'(.)\1+', r'\1', key)
 
 
+# "(CLASSIC)", "(GF専用)", "(Long Version)(DM:4th)": the same song listed again
+_RELISTED = re.compile(r'\s*\((?:CLASSIC|GF専用|DM専用|チャレンジ|EXTRA|ENCORE|LONG|Long Version|(?:DM|GF)\s*:\s*\w+)\)', re.I)
+_PARTS = re.compile(r'[~〜"「。、]|(?<=.)\s*-(?=\S)|(?<=\S)-(?:\s|$)')       # "title ～subtitle～", "title -subtitle-"
+_KATAKANA = re.compile('[ァ-ヺ]')
+_SOUNDS = (('tch', 't'), ('sch', 's'), ('ck', 'k'), ('ch', 't'), ('sh', 's'), ('ts', 't'), ('th', 's'), ('ph', 'f'),
+           ('gh', 'g'), ('qu', 'k'), ('x', 'ks'))
+
+
+def consonants(key, soft_g=False):
+    """What an English word and its katakana share: "bluebird" and "buruubaado" -> 'brbd'."""
+    if soft_g:                                  # "angel" / "enjeru"
+        key = re.sub('g(?=[eiy])', 'j', key)
+    key = re.sub(r'(.)\1+', r'\1', key)
+    for a, b in _SOUNDS:
+        key = key.replace(a, b)
+    key = re.sub('c(?=[eiy])', 's', key)
+    key = re.sub('r(?![aeiouy])', '', key)      # "bird" / "baado"
+    return re.sub('[^a-z0-9]|[aeiouwy]', '', key.translate(str.maketrans('cqvlzjm', 'kkbrssn')))
+
+
+def _alike(a, b):
+    return SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
 NEAR, NEAR_LEAD = 0.75, 0.1      # how alike a near match is, and how far ahead of the next song
+LEFT = 0.7                       # the same among the songs that are left over in a release
 
 
 class SongArtists:
     """fill(pack, titles) -> {title: artist}. key: enrich.key_of; romaji: text -> romaji or None;
-    close: do two keys differ only by a typo?"""
+    close: do two keys differ only by a typo? readings: text -> [other romanizations]."""
 
-    def __init__(self, rows, key, romaji, close):
-        self.key, self.close = key, close
+    def __init__(self, rows, key, romaji, close, readings=None):
+        self.key, self.close, self.romaji, self.readings = key, close, romaji, readings
+        self.names = [_RELISTED.sub('', unicodedata.normalize('NFKC', row[0])) for row in rows]
         self.rows = [(artist, frozenset(releases), n) for _, artist, releases, n in rows]
         self.titles = [key(_title_forms(row[0])[-1]) for row in rows]
         self.exact, self.roman = defaultdict(list), defaultdict(list)       # form -> [row number]
@@ -259,26 +285,75 @@ class SongArtists:
         forms = [k for k in (loose_romaji(self.key(f)) for f in _title_forms(title)) if len(k) >= 5]
         scored = defaultdict(list)
         for i in rows:
-            score = max((SequenceMatcher(None, a, b, autojunk=False).ratio() for a in forms for b in self.forms[i]), default=0)
+            score = max((_alike(a, b) for a in forms for b in self.forms[i]), default=0)
             scored[self.forms[i][0] if self.forms[i] else i].append((score, i))
         ranked = sorted(((max(v)[0], [i for _, i in v]) for v in scored.values()), reverse=True)
         if not ranked or ranked[0][0] < NEAR or (len(ranked) > 1 and ranked[0][0] - ranked[1][0] < NEAR_LEAD):
             return []
         return ranked[0][1]
 
+    def _left_forms(self, i):
+        """(romanized forms, consonants of the forms with katakana) of a row, subtitles split off."""
+        name, roman, sounds = self.names[i], [], []
+        for f in dict.fromkeys(_title_forms(name) + [p.strip() for p in _PARTS.split(name) if p.strip()]):
+            keys = [self.key(r) for r in [self.romaji(f) or f, *(self.readings(f) if self.readings else [])]]
+            roman += [loose_romaji(k) for k in keys]
+            if len(_KATAKANA.findall(f)) >= 3:
+                sounds.append(consonants(keys[0]))
+        return [r for r in roman if len(r) >= 3], [c for c in sounds if c]
+
+    def _left_score(self, title, forms):
+        roman, sounds = forms
+        best = 0
+        for k in (self.key(f) for f in _title_forms(title)):
+            a = loose_romaji(k)
+            for b in roman:
+                best = max(best, _alike(a, b) if len(a) >= 5 else a == b)
+                if len(a) >= 10 and len(b) > len(a) + 3:        # the pack often cuts a long title
+                    best = max(best, 0.97 * _alike(a, b[:len(a)]))
+            for c in {consonants(k), consonants(k, True)}:
+                for b in sounds:
+                    if c[:1] == b[0] and (len(c) >= 4 or (c == b and len(c) >= 2)):
+                        best = max(best, 0.98 * _alike(c, b))
+        return best
+
+    def _pair_left(self, titles, rows):
+        """{title: row numbers} for the titles and songs of a release that nothing else matched. The surest
+        pair goes first and leaves the pool; each side must prefer the other by NEAR_LEAD."""
+        songs = defaultdict(list)
+        for i in rows:
+            songs[self.key(self.names[i])].append(i)
+        forms = {i: self._left_forms(i) for i in rows}
+        score = {(t, s): max(self._left_score(t, forms[i]) for i in v) for t in titles for s, v in songs.items()}
+        out, titles, left = {}, list(titles), list(songs)
+        while titles and left:
+            sure = []
+            for t in titles:
+                s = max(left, key=lambda x: score[t, x])
+                rival = max([score[t, x] for x in left if x != s] + [score[x, s] for x in titles if x != t], default=0)
+                if score[t, s] >= LEFT and score[t, s] - rival >= NEAR_LEAD:
+                    sure.append((score[t, s], t, s))
+            if not sure:
+                break
+            _, t, s = max(sure)
+            out[t] = songs[s]
+            titles.remove(t)
+            left.remove(s)
+        return out
+
     def fill(self, pack, titles):
         """titles: every title of the pack, so songs that match by name are out of the way before the
         rest are compared with what is left of the release."""
         release = release_key(pack)
         found = {t: self._find(t, release) for t in titles}
-        taken = {k for rows in found.values() for i in rows for k in self.forms[i]}
-        left = [i for i, r in enumerate(self.rows) if release and release in r[1] and not taken & set(self.forms[i])]
-        out = {}
-        for t, rows in found.items():
-            artist = self._pick(rows, release) if rows else None
-            if not rows:
-                near = self._nearest(t, left)
-                artist = self._pick(near, release) if near else None
-            if artist:
-                out[t] = artist
-        return out
+
+        def unclaimed():
+            taken = {k for rows in found.values() for i in rows for k in (*self.forms[i], self.key(self.names[i]))}
+            return [i for i, r in enumerate(self.rows)
+                    if release and release in r[1] and not taken & {*self.forms[i], self.key(self.names[i])}]
+
+        left = unclaimed()
+        found.update({t: self._nearest(t, left) for t, rows in found.items() if not rows})
+        found.update(self._pair_left([t for t, rows in found.items() if not rows], unclaimed()))
+        picked = {t: self._pick(rows, release) for t, rows in found.items() if rows}
+        return {t: artist for t, artist in picked.items() if artist}

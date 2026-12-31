@@ -115,6 +115,44 @@ class TestMatching(unittest.TestCase):
                          {'Moonlight Dance 1': 'A', 'Moonlight Dancer': 'B'})
 
 
+class TestLeftOvers(unittest.TestCase):
+    """Songs of a release that neither a name nor a near spelling matched."""
+    def pack(self, rows, titles, readings=None):
+        a = artists(*[(t, t, ['v6']) for t in rows])
+        a.readings = readings
+        return a.fill('DrumMania V6', titles)
+
+    def test_consonants(self):
+        for english, kana in (('Blue Bird', 'ブルーバード'), ('Helicopter', 'ヘリコプター'), ('Skydiver', 'スカイダイバー'),
+                              ('Black Hole', 'ブラックホール'), ('Swimmers', 'スイマーズ')):
+            self.assertEqual(wiki.consonants(enrich.key_of(english)), wiki.consonants(enrich.kana_to_romaji(kana)), english)
+        self.assertEqual(wiki.consonants('angelmagic', True), wiki.consonants(enrich.kana_to_romaji('エンジェルマジック')))
+
+    def test_english_titles_in_katakana(self):
+        rows = ['ブルーバード', 'エンジェルマジック', 'アイドル', 'グッバイせんげん', 'Light', 'ルックス']
+        self.assertEqual(self.pack(rows, ['Blue Bird', 'Angel Magic', 'IDOL', 'Goodbye Sengen']),
+                         {'Blue Bird': 'ブルーバード', 'Angel Magic': 'エンジェルマジック', 'IDOL': 'アイドル', 'Goodbye Sengen': 'グッバイせんげん'})
+
+    def test_no_match_when_the_song_is_not_there(self):
+        self.assertEqual(self.pack(['ヘリコプター', 'アステリア', 'Light'], ['Blue Bird', 'Mizutori', 'FIRE']), {})
+
+    def test_two_titles_for_one_song(self):
+        self.assertEqual(self.pack(['ブルーバード'], ['Blue Bird', 'Blue Beard']), {})       # sound the same
+        self.assertEqual(self.pack(['ブルーバード'], ['Blue Bird', 'Blue Bird 2']), {'Blue Bird': 'ブルーバード'})
+
+    def test_shortened_titles(self):
+        self.assertEqual(self.pack(['まなつのこいは ちゅらちゅらLove☆', 'くさり ～KUSARIGAMA～', 'Light'], ['Manatsu no Koi', 'Kusarigama']),
+                         {'Manatsu no Koi': 'まなつのこいは ちゅらちゅらLove☆', 'Kusarigama': 'くさり ～KUSARIGAMA～'})
+
+    def test_a_song_listed_twice_is_one_song(self):
+        self.assertEqual(self.pack(['ブルーバード', 'ブルーバード (CLASSIC)'], ['Blue Bird'])['Blue Bird'], 'ブルーバード')
+
+    def test_other_readings(self):
+        readings = enrich.Readings({'jp': {'雷': 'らい', '君': 'くん'}, 'py': {'美': 'mei', '丽': 'li'}})
+        self.assertEqual(self.pack(['雷君', '美丽'], ['Raikun', 'Mei Li'], readings.others), {'Raikun': '雷君', 'Mei Li': '美丽'})
+        self.assertEqual(readings.others('ブルーバード'), [])
+
+
 class TestEnrich(unittest.TestCase):
     def run_it(self, cache=None, get=None, refresh=True, quality=None):
         songs = [{'uid': 'od:1', 'title': 'Vertigo', 'pack': 'DrumMania V4', 'packKind': 'game', 'sourceId': 'approved-official-od'},
