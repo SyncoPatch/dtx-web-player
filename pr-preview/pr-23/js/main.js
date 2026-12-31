@@ -20,7 +20,7 @@ import {
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
   applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, applyQualityIndex,
   lookupItunesPreview, lookupItunesArtwork, previewArtistAliasesFor, packKeyOf, buildPacks, groupCatalogEntries, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
-  dedupeDownloadList, filterPacks, songKey as catSongKey, archiveKey,
+  dedupeDownloadList, filterPacks, songKey as catSongKey, archiveKey, isOtherCatalogChart,
 } from './catalog.js';
 import { createSearchEngine } from './search.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
@@ -42,7 +42,7 @@ import {
 } from './ui/shell.js';
 import {
   renderSidebarBoxes, renderBoxHero, renderDawTree, renderDawInspector, renderArcadeShowcase,
-  renderSongItem, diffTier, chartForTier, updateArcadeRowTier, renderCatalogArcadeShowcase, artGradientFor,
+  renderSongItem, diffTier, chartForTier, updateArcadeRowTier, renderCatalogArcadeShowcase, artGradientFor, tieredCharts,
 } from './ui/library-views.js';
 
 // GITADORA tier colors (css/tokens.css --diff-*), for the player's cabinet HUD.
@@ -251,6 +251,7 @@ const settings = {
   keepVideos: false, // store BGA videos found in imports (they aren't played)
   libSort: 'title',  // library order: title | artist | level | bpm | added
   libView: 'grid',   // library layout: grid | list
+  libTier: null,     // Modern: last difficulty tier picked (null = start on the hardest)
   volClick: 0.8,     // count-in click volume (the count-in itself is per song)
   aesthetic: DEFAULT_AESTHETIC, // interface style: modern | studio | arcade
   mode: DEFAULT_MODE,           // color mode: dark | light (high-contrast)
@@ -481,6 +482,10 @@ function hideOverlay() {
 
 // ---- screens ----
 
+// What #preview-bar shows: { kind: 'lib', song } | { kind: 'cat', entry } | null.
+// Up here so a showScreen() during startup can read it.
+let previewBarItem = null;
+
 const SCREEN_EL = () => ({ library: el.screenSelect, catalog: el.screenCatalog, player: el.screenPlayer });
 function showScreen(name) {
   const screens = SCREEN_EL();
@@ -488,6 +493,8 @@ function showScreen(name) {
   for (const [key, node] of Object.entries(screens)) node.hidden = key !== name;
   setScreen(name);
   if (prev === name) return;
+  if (previewBarItem) dismissPreviewBar();
+  else paintPreviewBar(); // Modern library: back with its picked song
   // Purely visual transitions — run after the switch, never awaited.
   if (settings.aesthetic === 'arcade') {
     if (name === 'player') {
@@ -684,7 +691,10 @@ async function importTree(fallbackTitle, entries, opts = {}) {
   }
 
   const songKey = (box, folder, paths) => `${box ?? ''}\n${(folder || '').toLowerCase()}\n${[...paths].sort().join('\n')}`;
-  const have = new Set((await listSongs()).map((s) => songKey(s.box ?? null, s.folder, s.dtxs.map((d) => d.path))));
+  const have = new Map(); // songKey -> the catalog record of each song with it
+  const addHave = (key, rec) => (have.get(key) || have.set(key, []).get(key)).push(rec);
+  for (const s of await listSongs()) addHave(songKey(s.box ?? null, s.folder, s.dtxs.map((d) => d.path)), s.catalog);
+  const origin = { uid: catalogUid, url: catalogUrl };
 
   const res = { imported: 0, duplicates: 0, failed: [], boxes: newBoxes, stopped: false, songs: [] };
   for (let i = 0; i < songs.length; i++) {
@@ -692,7 +702,8 @@ async function importTree(fallbackTitle, entries, opts = {}) {
     const box = sc.boxKey == null ? base : keyToId.get(sc.boxKey) ?? base;
     const title = sc.title || fallbackTitle;
     const key = songKey(box, sc.folder, sc.dtxs.map((d) => d.path));
-    if (have.has(key)) { res.duplicates++; continue; }
+    // Another catalog entry's chart may use the same folder and file names.
+    if (have.get(key)?.some((rec) => !isOtherCatalogChart(rec, origin))) { res.duplicates++; continue; }
     if (!silent) el.overlayText.textContent = songs.length > 1 ? `Importing ${i + 1} / ${songs.length} — ${title}` : `Importing ${title}…`;
     const song = {
       id: newId(),
@@ -713,7 +724,7 @@ async function importTree(fallbackTitle, entries, opts = {}) {
     if (sc.preimagePath) song.preimagePath = sc.preimagePath; // #PREIMAGE jacket (a path in its files)
     try {
       await storeSong(song, sc.files);
-      have.add(key);
+      addHave(key, song.catalog);
       res.imported++;
       res.songs.push(song);
     } catch (err) {
@@ -1176,6 +1187,7 @@ function paintLibrary() {
     });
   } else $('lib-daw-tree').replaceChildren();
   paintLibSelection();
+  paintPreviewBar();
 }
 
 let libVisibleSongs = [];       // songs in the list, in display order
@@ -1315,9 +1327,59 @@ function libSongItem(s, { pathChip = false } = {}) {
     onPreviewSong: (song, opts) => toggleLibPreview(song, opts),
     onMenu: showCardMenu,
     onOpenBox: (song) => { clearSearch(); enterBox(songBox(song)); },
-    // Arcade: clicking the selected wheel row plays the showcase's difficulty.
-    onPlaySelected: (song) => { const d = selectedLibChart(song); if (d) openChartFromLibrary(song, d); },
+    // Clicking the selected row / card plays the picked difficulty.
+    onPlaySelected: (song) => {
+      const d = settings.aesthetic === 'arcade' ? selectedLibChart(song) : pickedChart(song);
+      if (d) openChartFromLibrary(song, d);
+    },
+    onPickChart: pickLibChart,
   });
+}
+
+// ---- Modern: the picked song's difficulty (pills on its card and in the bar) ----
+
+let libPick = null; // { id, path }: the exact chart picked for a song
+
+function pickedChart(song) {
+  return (libPick?.id === song.id && song.dtxs?.find((d) => d.path === libPick.path))
+    || chartForTier(song, settings.libTier)?.d || null;
+}
+
+// A level pill was clicked: a new song is also selected and previewed; on the
+// current one only the difficulty changes (its clip is left as it is).
+function pickLibChart(song, d) {
+  const isNew = libPickedId !== song.id;
+  libPick = { id: song.id, path: d.path };
+  settings.libTier = tieredCharts(song).find((c) => c.d.path === d.path)?.tier || null;
+  saveSettings();
+  selectLibSong(song.id);
+  if (isNew) toggleLibPreview(song, { toggle: false });
+}
+
+function paintPickedPills(song) {
+  const path = song ? pickedChart(song)?.path : null;
+  for (const chip of el.songList.querySelectorAll('.song-card .modern-lv-chip')) {
+    const on = !!song && chip.dataset.path === path && chip.closest('li').dataset.songId === String(song.id);
+    if ((chip.getAttribute('aria-pressed') === 'true') === on) continue;
+    chip.setAttribute('aria-pressed', String(on));
+    chip.title = chip.title.replace(/^(Select|Play) /, on ? 'Play ' : 'Select '); // what a click does now
+    chip.setAttribute('aria-label', chip.title);
+  }
+  for (const chip of $('pvb-levels').querySelectorAll('button')) {
+    const on = chip.dataset.path === path;
+    chip.setAttribute('aria-pressed', String(on));
+    if (on) { // keep it in view when the row scrolls
+      const box = chip.parentElement;
+      if (chip.offsetLeft < box.scrollLeft) box.scrollLeft = chip.offsetLeft - 4;
+      else if (chip.offsetLeft + chip.offsetWidth > box.scrollLeft + box.clientWidth) box.scrollLeft = chip.offsetLeft + chip.offsetWidth - box.clientWidth + 4;
+    }
+  }
+}
+
+// × on the bar: no song is picked any more.
+function clearLibPick() {
+  libPickedId = null;
+  for (const li of el.songList.querySelectorAll(':scope > li.song-card.is-selected')) li.classList.remove('is-selected');
 }
 
 const selectedLibSong = () => libVisibleSongs.find((s) => s.id === selectedLibSongId) || null;
@@ -1367,6 +1429,7 @@ function selectLibSong(id, { chartPath = null, reveal = false } = {}) {
   }
   if (preferredLibTier !== prevTier) paintLibWheelTiers();
   paintLibSelection();
+  paintPreviewBar();
 }
 
 // Studio inspector + Arcade showcase for the selected song.
@@ -5210,6 +5273,7 @@ function paintCatalog() {
   recountCatFiltered();
   catShowcaseSig = null; // new list: re-render the monitor
   paintCatalogArcadeShowcase();
+  paintPreviewBar();
 }
 
 // Back to the first page (flat and grouped) before a repaint.
@@ -5625,6 +5689,11 @@ function smallBtn(text, onclick, { title = '', cls = '' } = {}) {
 
 const LEVEL_CHIPS = [['bsc', 'BSC'], ['adv', 'ADV'], ['ext', 'EXT'], ['mas', 'MAS'], ['real', 'DTX'], ['lv', 'LV']];
 const LEVEL_NAMES = { bsc: 'Basic', adv: 'Advanced', ext: 'Extreme', mas: 'Master', real: 'Real', lv: 'Level' };
+// Cap level chips at 4: drop the easiest chart(s), keep the given (BSC → … → DTX) order.
+function capLevels(all, lvOf) {
+  const omitted = all.length > 4 ? [...all].sort((a, b) => lvOf(a) - lvOf(b)).slice(0, all.length - 4) : [];
+  return { chips: all.filter((c) => !omitted.includes(c)), omitted };
+}
 const CAT_DEFAULT_JACKET = 'assets/default-jacket.webp';
 
 function safeCatCard(e) {
@@ -5808,14 +5877,7 @@ function catCard(e) {
   }
   const foot = document.createElement('div');
   foot.className = 'cat-foot';
-  let chips = LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null);
-  let omitted = [];
-  if (chips.length > 4) {
-    // Cap at 4: drop the easiest chart(s), keep canonical BSC → … → DTX order.
-    const lvOf = ([k]) => normLevel(Number(e.levels[k]));
-    omitted = [...chips].sort((a, b) => lvOf(a) - lvOf(b)).slice(0, chips.length - 4);
-    chips = chips.filter((c) => !omitted.includes(c));
-  }
+  const { chips, omitted } = capLevels(LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null), ([k]) => normLevel(Number(e.levels[k])));
   if (chips.length) {
     const lv = document.createElement('div');
     lv.className = 'cat-levels';
@@ -5858,40 +5920,18 @@ function setCharterFilter(name) {
   catRepaint();
 }
 
-// The action row of a card. Rebuilt only when its state changes, so a
-// button is never swapped out mid-click by progress updates.
-function paintCardActs(c) {
-  const e = c.entry;
+// Where an entry's download stands: shared by its card, the preview bar and the YouTube dock.
+function catActionState(e) {
   const it = catQueueByUid.get(e.uid);
   const st = it?.status || null;
-  const installed = isEntryInstalled(e, catMatcher);
-  const inLib = installed || st === 'done' || st === 'skipped';
+  const inLib = isEntryInstalled(e, catMatcher) || st === 'done' || st === 'skipped';
   const archBusy = !inLib && !st && catBusyEntry(e); // a sibling's download covers this song's archive
-  const sig = [inLib, st, archBusy, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
-  if (sig === c.sig) {
-    if (c.prog && st === 'running') {
-      c.prog.style.setProperty('--pct', `${itemPercent(it)}%`);
-      c.prog.title = `${dlProgressText(it.phase ? it : null)} — click to cancel`;
-    }
-    return;
-  }
-  c.sig = sig;
-  const selectable = e.direct && !!e.downloadUrl && !inLib && !archBusy && st !== 'queued' && st !== 'running';
-  c.cb.hidden = !selectable;
-  c.rail.hidden = !selectable;
-  if (!selectable) catSel.delete(e.uid);
-  c.cb.checked = catSel.has(e.uid);
-  c.li.classList.toggle('selected', c.cb.checked);
-  c.li.classList.toggle('is-previewing', previewUid === e.uid);
-  c.li.classList.toggle('installed', inLib);
-  c.li.classList.toggle('is-preview-finding', previewUid === e.uid && previewMode === 'finding');
-  c.li.classList.toggle('is-preview-failed', previewFailed.has(e.uid));
-  c.li.classList.toggle('no-side', c.cb.hidden && !c.li.querySelector('.cat-cover, .cat-banner'));
-  c.prog = null;
+  return { it, st, inLib, archBusy };
+}
 
-  const nodes = [];
-  nodes.push(previewButton(e));
-  if (e.youtube) nodes.push(ytIconBtn(e.youtube));
+// The download / cancel / open-link control for that state, and its progress button if running.
+function catActionNode(e, { it, st, inLib, archBusy }) {
+  let prog = null;
   const push = document.createElement('span');
   push.className = 'cat-push';
   if (st === 'queued' || st === 'running') {
@@ -5901,7 +5941,7 @@ function paintCardActs(c) {
     });
     if (st === 'running') {
       b.style.setProperty('--pct', `${itemPercent(it)}%`);
-      c.prog = b;
+      prog = b;
     }
     push.append(b);
   } else if (archBusy) {
@@ -5936,6 +5976,43 @@ function paintCardActs(c) {
   } else {
     push.append(smallBtn('Download', () => enqueueCatalog([e]), { cls: 'primary cat-act-main', title: e.downloadUrl }));
   }
+  return { push, prog };
+}
+
+function paintCatProgress(prog, it) {
+  prog.style.setProperty('--pct', `${itemPercent(it)}%`);
+  prog.title = `${dlProgressText(it.phase ? it : null)} — click to cancel`;
+}
+
+// The action row of a card. Rebuilt only when its state changes, so a
+// button is never swapped out mid-click by progress updates.
+function paintCardActs(c) {
+  const e = c.entry;
+  const state = catActionState(e);
+  const { it, st, inLib, archBusy } = state;
+  const sig = [inLib, st, archBusy, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
+  if (sig === c.sig) {
+    if (c.prog && st === 'running') paintCatProgress(c.prog, it);
+    return;
+  }
+  c.sig = sig;
+  const selectable = e.direct && !!e.downloadUrl && !inLib && !archBusy && st !== 'queued' && st !== 'running';
+  c.cb.hidden = !selectable;
+  c.rail.hidden = !selectable;
+  if (!selectable) catSel.delete(e.uid);
+  c.cb.checked = catSel.has(e.uid);
+  c.li.classList.toggle('selected', c.cb.checked);
+  c.li.classList.toggle('is-previewing', previewUid === e.uid);
+  c.li.classList.toggle('installed', inLib);
+  c.li.classList.toggle('is-preview-finding', previewUid === e.uid && previewMode === 'finding');
+  c.li.classList.toggle('is-preview-failed', previewFailed.has(e.uid));
+  c.li.classList.toggle('no-side', c.cb.hidden && !c.li.querySelector('.cat-cover, .cat-banner'));
+
+  const nodes = [];
+  nodes.push(previewButton(e));
+  if (e.youtube) nodes.push(ytIconBtn(e.youtube));
+  const { push, prog } = catActionNode(e, state);
+  c.prog = prog;
   c.acts.replaceChildren(...nodes.filter(Boolean), push);
 }
 
@@ -5943,6 +6020,7 @@ function repaintCard(uid) {
   const c = uid != null && catCards.get(uid);
   if (c) paintCardActs(c);
   if (uid != null && uid === selectedCatUid) paintCatalogArcadeShowcase();
+  paintPreviewBar();
 }
 
 // ---- catalog: Arcade split-screen monitor (#cat-arcade-showcase) ----
@@ -5985,13 +6063,18 @@ function paintCatalogArcadeShowcase() {
   const previewing = !!entry && previewUid === entry.uid;
   const sig = entry ? [entry.uid, installed, busy, st, previewing, previewMode, previewFailed.has(entry.uid),
     hasMenuPreimage(), catPackFilter, selectedCatTier].join('|') : '';
-  if (sig === catShowcaseSig && box.childElementCount) return;
+  if (sig === catShowcaseSig && box.childElementCount) {
+    // Only the download progress moved: update the label in place.
+    const lbl = busy && box.querySelector('.arcade-cat-download.is-busy .btn-label');
+    if (lbl && lbl.textContent !== busyText) lbl.textContent = busyText;
+    return;
+  }
   catShowcaseSig = sig;
   const pk = entry && packKeyOf(entry);
   const pack = pk && catPacks.get(pk.id);
   renderCatalogArcadeShowcase(box, {
     entry: entry && { ...entry, pack: pack ? { id: pk.id, label: pack.label, totalCount: pack.totalCount } : null },
-    installed, busy, busyText, previewing,
+    installed, busy, busyText, failed: st === 'error', previewing,
     canDownload: !!entry && catCanDownload(entry),
     canPreview: entry && previewFailed.has(entry.uid) ? false : undefined,
     hasPreimageSkin: hasMenuPreimage(),
@@ -6008,7 +6091,7 @@ function paintCatalogArcadeShowcase() {
 
 function toggleCatPreview(e) {
   if (!e) return;
-  if (previewUid === e.uid) stopPreview();
+  if (previewUid === e.uid) stopOrPausePreview();
   else if (!previewFailed.has(e.uid)) startPreview(e);
 }
 
@@ -6118,6 +6201,7 @@ function startPreview(e) {
   stopPreview();
   previewUid = e.uid;
   previewEntry = e;
+  previewBarItem = { kind: 'cat', entry: e };
   const url = directPreviewUrl(e);
   // A previewUrl backfilled from the search index is the iTunes clip itself: tier 2.
   if (url) playPreviewAudio(e, url, url === safeUrl(e.itunesPreviewUrl) ? 'itunes' : 'direct');
@@ -6175,6 +6259,7 @@ function youtubePreviewOrFail(e) {
 function playPreviewAudio(e, url, tier) {
   previewMode = 'audio';
   previewTier = tier;
+  previewPaused = false;
   previewAudio.src = url;
   previewAudio.play().catch((err) => {
     if (previewUid !== e.uid || previewMode !== 'audio' || err?.name === 'AbortError') return;
@@ -6357,7 +6442,7 @@ async function playLibPreviewDecoded(blob, fullTrack, gen) {
 
 function toggleLibPreview(song, { toggle = true } = {}) {
   if (!song?.id) return;
-  if (toggle && libPreviewId === song.id) { stopPreview(); return; }
+  if (toggle && libPreviewId === song.id) { stopOrPausePreview(); return; }
   if (!toggle && libPreviewId === song.id) return;
   startLibPreview(song);
 }
@@ -6366,7 +6451,9 @@ async function startLibPreview(song) {
   stopPreview();
   const gen = ++libPreviewGen;
   libPreviewId = song.id;
+  previewBarItem = { kind: 'lib', song };
   paintLibPreviewState();
+  paintPreviewBar();
   // Unlock standalone preview AudioContext synchronously inside the click
   // gesture so Safari/iPadOS .ogg / .xa decoding never stalls after await.
   const AC = window.AudioContext || window.webkitAudioContext;
@@ -6394,7 +6481,7 @@ async function startLibPreview(song) {
             }
           };
           previewAudio.addEventListener('loadedmetadata', seekOnce, { once: true });
-          libPreviewStopTimer = setTimeout(() => { if (gen === libPreviewGen) stopPreview(); }, 30000);
+          armLibStop(30000);
         }
         try {
           await previewAudio.play();
@@ -6430,8 +6517,50 @@ async function startLibPreview(song) {
     }
   } catch (err) {
     if (err?.name !== 'AbortError') console.warn('library preview failed', err);
+    else if (previewPaused) return; // paused before it could start: the resume plays it
   }
   if (gen === libPreviewGen) stopPreview();
+}
+
+// ---- previews: pause / resume (Modern covers; Arcade's play / stop) ----
+
+let previewPaused = false;
+let libStopAt = 0;   // when the 30 s cap of a full track runs out
+let libStopLeft = 0; // what was left of it when paused
+
+function armLibStop(ms) {
+  const gen = libPreviewGen;
+  clearTimeout(libPreviewStopTimer);
+  libStopAt = performance.now() + ms;
+  libPreviewStopTimer = setTimeout(() => { if (gen === libPreviewGen) stopPreview(); }, ms);
+}
+
+function stopOrPausePreview() {
+  if (settings.aesthetic === 'arcade' || previewMode === 'yt') stopPreview();
+  else togglePreviewPause();
+}
+
+function togglePreviewPause() {
+  const ctx = libPreviewSource ? libPreviewCtx : null; // decoded .ogg / .xa clip, else <audio>
+  if (!ctx && !previewAudio.getAttribute('src')) return; // still looking for a clip
+  previewPaused = !previewPaused;
+  if (previewPaused) {
+    if (ctx) ctx.suspend().catch(() => {});
+    else previewAudio.pause();
+    if (libPreviewStopTimer) {
+      libStopLeft = Math.max(1, libStopAt - performance.now());
+      clearTimeout(libPreviewStopTimer);
+      libPreviewStopTimer = 0;
+    }
+  } else {
+    const item = previewBarItem;
+    (ctx ? ctx.resume() : previewAudio.play()).catch((err) => {
+      if (err?.name !== 'AbortError' && previewBarItem === item) stopPreview();
+    });
+    if (libStopLeft) armLibStop(libStopLeft);
+    libStopLeft = 0;
+  }
+  paintPreviewBar();
 }
 
 // Stop every tier at once (AUDIO_CONTRACT §7: on another preview, the stop
@@ -6445,6 +6574,8 @@ function stopPreview() {
   const hadLib = libPreviewId != null;
   libPreviewId = null;
   libPreviewGen++;
+  previewPaused = false;
+  libStopLeft = 0;
   clearTimeout(libPreviewStopTimer);
   libPreviewStopTimer = 0;
   if (libPreviewSource) {
@@ -6465,6 +6596,166 @@ previewAudio.addEventListener('error', () => {
   previewAudioFailed();
 });
 $('cat-yt-close').addEventListener('click', () => stopPreview());
+
+// ---- now-previewing bar (Modern / Studio; Arcade has its monitor) ----
+// Library: shown while a song is picked — it's where a song is played from.
+// Catalog: shown while a preview plays; once it stops, only while the song's card is off
+// screen, so the song can still be replayed or downloaded.
+
+const pvbSlot = { node: $('pvb-act'), sig: null, prog: null };
+const ytSlot = { node: $('cat-yt-act'), sig: null, prog: null };
+let previewBarLi = null; // card watched while the preview is stopped
+const previewBarIO = new IntersectionObserver((recs) => {
+  const r = recs[recs.length - 1];
+  if (r.target === previewBarLi && r.intersectionRatio >= 0.5) dismissPreviewBar();
+}, { threshold: 0.5 });
+
+function watchPreviewCard(li) {
+  if (li === previewBarLi) return;
+  previewBarIO.disconnect();
+  previewBarLi = li;
+  if (li) previewBarIO.observe(li);
+}
+
+function dismissPreviewBar() {
+  previewBarItem = null;
+  stopPreview(); // repaints the bar
+}
+
+// Rebuilt only when the state changes, so a button is never swapped out mid-click.
+function paintCatActSlot(slot, e) {
+  const state = catActionState(e);
+  const sig = [e.uid, state.st, state.inLib, state.archBusy].join('|');
+  if (sig === slot.sig) {
+    if (slot.prog && state.st === 'running') paintCatProgress(slot.prog, state.it);
+    return;
+  }
+  const { push, prog } = catActionNode(e, state);
+  slot.sig = sig;
+  slot.prog = prog;
+  slot.node.replaceChildren(push);
+}
+
+// Level pills like the cards': buttons that pick that chart (library), read-outs (catalog).
+let pvbLevelsSig = null;
+function paintPreviewLevels(rec, lib) {
+  const label = (k) => LEVEL_CHIPS.find((c) => c[0] === k)?.[1] || k;
+  const all = lib
+    ? tieredCharts(rec).map(({ d, tier }) => ({ tier, d, lv: d.level == null ? -1 : normLevel(d.level), name: d.label || label(tier) }))
+    : LEVEL_CHIPS.filter(([k]) => rec.levels?.[k] != null)
+      .map(([k]) => ({ tier: k, lv: normLevel(Number(rec.levels[k])), name: LEVEL_NAMES[k] }));
+  const sig = JSON.stringify([lib, lib ? rec.id : rec.uid, all.map((c) => [c.tier, c.lv, c.d?.path])]);
+  if (sig === pvbLevelsSig) return;
+  pvbLevelsSig = sig;
+  const { chips, omitted } = lib ? { chips: all, omitted: [] } : capLevels(all, (c) => c.lv);
+  const text = (c) => (c.lv >= 0 ? c.lv.toFixed(2) : label(c.tier));
+  const box = $('pvb-levels');
+  box.title = omitted.length ? `Also has ${omitted.map((c) => `${c.name} ${text(c)}`).join(', ')}` : '';
+  box.replaceChildren(...chips.map((c) => {
+    const chip = document.createElement(lib ? 'button' : 'span');
+    chip.className = 'modern-lv-chip';
+    chip.dataset.diff = c.tier;
+    const dot = document.createElement('span');
+    dot.className = 'modern-lv-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    chip.append(dot, text(c));
+    chip.title = `${lib ? 'Select ' : ''}${c.name} ${text(c)}`;
+    chip.setAttribute('aria-label', chip.title);
+    if (lib) {
+      chip.type = 'button';
+      chip.dataset.path = c.d.path;
+      chip.onclick = () => pickLibChart(rec, c.d);
+    }
+    return chip;
+  }));
+}
+
+function paintPreviewBar() {
+  // The Modern library's bar follows the picked song, playing or not.
+  const libHome = settings.aesthetic === 'modern' && !el.screenSelect.hidden;
+  if (libHome && libPickedId && previewBarItem?.song?.id !== libPickedId) {
+    const s = libSongs.find((x) => x.id === libPickedId);
+    if (s) previewBarItem = { kind: 'lib', song: s };
+    else libPickedId = null; // deleted
+  }
+  const it = previewBarItem;
+  const lib = it?.kind === 'lib';
+  const song = lib ? libSongs.find((s) => s.id === it.song.id) : null;
+  if (lib && !song) { // deleted
+    if (libPickedId === it.song.id) libPickedId = null;
+    dismissPreviewBar();
+    return;
+  }
+  const on = !!it && (lib ? libPreviewId === it.song.id : previewUid === it.entry.uid);
+  const yt = on && !lib && previewMode === 'yt'; // the YouTube dock stands in for the bar
+  if (yt) paintCatActSlot(ytSlot, it.entry);
+  const arcade = settings.aesthetic === 'arcade';
+  const show = !!it && !yt && !arcade;
+  $('preview-bar').hidden = !show;
+  document.body.classList.toggle('has-preview-bar', show);
+  document.body.classList.toggle('preview-paused', previewPaused);
+  if (!show) {
+    watchPreviewCard(null);
+    if (!on) previewBarItem = null;
+    paintPickedPills(null);
+    return;
+  }
+  const rec = lib ? song : it.entry;
+  const failed = !lib && previewFailed.has(rec.uid);
+  $('pvb-title').textContent = $('pvb-title').title = rec.title || 'Untitled';
+  $('pvb-sub').textContent = on && previewMode === 'finding' ? 'Finding preview…'
+    : failed ? 'No preview found' : rec.artist || '';
+  const src = (lib ? resolveSongJacketUrl(rec) : safeUrl(rec.bannerUrl)) || DEFAULT_JACKET;
+  const img = $('pvb-img');
+  if (img.dataset.src !== src) { img.dataset.src = src; img.src = src; }
+  const cover = $('pvb-cover');
+  const playing = on && !previewPaused;
+  cover.classList.toggle('is-previewing', playing);
+  cover.title = playing ? 'Pause the preview' : on ? 'Resume the preview' : 'Play the preview again';
+  cover.setAttribute('aria-label', cover.title);
+  cover.disabled = failed;
+  paintPreviewLevels(rec, lib);
+  if (!lib) paintCatActSlot(pvbSlot, rec);
+  else {
+    paintPickedPills(rec);
+    const d = pickedChart(rec);
+    const sig = `lib|${rec.id}|${d?.path}`;
+    if (pvbSlot.sig !== sig) {
+      const name = d ? [d.label || d.title, fmtLevel(d.level)].filter(Boolean).join(' ') : '';
+      const play = smallBtn('Play', () => openChartFromLibrary(rec, d), { cls: 'primary', title: `Play ${name}`.trim() });
+      play.disabled = !d;
+      pvbSlot.sig = sig;
+      pvbSlot.prog = null;
+      pvbSlot.node.replaceChildren(play);
+    }
+  }
+  watchPreviewCard((!on && !lib && catCards.get(rec.uid)?.li) || null);
+}
+
+$('pvb-img').addEventListener('error', (ev) => {
+  if (ev.target.getAttribute('src') !== DEFAULT_JACKET) ev.target.src = DEFAULT_JACKET;
+});
+$('pvb-cover').addEventListener('click', () => {
+  if (previewBarItem?.kind === 'lib') toggleLibPreview(previewBarItem.song);
+  else if (previewBarItem) toggleCatPreview(previewBarItem.entry);
+});
+$('pvb-close').addEventListener('click', () => {
+  if (previewBarItem?.kind === 'lib') clearLibPick();
+  dismissPreviewBar();
+});
+// The centered bar rises above the bottom-right download queue only where they'd overlap.
+function placePreviewBar() {
+  const bar = $('preview-bar');
+  const q = $('cat-queue').getBoundingClientRect();
+  const left = bar.offsetLeft; // unaffected by the pop-in animation
+  const overlaps = !bar.hidden && q.height > 0 && left < q.right + 12 && left + bar.offsetWidth + 12 > q.left;
+  const lift = overlaps ? q.height + 12 : 0;
+  const root = document.documentElement.style;
+  root.setProperty('--pvb-lift', `${lift}px`);
+  root.setProperty('--pvb-clear', bar.hidden ? '0px' : `${lift + bar.offsetHeight + 12}px`);
+}
+const previewBarRO = new ResizeObserver(placePreviewBar);
+for (const n of [$('cat-queue'), $('preview-bar'), document.querySelector('.app-main')]) previewBarRO.observe(n);
 
 // ---- catalog: download queue ----
 
@@ -6626,6 +6917,7 @@ function paintQueue() {
 
   // Cards: actions follow the queue; counts only when the set of states changes.
   for (const c of catCards.values()) paintCardActs(c);
+  paintPreviewBar();
   if (catalogVisible()) paintCatalogArcadeShowcase();
   const sig = items.map((i) => i.uid + ':' + i.status).join(',');
   if (sig !== catQueueSig) {
@@ -6683,6 +6975,7 @@ function catalogLibraryChanged() {
     for (const c of catCards.values()) paintCardActs(c);
     recountCatFiltered();
     paintCatalogArcadeShowcase();
+    paintPreviewBar();
   }
 }
 

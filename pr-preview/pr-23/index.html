@@ -394,6 +394,7 @@
           <div class="cat-yt-head yt-dock-bar">
             <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-youtube"/></svg>
             <div class="cat-yt-meta"><div id="cat-yt-title"></div><div id="cat-yt-artist"></div></div>
+            <span id="cat-yt-act" class="pvb-act"></span>
             <button id="cat-yt-close" class="btn btn-sm btn-ghost" type="button" title="Stop the preview">
               <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-x"/></svg>Stop
             </button>
@@ -603,6 +604,23 @@
       <span class="af-key"><kbd>Esc</kbd> Back</span>
     </footer>
   </main>
+  <!-- Now previewing (Modern / Studio): keeps the preview's controls on screen. -->
+  <section id="preview-bar" class="preview-bar" hidden aria-label="Now previewing">
+    <button id="pvb-cover" class="pvb-cover preview-cover" type="button">
+      <img id="pvb-img" src="assets/default-jacket.webp" alt="" width="44" height="44">
+      <span class="art-preview-fx" aria-hidden="true">
+        <svg class="icon art-fx-play"><use href="icons/sprite.svg#i-play"/></svg>
+        <svg class="icon pvb-fx-pause"><use href="icons/sprite.svg#i-pause"/></svg>
+        <span class="art-eq"><i></i><i></i><i></i></span>
+      </span>
+    </button>
+    <div class="pvb-meta"><div id="pvb-title"></div><div id="pvb-sub"></div></div>
+    <div id="pvb-levels" class="pvb-levels"></div>
+    <span id="pvb-act" class="pvb-act"></span>
+    <button id="pvb-close" class="btn btn-sm btn-ghost btn-icon" type="button" title="Close the preview" aria-label="Close the preview">
+      <svg class="icon icon-sm" aria-hidden="true"><use href="icons/sprite.svg#i-x"/></svg>
+    </button>
+  </section>
   <!-- Arcade stage shutter: purely visual, never blocks input or audio. -->
   <div id="stage-shutter" class="stage-shutter" aria-hidden="true">
     <div class="shutter-blade shutter-top"></div>

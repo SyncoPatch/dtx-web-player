@@ -101,7 +101,7 @@ const TIER_LONG = { bsc: 'BASIC', adv: 'ADVANCED', ext: 'EXTREME', mas: 'MASTER'
 const levelNum = (l) => (l == null ? -1 : normLevel(l));
 
 // Charts with their tier, sorted easy → hard (stable for equal levels).
-function tieredCharts(song) {
+export function tieredCharts(song) {
   return (song?.dtxs || []).map((d, i) => ({ d, i, tier: diffTier(chartName(d), i) }));
 }
 function hardestChart(song) {
@@ -796,8 +796,33 @@ function catInfoPanel(entry, safe) {
   return info.childElementCount ? info : null;
 }
 
+// The monitor's one ⬇ DOWNLOAD bar (the jacket already toggles the preview).
+function catDownloadCta(entry, { installed, busy, busyText, failed, canDownload, onDownload, safe }) {
+  const cta = el('div', 'arc-cta');
+  const ext = !entry.direct && !installed && !busy ? safe(entry.url || entry.homepage) : null;
+  if (ext) {
+    const a = el('a', 'arc-play arcade-cat-download', 'EXTERNAL LINK ↗');
+    a.href = ext;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.title = entry.reason || 'Open the download page in a new tab';
+    cta.append(a);
+    return cta;
+  }
+  const state = installed ? ' is-installed' : busy ? ' is-busy' : '';
+  const b = btn(`arc-play arcade-cat-download${state}`, {
+    iconName: installed ? 'check' : 'download',
+    label: installed ? 'IN LIBRARY' : busy ? busyText || 'QUEUED' : failed ? 'RETRY DOWNLOAD' : 'DOWNLOAD',
+    title: installed ? 'Already in the library' : busy ? 'Downloading' : canDownload ? 'Download into the library' : entry.reason || 'No download link',
+    onClick: () => onDownload?.(),
+  });
+  b.disabled = installed || busy || !canDownload;
+  cta.append(b);
+  return cta;
+}
+
 export function renderCatalogArcadeShowcase(container, {
-  entry = null, installed = false, busy = false, busyText = '', previewing = false,
+  entry = null, installed = false, busy = false, busyText = '', failed = false, previewing = false,
   canDownload = false, canPreview, hasPreimageSkin = false, fmtSize, safeUrl,
   selectedTier = null, onSelectTier,
   onPreview, onDownload, onFilterCharter, onFilterPack, onExternalOpen,
@@ -918,7 +943,11 @@ export function renderCatalogArcadeShowcase(container, {
     lanes: entry.lanes, level: active?.raw, levelText: active?.lv, notes: entry.notes,
     seed: `${entry.id ?? ''}|${entry.title ?? ''}|${active?.k ?? ''}`, tier: active?.k,
   });
-  showcaseStage(container, { jacket, vitals, plate, deck, cta: catInfoPanel(entry, safe), graph });
+  const cta = document.createDocumentFragment();
+  cta.append(catDownloadCta(entry, { installed, busy, busyText, failed, canDownload, onDownload, safe }));
+  const info = catInfoPanel(entry, safe);
+  if (info) cta.append(info);
+  showcaseStage(container, { jacket, vitals, plate, deck, cta, graph });
   if (active) container.dataset.tier = active.k;
 }
 
@@ -936,11 +965,11 @@ function previewEqOverlay() {
 
 // Makes a cover art box play / stop the preview on click, Enter or Space,
 // without triggering whatever the surrounding row or card does.
-function previewToggle(node, toggle) {
+function previewToggle(node, toggle, title = 'Play / stop preview') {
   node.classList.add('preview-cover');
   node.setAttribute('role', 'button');
   node.tabIndex = 0;
-  node.title = 'Play / stop preview';
+  node.title = title;
   node.setAttribute('aria-label', node.title);
   node.append(previewEqOverlay());
   node.addEventListener('click', (e) => {
@@ -968,7 +997,7 @@ function songPreviewCover(node, song, previewing, onPreview) {
 export function renderSongItem(song, aesthetic = 'modern', {
   pathChip = false, boxPathText = '', matchHint = null, selected = false, previewing = false,
   preferredTier = null, fmtSize, fmtLevel, songInfoText, onOpenChart, onSelectSong, onPreviewSong = null,
-  onMenu, onOpenBox, selectedChart = null, onPlaySelected = null, jacketUrl = null,
+  onMenu, onOpenBox, selectedChart = null, onPlaySelected = null, onPickChart = null, jacketUrl = null,
 } = {}) {
   const li = el('li');
   li.dataset.songId = song.id;
@@ -1077,26 +1106,17 @@ export function renderSongItem(song, aesthetic = 'modern', {
 
   // modern
   li.className = 'song-card' + (selected ? ' is-selected' : '') + (previewing ? ' is-previewing' : '');
-  // First click selects and previews; a click on a selected card (outside the
-  // cover, which only toggles the preview) goes to the player.
+  // The card picks, the now-previewing bar plays: the first click selects and
+  // previews, the cover plays / pauses, a level pill picks that difficulty. A click
+  // on a selected card is the shortcut into the player, at the picked difficulty.
   li.addEventListener('click', (ev) => {
     if (ev.target.closest('button, a, input, label, select, textarea')) return;
     if (window.getSelection?.().toString()) return;
-    const d = hardestChart(song);
-    if (li.classList.contains('is-selected') && d) onOpenChart?.(song, d);
+    if (li.classList.contains('is-selected') && song.dtxs?.length) onPlaySelected?.(song);
     else { onSelectSong?.(song); onPreviewSong?.(song, { toggle: false }); }
   });
   const art = artTile(song, 'art', { jacketUrl, jacket: true });
-  const hover = el('button', 'art-play');
-  hover.type = 'button';
-  const def = hardestChart(song);
-  hover.title = def ? `Play ${chartName(def)}` : 'Play';
-  hover.setAttribute('aria-label', hover.title);
-  hover.append(icon('play'));
-  hover.disabled = !def;
-  hover.addEventListener('click', (e) => { e.stopPropagation(); if (def) onOpenChart?.(song, def); });
-  if (onPreviewSong) previewToggle(art, () => { onSelectSong?.(song); onPreviewSong(song, { toggle: true }); });
-  art.append(hover);
+  if (onPreviewSong) previewToggle(art, () => { onSelectSong?.(song); onPreviewSong(song, { toggle: true }); }, 'Play / pause preview');
   const head = el('div', 'song-head');
   const title = el('span', 'song-title', song.title);
   title.title = song.title;
@@ -1118,13 +1138,20 @@ export function renderSongItem(song, aesthetic = 'modern', {
     const chip = el('button', 'modern-lv-chip');
     chip.type = 'button';
     chip.dataset.diff = tier;
-    const label = `Play ${name}${lvl ? ` ${lvl}` : ''}`;
+    chip.dataset.path = d.path;
+    chip.setAttribute('aria-pressed', 'false'); // main.js marks the picked one
+    const label = `Select ${name}${lvl ? ` ${lvl}` : ''}`;
     chip.title = label;
     chip.setAttribute('aria-label', label);
     const dot = el('span', 'modern-lv-dot');
     dot.setAttribute('aria-hidden', 'true');
     chip.append(dot, el('span', 'modern-lv-val', lvl || TIER_SHORT[tier]));
-    chip.addEventListener('click', (e) => { e.stopPropagation(); onOpenChart?.(song, d); });
+    // The picked one again: into the player, like a click on a selected card.
+    chip.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (chip.getAttribute('aria-pressed') === 'true') onPlaySelected?.(song);
+      else onPickChart?.(song, d);
+    });
     charts.append(chip);
   }
   li.append(infoEl, meta, charts);
