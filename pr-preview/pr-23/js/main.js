@@ -39,6 +39,7 @@ import { toast, confirmDialog, promptDialog } from './ui/dialogs.js';
 import {
   initShell, setScreen, setPlaying, setZen, isZen, closeTransient,
   setFilterCount, initTablist, selectTab, syncRangeFill, refreshRangeFills, setConsoleOpen,
+  togglePopover,
 } from './ui/shell.js';
 import {
   renderSidebarBoxes, renderBoxHero, renderDawTree, renderDawInspector, renderArcadeShowcase,
@@ -494,6 +495,7 @@ function showScreen(name) {
   for (const [key, node] of Object.entries(screens)) node.hidden = key !== name;
   setScreen(name);
   if (prev === name) return;
+  paintSongOptions();
   if (previewBarItem) dismissPreviewBar();
   else paintPreviewBar(); // Modern library: back with its picked song
   // Arcade's stage shutter is run by openChart() / leaveStage(), around this switch.
@@ -1385,6 +1387,7 @@ function paintPickedPills(song) {
 function clearLibPick() {
   libPickedId = null;
   for (const li of el.songList.querySelectorAll(':scope > li.song-card.is-selected')) li.classList.remove('is-selected');
+  paintSongOptions();
 }
 
 const selectedLibSong = () => libVisibleSongs.find((s) => s.id === selectedLibSongId) || null;
@@ -1440,6 +1443,8 @@ function selectLibSong(id, { chartPath = null, reveal = false } = {}) {
 // Studio inspector + Arcade showcase for the selected song.
 function paintLibSelection() {
   const aesthetic = settings.aesthetic;
+  // The panes are rebuilt around the song options: whoever types in them keeps the focus.
+  const focused = songOpts.root.contains(document.activeElement) ? document.activeElement : null;
   const song = aesthetic === 'modern' ? null : selectedLibSong();
   if (aesthetic === 'studio') {
     renderDawInspector($('lib-daw-inspector'), {
@@ -1460,8 +1465,11 @@ function paintLibSelection() {
       onPlay: openChartFromLibrary, onMenu: showCardMenu,
       onImage: openChartViewerFromLibrary, onPdf: exportChartPdfFromLibrary,
       previewing: !!song && song.id === libPreviewId, onPreview: (s) => toggleLibPreview(s),
+      onOptions: () => togglePopover('song-options-panel'),
     });
   } else $('lib-arcade-showcase').replaceChildren();
+  paintSongOptions();
+  if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
 }
 
 // GITADORA music-select keys (Arcade, on the Library): ↑/↓ move through the
@@ -1693,12 +1701,14 @@ async function removeSong(song) {
 // Open from a card with the record as stored now, not the card's copy (it
 // may predate an attach, alignment or other change).
 async function openChartFromLibrary(song, chartInfo) {
+  await flushSongEdits(); // a value changed just before Play counts
   const fresh = await getSong(song.id).catch(() => null);
   if (!fresh) {
     notify('This song is no longer in the library.');
     renderSongList();
     return;
   }
+  opening = new Promise((r) => { opened = r; });
   openChart(fresh, fresh.dtxs.find((d) => d.path === chartInfo.path) || chartInfo);
 }
 
@@ -2296,7 +2306,6 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
 
     currentChartKey = `${song.id}::${chartInfo.path}`;
     applyOffset();
-    refreshSteppers('offsetChart');
 
     const shownBpm = await gpDisplayInfo(song, chartInfo, fileMap, dtx);
     let resolve = makeResolver(fileMap, dirname(chartInfo.path));
@@ -2401,12 +2410,13 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
       await shutter;
     }
     showScreen('player');
+    opened();
     hideOverlay();
     if (noAudioDismissed !== song.id) noAudioDismissed = null;
     const yb = song.ytBacking;
     if (song.source !== 'guitarpro' && !dtxAudio && yb?.enabled && yb.videoId) startYouTubeBacking(yb);
     updatePlayerAudioUI();
-    if (lanePanel.open) buildSyncSection();
+    buildSongOptions();
 
     if (at > 0) player.seek(at);
     if (shutter) {
@@ -2434,6 +2444,7 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
     }
   } catch (err) {
     console.error(err);
+    opened();
     hideOverlay();
     if (shutter && shutterBusy) {
       await shutter;
@@ -2528,6 +2539,9 @@ function stopStage() {
   setPlayButton(false);
   stopYouTubeBacking();
   missingBgm = false;
+  // No chart is open any more: the song options follow the library's pick again.
+  current = null;
+  currentChartKey = null;
   updatePlayerAudioUI();
 }
 
@@ -2879,12 +2893,12 @@ function setGlobalOffset(v) {
   refreshSteppers('offsetGlobal');
 }
 
-function setChartOffset(v) {
-  if (!currentChartKey) return;
-  if (v === 0) delete chartOffsets[currentChartKey];
-  else chartOffsets[currentChartKey] = v;
+function setChartOffset(v, t) {
+  const key = chartKeyOf(t);
+  if (v === 0) delete chartOffsets[key];
+  else chartOffsets[key] = v;
   localStorage.setItem(CHART_OFFSETS_KEY, JSON.stringify(chartOffsets));
-  applyOffset();
+  if (key === currentChartKey) applyOffset();
   refreshSteppers('offsetChart');
 }
 
@@ -2928,6 +2942,7 @@ function trackVolume(key, input) {
 const fmtX = (v) => v.toFixed(2) + 'x';
 const fmtMs = (v) => (v > 0 ? '+' : '') + v + ' ms';
 
+// get / apply / enabled also receive the song options' target (songTarget()) of steppers made for one.
 const STEPPER_DEFS = {
   scroll: {
     min: 0.25, max: 10, step: 0.25, fmt: fmtX,
@@ -2943,8 +2958,7 @@ const STEPPER_DEFS = {
   },
   offsetChart: {
     min: -1000, max: 1000, step: 5, fmt: fmtMs,
-    get: chartOffset, apply: setChartOffset,
-    enabled: () => !!currentChartKey, // needs a loaded chart
+    get: (t) => chartOffsets[chartKeyOf(t)] || 0, apply: setChartOffset,
   },
   tabZoom: {
     min: 0.25, max: 4, step: 0.25, fmt: fmtX,
@@ -2953,48 +2967,52 @@ const STEPPER_DEFS = {
   // Two steps over the same value: coarse for long intros, fine for nudging.
   syncCoarse: {
     min: -60000, max: 60000, step: 100, fmt: fmtMs,
-    get: () => syncShiftValue(), apply: setSyncShift,
-    enabled: () => !!currentSync()?.audio,
+    get: syncShiftValue, apply: setSyncShift,
+    enabled: (t) => !!syncOf(t.song)?.audio,
   },
   syncFine: {
     min: -60000, max: 60000, step: 5, fmt: fmtMs,
-    get: () => syncShiftValue(), apply: setSyncShift,
-    enabled: () => !!currentSync()?.audio,
+    get: syncShiftValue, apply: setSyncShift,
+    enabled: (t) => !!syncOf(t.song)?.audio,
   },
   // Attached recording of a DTX chart: same coarse / fine pair.
   dtxCoarse: {
     min: -60000, max: 60000, step: 100, fmt: fmtMs,
-    get: () => dtxShiftValue(), apply: setDtxShift,
-    enabled: () => !!currentDtxAudio(),
+    get: dtxShiftValue, apply: setDtxShift,
+    enabled: (t) => !!dtxAudioOf(t),
   },
   dtxFine: {
     min: -60000, max: 60000, step: 5, fmt: fmtMs,
-    get: () => dtxShiftValue(), apply: setDtxShift,
-    enabled: () => !!currentDtxAudio(),
+    get: dtxShiftValue, apply: setDtxShift,
+    enabled: (t) => !!dtxAudioOf(t),
   },
   // YouTube backing: video time of chart time 0.
   ytCoarse: {
     min: -600000, max: 600000, step: 100, fmt: fmtMs,
-    get: () => ytBacking.offsetMs, apply: setYouTubeOffset,
-    enabled: () => ytBacking.active,
+    get: ytOffsetValue, apply: setYouTubeOffset,
+    enabled: ytEnabled,
   },
   ytFine: {
     min: -600000, max: 600000, step: 10, fmt: fmtMs,
-    get: () => ytBacking.offsetMs, apply: setYouTubeOffset,
-    enabled: () => ytBacking.active,
+    get: ytOffsetValue, apply: setYouTubeOffset,
+    enabled: ytEnabled,
   },
   // Kicks at most this far apart form a run that alternates feet.
   feetRun: {
     min: 60, max: 250, step: 10, fmt: (v) => `${Math.round(v)} ms`,
-    get: () => feetRunValue(), apply: setFeetRun,
-    enabled: () => !!currentSync(),
+    get: feetRunValue, apply: setFeetRun,
+    enabled: (t) => !!syncOf(t.song),
   },
 };
 
 // A −/+ stepper with press-and-hold repeat; the value is also a text box
 // that takes any number in range (not snapped to the step).
-function makeStepper(key) {
-  const { min, max, step, fmt, get, apply: applyValue, enabled } = STEPPER_DEFS[key];
+function makeStepper(key, target = null) {
+  const def = STEPPER_DEFS[key];
+  const { min, max, step, fmt } = def;
+  const get = () => def.get(target);
+  const applyValue = (v) => def.apply(v, target);
+  const enabled = def.enabled && (() => def.enabled(target));
   const decimals = STEPPER_DEFS[key].decimals ?? (step < 1 ? 2 : 0);
 
   const root = document.createElement('span');
@@ -3402,10 +3420,6 @@ function buildPlaybackSection() {
   const g = makeStepper('offsetGlobal');
   g.el.title = 'Display-audio offset: positive shifts notes later, to compensate for audio output latency (real-time ms, independent of play speed)';
   row('Display offset', g.el);
-  const c = makeStepper('offsetChart');
-  c.el.title = 'Extra offset for the currently open chart, added on top of the global display offset (song-time ms, scales with play speed)';
-  row('Chart offset', c.el);
-  buildCountInRows(row, wrap);
   for (const [key, text] of [['volClick', 'Count-in volume'], ['volNotes', 'Notes volume'], ['volBgm', 'BGM volume'], ['volMaster', 'Master volume']]) {
     const input = document.createElement('input');
     input.type = 'range';
@@ -3422,15 +3436,8 @@ function buildPlaybackSection() {
 // Per-song count-in: how many bars, and the bar you come in at. The clicks
 // play over the bars before it while the music runs; starting at or after
 // it (Play, Restart, a loop pass) counts in with silent bars instead.
-function buildCountInRows(row, wrap) {
-  if (!current || !player) {
-    const n = document.createElement('p');
-    n.className = 'panel-note';
-    n.textContent = 'Count-in: open a song to set it (each song keeps its own).';
-    wrap.append(n);
-    return;
-  }
-  const cfg = current.song.countIn || { bars: 0, entry: null };
+function buildCountInRows(row, t) {
+  const cfg = t.song.countIn || { bars: 0, entry: null };
   const on = { start: true, resume: true, loop: true, ...cfg.on };
   const bars = document.createElement('select');
   for (const [v, text] of [[0, 'Off'], [1, '1 bar'], [2, '2 bars'], [4, '4 bars']]) {
@@ -3450,13 +3457,14 @@ function buildCountInRows(row, wrap) {
   entry.step = '1';
   entry.inputMode = 'numeric';
   entry.value = cfg.entry ?? '';
-  entry.placeholder = `Auto (${String(player.autoEntryNum()).padStart(3, '0')})`;
+  entry.placeholder = t.live ? `Auto (${String(player.autoEntryNum()).padStart(3, '0')})` : 'Auto';
   entry.title = 'Measure number where you come in, as the lanes show it. Empty = Auto: the first measure with drum notes.';
   const here = document.createElement('button');
   here.className = 'btn small';
   here.textContent = 'Playhead';
   here.title = 'Come in at the measure under the playhead';
-  entryWrap.append(entry, here);
+  entryWrap.append(entry);
+  if (t.live) entryWrap.append(here);
 
   // When to count in.
   const when = document.createElement('span');
@@ -3484,7 +3492,7 @@ function buildCountInRows(row, wrap) {
       entry: v === '' || !Number.isFinite(Number(v)) ? null : Math.max(0, Math.round(Number(v))),
       on: { start: boxes.start.checked, resume: boxes.resume.checked, loop: boxes.loop.checked },
     };
-    saveSongCountIn(next);
+    saveSongCountIn(t, next);
   };
   for (const b of Object.values(boxes)) b.onchange = save;
   bars.onchange = save;
@@ -3501,21 +3509,84 @@ function buildCountInRows(row, wrap) {
   bars.addEventListener('change', () => { for (const r of extra) r.hidden = !Number(bars.value); });
 }
 
-async function saveSongCountIn(cfg) {
-  if (!current) return;
-  const { song } = current;
+async function saveSongCountIn(t, cfg) {
+  const { id } = t.song;
   const value = cfg.bars ? cfg : null;
-  song.countIn = value;
-  player?.setCountIn(value);
+  // The copies in memory too, so no list reload (or lost focus) is needed.
+  for (const song of [t.song, current?.song, libSongs.find((x) => x.id === id)]) if (song?.id === id) song.countIn = value;
+  if (isLive(id)) player.setCountIn(value);
   try {
-    await patchSong(song.id, (s) => {
+    await track(patchSong(id, (s) => {
       if (value) s.countIn = value;
       else delete s.countIn;
-    });
+    }));
   } catch (err) {
     console.error(err);
     notify(`Couldn\u2019t save the count-in:\n${err.message}`);
   }
+}
+
+// ---- song options: the target of the count-in, offset, backing and feet controls ----
+
+// The chart open on the stage, else the song picked in the library; null = none.
+// live: it is on the stage, so changes also reach the player.
+function songTarget() {
+  if (!el.screenPlayer.hidden) return current && { song: current.song, chartInfo: current.chartInfo, live: true };
+  if (el.screenSelect.hidden) return null;
+  const modern = settings.aesthetic === 'modern';
+  const song = modern ? libSongs.find((x) => x.id === libPickedId) : selectedLibSong();
+  const chartInfo = song && (modern ? pickedChart(song) : selectedLibChart(song));
+  return chartInfo ? { song, chartInfo, live: false } : null;
+}
+const isLive = (id) => !el.screenPlayer.hidden && current?.song.id === id;
+const chartKeyOf = (t) => `${t.song.id}::${t.chartInfo.path}`;
+
+// The song as stored now and its files, whether or not it is open.
+const latestSong = async (id) => (isLive(id) ? current.song : getSong(id));
+async function filesOf(id) {
+  if (isLive(id)) return current.fileMap;
+  return new Map((await getSongFiles(id)).map((f) => [f.path, f.blob]));
+}
+
+// A chart being opened from the library: saves wait until it is on the stage, so they never
+// leave it with an outdated song record. And opening waits for the saves already under way.
+let opening = null;
+let opened = () => {};
+const storing = new Set();
+function track(p) {
+  storing.add(p);
+  const done = () => storing.delete(p);
+  p.then(done, done);
+  return p;
+}
+
+// Stepper values saved shortly after the last click, each held for its own song.
+const pendingEdits = new Map(); // `${key}|${songId}` -> { v, timer, run }
+function pendEdit(key, t, v, save) {
+  const k = `${key}|${t.song.id}`;
+  clearTimeout(pendingEdits.get(k)?.timer);
+  const e = { v };
+  e.run = () => {
+    clearTimeout(e.timer);
+    e.saving ||= Promise.resolve(save(v)).finally(() => { if (pendingEdits.get(k) === e) pendingEdits.delete(k); });
+  };
+  e.timer = setTimeout(e.run, 500);
+  pendingEdits.set(k, e);
+}
+const pendingValue = (key, t) => pendingEdits.get(`${key}|${t.song.id}`)?.v;
+function dropEdit(key, t) {
+  const k = `${key}|${t.song.id}`;
+  clearTimeout(pendingEdits.get(k)?.timer);
+  pendingEdits.delete(k);
+}
+async function flushSongEdits() {
+  for (const e of pendingEdits.values()) e.run();
+  await Promise.allSettled([...storing]);
+}
+
+// Work that ends after another song was picked or opened says whose it was.
+function announceDone(song, text) {
+  if (songTarget()?.song.id !== song.id) notify(`“${song.title}”: ${text}`, 'ok');
 }
 
 // ---- recording sync (Guitar Pro charts) ----
@@ -3523,9 +3594,10 @@ async function saveSongCountIn(cfg) {
 const AUDIO_ACCEPT = 'audio/*,.ogg,.mp3,.wav,.m4a,.aac,.flac,.opus,.webm,.xa';
 const modelCache = new Map(); // `${songId}::${path}` -> parsed model.json
 
-function currentSync() {
-  return current?.song.source === 'guitarpro' ? { ...NO_SYNC, ...current.song.sync } : null;
+function syncOf(song) {
+  return song?.source === 'guitarpro' ? { ...NO_SYNC, ...song.sync } : null;
 }
+const currentSync = () => syncOf(current?.song);
 
 async function loadModel(song, path, fileMap) {
   const key = `${song.id}::${path}`;
@@ -3584,65 +3656,64 @@ async function saveSongSync(song, fileMap, sync, putFiles = [], deletePaths = []
   return saved;
 }
 
-// Regenerates every chart of the open song for a new sync state, saves it,
-// and reloads the open chart at the same point of the recording.
+// Regenerates every chart of a Guitar Pro song for a new sync state and saves it. When it is
+// open, it is reloaded at the same point of the recording.
 // patch: an object, or a (sync) => object | null function that runs in
 // queue order, so it sees every earlier change (null = nothing to do).
-function applySync(patch, { putFiles = [], deletePaths = [] } = {}) {
+function applySync(t, patch, { putFiles = [], deletePaths = [] } = {}) {
+  const { id } = t.song;
+  let stored;
+  track(new Promise((r) => { stored = r; }));
   syncQueue = syncQueue.then(async () => {
-    if (!current || current.song.source !== 'guitarpro') return;
-    const { song, chartInfo, fileMap } = current;
-    if (typeof patch === 'function') {
-      try {
-        patch = await patch({ ...NO_SYNC, ...song.sync });
-      } catch (err) {
-        console.error(err);
-        notify(err.message);
-        return;
-      }
-      if (!patch) return;
-    }
-    const sync = { ...NO_SYNC, ...song.sync, ...patch };
-    showOverlay('Updating chart…');
+    await opening;
+    const busy = isLive(id) || el.screenPlayer.hidden; // no overlay over another song's stage
     try {
-      const updated = await saveSongSync(song, fileMap, sync, putFiles, deletePaths);
-
-      const wasPlaying = player?.playing;
-      const audioPos = (player?.time ?? 0) - bgmTime(currentDtx);
-      player?.pause();
-      current = { song: updated, chartInfo, fileMap };
-      const next = parseDTX(decodeText(await fileMap.get(chartInfo.path).arrayBuffer()));
-      await openChart(updated, chartInfo, {
-        fileMap, at: Math.max(0, audioPos + bgmTime(next)), autoplay: !!wasPlaying,
-      });
-      renderSongList();
+      const song = await latestSong(id);
+      if (!song) throw new Error('This song is no longer in the library.');
+      const before = syncOf(song);
+      if (!before) return;
+      if (typeof patch === 'function') patch = await patch(before);
+      if (!patch) return;
+      if (busy) showOverlay('Updating chart…');
+      const fileMap = await filesOf(id);
+      const updated = await saveSongSync(song, fileMap, { ...before, ...patch }, putFiles, deletePaths);
+      stored();
+      if (isLive(id)) {
+        const { chartInfo } = current;
+        const wasPlaying = player?.playing;
+        const audioPos = (player?.time ?? 0) - bgmTime(currentDtx);
+        player?.pause();
+        current = { song: updated, chartInfo, fileMap };
+        const next = parseDTX(decodeText(await fileMap.get(chartInfo.path).arrayBuffer()));
+        await openChart(updated, chartInfo, {
+          fileMap, at: Math.max(0, audioPos + bgmTime(next)), autoplay: !!wasPlaying,
+        });
+        renderSongList();
+      } else {
+        if (busy) hideOverlay();
+        await renderSongList();
+      }
     } catch (err) {
       console.error(err);
-      hideOverlay();
+      if (busy) hideOverlay();
       notify(`Could not update the chart:\n${err.message}`);
+    } finally {
+      stored();
     }
-    buildSyncSection();
+    buildSongOptions();
   });
   return syncQueue;
 }
 
-let pendingShift = null;
-let shiftTimer = null;
-
-function syncShiftValue() {
-  return pendingShift ?? currentSync()?.shiftMs ?? 0;
+function syncShiftValue(t) {
+  return pendingValue('shift', t) ?? syncOf(t.song)?.shiftMs ?? 0;
 }
 
 // The value updates per click; the chart regenerates after the last one.
-function setSyncShift(v) {
-  pendingShift = v;
+function setSyncShift(v, t) {
+  pendEdit('shift', t, v, (shiftMs) => applySync(t, { shiftMs }));
   refreshSteppers('syncCoarse');
   refreshSteppers('syncFine');
-  clearTimeout(shiftTimer);
-  shiftTimer = setTimeout(() => {
-    const shiftMs = pendingShift;
-    applySync({ shiftMs }).then(() => { if (pendingShift === shiftMs) pendingShift = null; });
-  }, 500);
 }
 
 function pickFile(accept) {
@@ -3659,8 +3730,7 @@ function pickFile(accept) {
   });
 }
 
-async function attachRecording() {
-  if (!current) return;
+async function attachRecording(t) {
   const file = await pickFile(AUDIO_ACCEPT);
   if (!file) return;
   showOverlay(`Decoding ${file.name}…`);
@@ -3675,9 +3745,11 @@ async function attachRecording() {
     return;
   }
   const path = normPath('audio/' + basename(file.name));
-  const old = currentSync()?.audio?.path;
-  pendingShift = null;
+  const before = syncOf(await latestSong(t.song.id));
+  const old = before?.audio?.path;
+  dropEdit('shift', t);
   await applySync(
+    t,
     {
       audio: { path, name: file.name, size: file.size, duration: Math.round(buffer.duration * 1000) / 1000 },
       kit: false, // the recording already has the drums
@@ -3686,16 +3758,16 @@ async function attachRecording() {
     },
     {
       putFiles: [{ path, origPath: file.name, blob: file }],
-      deletePaths: [...(old && old !== path ? [old] : []), ...stemPaths(currentSync())],
+      deletePaths: [...(old && old !== path ? [old] : []), ...stemPaths(before)],
     },
   );
 }
 
-function removeRecording() {
-  const old = currentSync()?.audio?.path;
-  if (!old) return;
-  pendingShift = null;
-  applySync({ audio: null, kit: true, stems: null, ...NO_TIMING }, { deletePaths: [old, ...stemPaths(currentSync())] });
+async function removeRecording(t) {
+  const before = syncOf(await latestSong(t.song.id));
+  if (!before?.audio) return;
+  dropEdit('shift', t);
+  applySync(t, { audio: null, kit: true, stems: null, ...NO_TIMING }, { deletePaths: [before.audio.path, ...stemPaths(before)] });
 }
 
 // ---- backing audio for chart-only DTX songs (AUDIO_CONTRACT §8) ----
@@ -3729,6 +3801,11 @@ function currentDtxAudio() {
   return current ? attachedDtxAudio(current.song, current.fileMap) : null;
 }
 
+// The attached recording of the song options' target.
+function dtxAudioOf(t) {
+  return t.song.source !== 'guitarpro' && t.song.dtxAudio?.path ? t.song.dtxAudio : null;
+}
+
 function isDtxSong() {
   return !!current && current.song.source !== 'guitarpro';
 }
@@ -3742,8 +3819,6 @@ function startYouTubeBacking({ videoId, offsetMs = 0 }) {
 }
 
 function stopYouTubeBacking() {
-  clearTimeout(ytOffsetTimer);
-  ytOffsetTimer = null;
   ytBacking.destroy();
   ytError = null;
 }
@@ -3782,40 +3857,53 @@ async function promptYouTube() {
   const v = await promptDialog('A YouTube link or video id of this song.', {
     title: 'Link YouTube backing', value: ytCandidate() ? `https://youtu.be/${ytCandidate()}` : '', placeholder: 'https://youtu.be/…', okLabel: 'Link',
   });
-  if (v != null && v.trim()) enableYouTubeBacking(v);
+  const t = songTarget();
+  if (t && v != null && v.trim()) enableYouTubeBacking(t, v);
 }
 
-// Saves a change to the open DTX song (plus file changes) and reloads the
-// chart at the same point of its backing audio. Changes run in order.
+// Saves a change to a DTX song (plus file changes). When it is open, reload: true also reloads
+// the chart at the same point of its backing audio. Changes run in order.
 let dtxQueue = Promise.resolve();
-function saveDtxSong(change, { putFiles = [], deletePaths = [], reload = true } = {}) {
+function saveDtxSong(t, change, { putFiles = [], deletePaths = [], reload = true } = {}) {
+  const { id } = t.song;
+  let stored;
+  track(new Promise((r) => { stored = r; }));
   dtxQueue = dtxQueue.then(async () => {
-    if (!isDtxSong()) return;
-    const { song, chartInfo, fileMap } = current;
-    if (reload) showOverlay('Updating chart…');
+    await opening;
+    const busy = reload && (isLive(id) || el.screenPlayer.hidden); // no overlay over another song's stage
+    if (busy) showOverlay('Updating chart…');
     try {
+      const fileMap = await filesOf(id);
       for (const f of putFiles) fileMap.set(f.path, f.blob);
       for (const p of deletePaths) fileMap.delete(p);
       const size = [...fileMap.values()].reduce((a, b) => a + b.size, 0);
-      const saved = await patchSong(song.id, (s) => { change(s); s.size = size; }, putFiles, deletePaths);
+      const saved = await patchSong(id, (s) => { change(s); s.size = size; }, putFiles, deletePaths);
+      stored();
       if (!saved) throw new Error('This song was deleted from the library.');
-      if (current?.song.id !== song.id) { if (reload) hideOverlay(); return; }
-      if (!reload) {
-        current = { ...current, song: saved };
+      if (!isLive(id)) {
+        if (busy) hideOverlay();
+        await renderSongList();
       } else {
-        const wasPlaying = player?.playing;
-        const audioAt = (player?.time ?? 0) - bgmTime(currentDtx);
-        player?.pause();
-        current = { song: saved, chartInfo, fileMap };
-        await openChart(saved, chartInfo, { fileMap, audioAt, autoplay: !!wasPlaying });
+        if (!reload) {
+          current = { ...current, song: saved };
+        } else {
+          const { chartInfo } = current;
+          const wasPlaying = player?.playing;
+          const audioAt = (player?.time ?? 0) - bgmTime(currentDtx);
+          player?.pause();
+          current = { song: saved, chartInfo, fileMap };
+          await openChart(saved, chartInfo, { fileMap, audioAt, autoplay: !!wasPlaying });
+        }
+        renderSongList();
       }
-      renderSongList();
     } catch (err) {
       console.error(err);
-      if (reload) hideOverlay();
+      if (busy) hideOverlay();
       notify(`Could not update the song:\n${err.message}`);
+    } finally {
+      stored();
     }
-    buildSyncSection();
+    buildSongOptions();
     updatePlayerAudioUI();
   });
   return dtxQueue;
@@ -3831,10 +3919,10 @@ function freeAudioPath(fileMap, name, mine) {
   }
 }
 
-async function attachDtxAudio() {
-  if (!isDtxSong()) return;
+async function attachDtxAudio(t = songTarget()) {
+  if (!t || t.song.source === 'guitarpro') return;
   const file = await pickFile(AUDIO_ACCEPT);
-  if (!file || !isDtxSong()) return;
+  if (!file) return;
   showOverlay(`Decoding ${file.name}…`);
   let buffer;
   try {
@@ -3846,11 +3934,12 @@ async function attachDtxAudio() {
     notify(`Could not decode ${file.name}. Try an OGG, MP3, WAV, M4A or XA file.`);
     return;
   }
-  stopYouTubeBacking(); // never alongside a local recording
-  const old = current.song.dtxAudio?.path || null;
-  const path = freeAudioPath(current.fileMap, file.name, old);
-  pendingDtxShift = null;
-  await saveDtxSong((s) => {
+  if (isLive(t.song.id)) stopYouTubeBacking(); // never alongside a local recording
+  const old = (await latestSong(t.song.id))?.dtxAudio?.path || null;
+  const path = freeAudioPath(await filesOf(t.song.id), file.name, old);
+  dropEdit('dtxShift', t);
+  dropEdit('yt', t);
+  await saveDtxSong(t, (s) => {
     s.dtxAudio = {
       path, name: file.name, size: file.size,
       duration: Math.round(buffer.duration * 1000) / 1000,
@@ -3863,26 +3952,27 @@ async function attachDtxAudio() {
   });
 }
 
-function removeDtxAudio() {
-  const old = current?.song.dtxAudio?.path;
-  if (!isDtxSong() || !current.song.dtxAudio) return;
-  pendingDtxShift = null;
-  saveDtxSong((s) => { delete s.dtxAudio; }, { deletePaths: old ? [old] : [] });
+async function removeDtxAudio(t) {
+  const old = (await latestSong(t.song.id))?.dtxAudio?.path;
+  if (!old) return;
+  dropEdit('dtxShift', t);
+  saveDtxSong(t, (s) => { delete s.dtxAudio; }, { deletePaths: [old] });
 }
 
-function resetDtxTiming() {
-  pendingDtxShift = null;
-  saveDtxSong((s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs: 0, barTimes: null, align: null }; });
+function resetDtxTiming(t) {
+  dropEdit('dtxShift', t);
+  saveDtxSong(t, (s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs: 0, barTimes: null, align: null }; });
 }
 
-async function autoAlignDtx() {
-  const audio = currentDtxAudio();
+async function autoAlignDtx(t) {
+  const audio = dtxAudioOf(t);
   if (!audio || aligning) return;
-  const { song, chartInfo, fileMap } = current;
+  const { song, chartInfo } = t;
   const controller = new AbortController();
   aligning = { controller, progress: 0, songId: song.id };
-  buildSyncSection();
+  buildSongOptions();
   try {
+    const fileMap = await filesOf(song.id);
     const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     const buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(fileMap.get(audio.path));
     // The chart as written: alignment maps its own measures to the recording.
@@ -3893,11 +3983,10 @@ async function autoAlignDtx() {
       onProgress: (p) => { if (aligning) { aligning.progress = p; updateAlignStatus(); } },
     });
     aligning = null;
-    if (current?.song.id !== song.id) return; // another song was opened meanwhile
     const uncertain = res.confidence.map((c, b) => (c !== null && c < 0.35 ? b : -1)).filter((b) => b >= 0);
-    pendingDtxShift = null;
-    await saveDtxSong((s) => {
-      if (!s.dtxAudio) return;
+    dropEdit('dtxShift', t);
+    await saveDtxSong(t, (s) => {
+      if (s.dtxAudio?.path !== audio.path) return; // replaced or removed meanwhile
       s.dtxAudio = {
         ...s.dtxAudio,
         barTimes: res.barTimes,
@@ -3905,78 +3994,76 @@ async function autoAlignDtx() {
         align: { overall: res.overall, method: res.method, uncertain, at: Date.now() },
       };
     });
+    announceDone(song, 'aligned to its recording.');
   } catch (err) {
     aligning = null;
     if (err.name !== 'AbortError') {
       console.error(err);
       notify(`Auto-align failed:\n${err.message}`);
     }
-    buildSyncSection();
+    buildSongOptions();
   }
 }
 
-let pendingDtxShift = null;
-let dtxShiftTimer = null;
-
-function dtxShiftValue() {
-  return pendingDtxShift ?? currentDtxAudio()?.shiftMs ?? 0;
+function dtxShiftValue(t) {
+  return pendingValue('dtxShift', t) ?? dtxAudioOf(t)?.shiftMs ?? 0;
 }
 
 // The value updates per click; the chart reloads after the last one.
-function setDtxShift(v) {
-  pendingDtxShift = v;
+function setDtxShift(v, t) {
+  pendEdit('dtxShift', t, v, (shiftMs) => saveDtxSong(t, (s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs }; }));
   refreshSteppers('dtxCoarse');
   refreshSteppers('dtxFine');
-  clearTimeout(dtxShiftTimer);
-  dtxShiftTimer = setTimeout(() => {
-    const shiftMs = pendingDtxShift;
-    saveDtxSong((s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs }; })
-      .then(() => { if (pendingDtxShift === shiftMs) pendingDtxShift = null; });
-  }, 500);
 }
 
-async function enableYouTubeBacking(videoIdOrUrl) {
-  if (!isDtxSong()) return;
+// On the stage the running video counts; elsewhere what is stored.
+function ytEnabled(t) {
+  return t.live ? ytBacking.active : !!t.song.ytBacking?.enabled && !dtxAudioOf(t);
+}
+function ytOffsetValue(t) {
+  return pendingValue('yt', t) ?? (t.live && ytBacking.active ? ytBacking.offsetMs : t.song.ytBacking?.offsetMs || 0);
+}
+
+async function enableYouTubeBacking(t, videoIdOrUrl) {
+  if (t.song.source === 'guitarpro') return;
   const videoId = parseYouTubeId(videoIdOrUrl);
   if (!videoId) {
     notify('That doesn’t look like a YouTube link or video id.');
     return;
   }
-  if (currentDtxAudio()) {
+  if (dtxAudioOf(t)) {
     notify('This song has an attached audio file, which plays instead of YouTube. Remove it first to use YouTube backing.');
     return;
   }
-  const prev = current.song.ytBacking;
-  const ytb = { videoId, offsetMs: prev?.videoId === videoId ? prev.offsetMs || 0 : 0, enabled: true };
-  startYouTubeBacking(ytb);
-  updatePlayerAudioUI();
-  await saveDtxSong((s) => { s.ytBacking = ytb; }, { reload: false });
+  const offsetMs = t.song.ytBacking?.videoId === videoId ? ytOffsetValue(t) : 0;
+  const ytb = { videoId, offsetMs, enabled: true };
+  dropEdit('yt', t);
+  if (isLive(t.song.id)) {
+    startYouTubeBacking(ytb);
+    updatePlayerAudioUI();
+  }
+  await saveDtxSong(t, (s) => { s.ytBacking = ytb; }, { reload: false });
 }
 
-async function disableYouTubeBacking() {
-  if (!isDtxSong()) return;
-  const offsetMs = ytBacking.active ? ytBacking.offsetMs : current.song.ytBacking?.offsetMs || 0;
-  stopYouTubeBacking();
-  updatePlayerAudioUI();
-  if (!current.song.ytBacking) return;
-  await saveDtxSong((s) => { if (s.ytBacking) s.ytBacking = { ...s.ytBacking, offsetMs, enabled: false }; }, { reload: false });
+async function disableYouTubeBacking(t) {
+  const offsetMs = ytOffsetValue(t);
+  dropEdit('yt', t);
+  if (isLive(t.song.id)) {
+    stopYouTubeBacking();
+    updatePlayerAudioUI();
+  }
+  await saveDtxSong(t, (s) => { if (s.ytBacking) s.ytBacking = { ...s.ytBacking, offsetMs, enabled: false }; }, { reload: false });
 }
 
-// Applies at once; saved shortly after the last change.
-let ytOffsetTimer = null;
-function setYouTubeOffset(ms) {
-  if (!ytBacking.active || !isDtxSong()) return;
+// On the stage it applies at once; saved shortly after the last change.
+function setYouTubeOffset(ms, t = songTarget()) {
+  if (!t || !ytEnabled(t)) return;
   const offsetMs = Math.max(-600000, Math.min(600000, Math.round(ms)));
-  ytBacking.setOffsetMs(offsetMs);
+  if (isLive(t.song.id)) ytBacking.setOffsetMs(offsetMs);
+  pendEdit('yt', t, offsetMs, () => saveDtxSong(t, (s) => { if (s.ytBacking) s.ytBacking = { ...s.ytBacking, offsetMs }; }, { reload: false }));
   refreshSteppers('ytCoarse');
   refreshSteppers('ytFine');
   updatePlayerAudioUI();
-  const videoId = ytBacking.videoId;
-  clearTimeout(ytOffsetTimer);
-  ytOffsetTimer = setTimeout(() => {
-    ytOffsetTimer = null;
-    saveDtxSong((s) => { s.ytBacking = { ...(s.ytBacking || {}), videoId, offsetMs, enabled: true }; }, { reload: false });
-  }, 500);
 }
 
 // Locks the video's current time onto the chart's playhead: pause both at
@@ -3991,7 +4078,7 @@ function syncYouTubeBeat1() {
   setYouTubeOffset((ytTime - player.time) * 1000);
 }
 
-$('noaudio-yt').onclick = () => { const id = ytCandidate(); if (id) enableYouTubeBacking(id); else promptYouTube(); };
+$('noaudio-yt').onclick = () => { const id = ytCandidate(); if (id) enableYouTubeBacking(songTarget(), id); else promptYouTube(); };
 $('noaudio-attach').onclick = () => attachDtxAudio();
 $('noaudio-close').onclick = () => { noAudioDismissed = current?.song.id ?? null; updatePlayerAudioUI(); };
 $('yt-sync').onclick = () => syncYouTubeBeat1();
@@ -4038,17 +4125,18 @@ function modelsReady() {
 async function refreshModels() {
   modelState = await listModels().catch(() => ({ drums: null, drumsep: null }));
   buildModelsSection();
-  buildSyncSection();
+  buildSongOptions();
 }
 
-async function separateDrums() {
-  const sync = currentSync();
+async function separateDrums(t) {
+  const { song } = t;
+  const sync = syncOf(song);
   if (!sync?.audio || separating) return;
-  const { song, fileMap } = current;
   const controller = new AbortController();
   separating = { controller, progress: 0, phase: 'Starting', songId: song.id, t0: performance.now() };
-  buildSyncSection();
+  buildSongOptions();
   try {
+    const fileMap = await filesOf(song.id);
     const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     const buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(fileMap.get(sync.audio.path));
     const { separateRecording, STEM_DIR } = await import('./separate.js');
@@ -4079,36 +4167,28 @@ async function separateDrums() {
       at: Date.now(),
       use: true,
     };
-    if (current?.song.id === song.id) {
-      const old = stemPaths(currentSync()).filter((p) => !Object.values(files).includes(p));
-      await applySync({ stems, kit: false }, { putFiles, deletePaths: old });
-    } else {
-      // Another song was opened meanwhile: store the result with its own song.
-      const latest = (await listSongs()).find((s) => s.id === song.id);
-      if (!latest) return;
-      const synced = { ...NO_SYNC, ...latest.sync, stems, kit: false };
-      const old = stemPaths(latest.sync).filter((p) => !Object.values(files).includes(p));
-      await saveSongSync(latest, fileMap, synced, putFiles, old);
-      renderSongList();
-    }
+    // Stored with its own song, whichever is picked or open by now.
+    const old = stemPaths(syncOf(await latestSong(song.id))).filter((p) => !Object.values(files).includes(p));
+    await applySync(t, (now) => (now.audio?.path === sync.audio.path ? { stems, kit: false } : null), { putFiles, deletePaths: old });
+    announceDone(song, 'drums separated.');
   } catch (err) {
     separating = null;
     if (err.name !== 'AbortError') {
       console.error(err);
       notify(`Drum separation failed:\n${err.message}`);
     }
-    buildSyncSection();
+    buildSongOptions();
   }
 }
 
-function removeStems() {
-  const paths = stemPaths(currentSync());
+async function removeStems(t) {
+  const paths = stemPaths(syncOf(await latestSong(t.song.id)));
   if (!paths.length) return;
-  applySync({ stems: null }, { deletePaths: paths });
+  applySync(t, { stems: null }, { deletePaths: paths });
 }
 
-function separateStatusText(sync) {
-  if (separating && separating.songId === current?.song.id) {
+function separateStatusText(sync, t) {
+  if (separating && separating.songId === t.song.id) {
     const { progress, phase, t0, stats } = separating;
     let text = `${phase}… ${Math.round(progress * 100)}%`;
     const elapsed = (performance.now() - t0) / 1000;
@@ -4126,7 +4206,7 @@ function separateStatusText(sync) {
     return text;
   }
   if (!modelState) return '';
-  if (!modelsReady()) return 'Splits the recording into a drumless backing track and one keysound per drum note. Install the two separation models first (Separation models, below).';
+  if (!modelsReady()) return 'Splits the recording into a drumless backing track and one keysound per drum note. Install the two separation models first (Settings → Drum separation).';
   let text = 'Splits the recording into a drumless backing track and one keysound per drum note. Takes a few minutes.';
   if (!navigator.gpu) text += ' This browser has no WebGPU, so it runs on the CPU and is much slower.';
   return text;
@@ -4134,8 +4214,9 @@ function separateStatusText(sync) {
 
 function updateSeparateStatus() {
   const node = document.getElementById('sync-sep-status');
-  const sync = currentSync();
-  if (node && sync) node.textContent = separateStatusText(sync);
+  const t = songTarget();
+  const sync = syncOf(t?.song);
+  if (node && sync) node.textContent = separateStatusText(sync, t);
 }
 
 function pickFiles(accept) {
@@ -4268,14 +4349,16 @@ async function songAlignModel(song, fileMap) {
   return { ...models[0], bars };
 }
 
-async function autoAlign(pins = currentSync()?.pins || []) {
-  const sync = currentSync();
+async function autoAlign(t, pins = null) {
+  const { song } = t;
+  const sync = syncOf(song);
   if (!sync?.audio || aligning) return;
-  const { song, fileMap } = current;
+  pins ??= sync.pins || [];
   const controller = new AbortController();
   aligning = { controller, progress: 0, songId: song.id };
-  buildSyncSection();
+  buildSongOptions();
   try {
+    const fileMap = await filesOf(song.id);
     const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     const buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(fileMap.get(sync.audio.path));
     const model = await songAlignModel(song, fileMap);
@@ -4286,22 +4369,23 @@ async function autoAlign(pins = currentSync()?.pins || []) {
       onProgress: (p) => { if (aligning) { aligning.progress = p; updateAlignStatus(); } },
     });
     aligning = null;
-    if (current?.song.id !== song.id) return; // another song was opened meanwhile
     const uncertain = res.confidence.map((c, b) => (c !== null && c < 0.35 ? b : -1)).filter((b) => b >= 0);
-    pendingShift = null;
-    await applySync({
+    dropEdit('shift', t);
+    // Nothing to do when the recording was replaced or removed meanwhile.
+    await applySync(t, (now) => (now.audio?.path === sync.audio.path ? {
       barTimes: res.barTimes,
       shiftMs: 0,
       pins,
       align: { overall: res.overall, method: res.method, uncertain, at: Date.now() },
-    });
+    } : null));
+    announceDone(song, 'aligned to its recording.');
   } catch (err) {
     aligning = null;
     if (err.name !== 'AbortError') {
       console.error(err);
       notify(`Auto-align failed:\n${err.message}`);
     }
-    buildSyncSection();
+    buildSongOptions();
   }
 }
 
@@ -4321,19 +4405,20 @@ async function pinAtPlayhead() {
   const pins = (sync.pins || []).filter((p) => p.bar !== bar && (p.bar < bar ? p.time < now : p.time > now));
   pins.push({ bar, time: now });
   pins.sort((a, b) => a.bar - b.bar);
-  autoAlign(pins);
+  autoAlign({ song, chartInfo, live: true }, pins);
 }
 
-function leadBarsNow() {
-  const sync = currentSync();
-  const model = current && modelCache.get(`${current.song.id}::${current.chartInfo.model}`);
-  if (!sync?.audio || !model) return 0;
+// Lead-in measures of a song's charts; null when its score isn't loaded (off the stage).
+function leadBarsOf(t) {
+  const sync = syncOf(t.song);
+  if (!sync?.audio) return 0;
+  const model = modelCache.get(`${t.song.id}::${t.chartInfo.model}`);
+  if (!model) return null;
   try { return buildTimedChart(model, barTimesForSync(model, sync)).leadBars; } catch { return 0; }
 }
 
 // Measure numbers as the player shows them (lead-in measures included).
-function measureList(bars) {
-  const lead = leadBarsNow();
+function measureList(bars, lead) {
   const nums = bars.map((b) => b + lead);
   const parts = [];
   for (let i = 0; i < nums.length; i++) {
@@ -4346,45 +4431,131 @@ function measureList(bars) {
   return parts.length > 6 ? parts.slice(0, 6).join(', ') + ', …' : parts.join(', ');
 }
 
-function alignStatusText(sync) {
-  if (aligning && aligning.songId === current?.song.id) return `Aligning… ${Math.round(aligning.progress * 100)}%`;
+function alignStatusText(sync, t) {
+  if (aligning && aligning.songId === t.song.id) return `Aligning… ${Math.round(aligning.progress * 100)}%`;
   const a = sync.align;
   if (!a) return 'Not aligned yet. Auto-align times every measure to the recording.';
   const pct = Math.round(a.overall * 100);
   let text = `${a.method === 'constant' ? 'Steady tempo' : 'Follows the recording’s tempo'} · ${pct}% confident.`;
   if (a.overall < 0.5) {
-    text += currentSync()
+    text += syncOf(t.song)
       ? ' This may be wrong: while it plays, press P at a few downbeats to pin them, which re-aligns.'
       : ' This may be wrong: check it while it plays, and Reset if it drifts.';
   }
-  else if (a.uncertain?.length) text += ` Uncertain: measure${a.uncertain.length > 1 ? 's' : ''} ${measureList(a.uncertain)}.`;
+  else if (a.uncertain?.length) {
+    const lead = leadBarsOf(t);
+    const many = a.uncertain.length > 1 ? 's' : '';
+    text += lead == null ? ` Uncertain in ${a.uncertain.length} measure${many}.` : ` Uncertain: measure${many} ${measureList(a.uncertain, lead)}.`;
+  }
   if (sync.pins?.length) text += ` ${sync.pins.length} pinned.`;
   return text;
 }
 
 function updateAlignStatus() {
   const node = document.getElementById('sync-align-status');
-  const sync = currentSync() || currentDtxAudio();
-  if (node && sync) node.textContent = alignStatusText(sync);
+  const t = songTarget();
+  const sync = t && (syncOf(t.song) || dtxAudioOf(t));
+  if (node && sync) node.textContent = alignStatusText(sync, t);
 }
 
-function buildSyncSection() {
-  buildFeetSection();
-  const wrap = $('sync-opts');
-  if (!wrap) return;
-  wrap.replaceChildren();
-  const sync = currentSync();
-  if (!sync && isDtxSong()) {
-    buildDtxAudioSection(wrap);
+// One element, moved to wherever the options show now (so open sections and ids are kept):
+// the Arcade info pane, the panel over Modern's bar, or Settings → This song on the stage.
+const optsSection = (title) => {
+  const box = document.createElement('details');
+  box.className = 'song-opts-sec';
+  const head = document.createElement('summary');
+  const state = document.createElement('span');
+  state.className = 'song-opts-state';
+  head.append(icon('chevron-right', 'icon icon-sm'), title, state);
+  const rows = document.createElement('div');
+  rows.className = 'opts-list';
+  box.append(head, rows);
+  return { box, state, rows };
+};
+const songOpts = (() => {
+  const root = document.createElement('div');
+  root.className = 'song-opts';
+  const main = document.createElement('div');
+  main.className = 'opts-list';
+  const audio = optsSection('Backing audio');
+  const feet = optsSection('Guitar Pro feet');
+  root.append(main, audio.box, feet.box);
+  return { root, main, audio, feet };
+})();
+const SONG_OPTS_WIDE = matchMedia('(min-width: 820px)'); // Arcade: narrower, the pane sits over the wheel
+let songOptsFor = null; // the target they were built for
+
+function songOptsHost(t) {
+  if (t.live) return $('song-opts');
+  if (settings.aesthetic === 'arcade' && SONG_OPTS_WIDE.matches) return $('lib-arcade-showcase').querySelector('.arc-options');
+  if (settings.aesthetic === 'studio') return $('lib-daw-inspector').querySelector('.daw-options');
+  return $('song-options-body');
+}
+
+// Puts the options where they belong and rebuilds them when they are for another song or chart.
+function paintSongOptions() {
+  const t = songTarget();
+  const host = t && songOptsHost(t);
+  if (!host) {
+    songOpts.root.remove();
+    songOptsFor = null;
+    togglePopover('song-options-panel', false);
     return;
   }
-  if (!sync) {
-    const p = document.createElement('p');
-    p.className = 'panel-note';
-    p.textContent = 'Open a chart to attach a recording of the song, or play it along with a YouTube video.';
-    wrap.append(p);
-    return;
+  if (songOpts.root.parentNode !== host) host.replaceChildren(songOpts.root);
+  if (host.id !== 'song-options-body') togglePopover('song-options-panel', false);
+  if (songOptsFor?.song !== t.song || songOptsFor.chartInfo.path !== t.chartInfo.path || songOptsFor.live !== t.live) buildSongOptions();
+}
+
+function buildSongOptions() {
+  const t = songTarget();
+  if (!t) { paintSongOptions(); return; }
+  songOptsFor = t;
+  $('song-options-title').textContent = t.song.title || 'Untitled';
+  $('song-opts-name').textContent = t.song.title || 'Untitled';
+  const { main, audio, feet } = songOpts;
+
+  main.replaceChildren();
+  const row = (text, node) => {
+    const r = document.createElement('span');
+    r.className = 'display-row';
+    r.append(text, node);
+    main.append(r);
+  };
+  buildCountInRows(row, t);
+  const c = makeStepper('offsetChart', t);
+  c.el.title = 'Extra offset for this chart, added on top of the global display offset (song-time ms, scales with play speed)';
+  const label = document.createElement('span');
+  label.textContent = 'Chart offset';
+  if (t.song.dtxs.length > 1) {
+    const d = document.createElement('span');
+    d.className = 'song-opts-chart';
+    d.textContent = t.chartInfo.label || t.chartInfo.title || basename(t.chartInfo.path);
+    label.append(' ', d);
   }
+  row(label, c.el);
+
+  const sync = syncOf(t.song);
+  audio.rows.replaceChildren();
+  if (sync) buildSyncSection(audio.rows, t, sync);
+  else buildDtxAudioSection(audio.rows, t);
+  audio.state.textContent = (sync ? sync.audio : dtxAudioOf(t))?.name
+    || (sync ? 'Drum sounds only' : ytEnabled(t) ? 'YouTube' : 'From the chart');
+
+  feet.box.hidden = !sync;
+  feet.rows.replaceChildren();
+  if (sync) {
+    buildFeetSection(feet.rows, t, sync);
+    const f = feetOf(sync);
+    feet.state.textContent = [f.kickSplit && 'Split kicks', f.hhClose && 'Pedal close'].filter(Boolean).join(' · ') || 'Off';
+  }
+  // Freshly made controls register themselves; put the block in place last.
+  paintSongOptions();
+}
+SONG_OPTS_WIDE.addEventListener('change', () => paintSongOptions());
+
+// Recording, timing and stems of a Guitar Pro song.
+function buildSyncSection(wrap, t, sync) {
   const row = (text, ...nodes) => {
     const r = document.createElement('span');
     r.className = 'display-row';
@@ -4406,54 +4577,53 @@ function buildSyncSection() {
   name.textContent = sync.audio ? `${sync.audio.name} (${fmtTime(sync.audio.duration)})` : 'None';
   name.title = sync.audio?.name || '';
   const actions = document.createElement('span');
-  actions.append(button(sync.audio ? 'Replace…' : 'Attach…', attachRecording, 'Pick an audio file of this song (OGG, MP3, WAV, M4A…). It is stored with the song in this browser.'));
-  if (sync.audio) actions.append(button('Remove', removeRecording));
+  actions.append(button(sync.audio ? 'Replace…' : 'Attach…', () => attachRecording(t), 'Pick an audio file of this song (OGG, MP3, WAV, M4A…). It is stored with the song in this browser.'));
+  if (sync.audio) actions.append(button('Remove', () => removeRecording(t)));
   row(name, actions).classList.add('sync-recording');
 
   const kit = document.createElement('input');
   kit.type = 'checkbox';
   kit.checked = sync.kit !== false;
-  kit.onchange = () => applySync({ kit: kit.checked });
+  kit.onchange = () => applySync(t, { kit: kit.checked });
   const kitLabel = document.createElement('label');
   kitLabel.append(kit, ' Play drum kit');
   kitLabel.title = 'Play the built-in drum sounds for the chart’s notes. Off by default with a recording, since it already has the drums.';
   row('Drum sounds', kitLabel);
 
   if (sync.audio) {
-    const coarse = makeStepper('syncCoarse');
+    const coarse = makeStepper('syncCoarse', t);
     coarse.el.title = 'Move the chart against the recording: positive = notes later. 100 ms steps.';
     row('Shift chart', coarse.el);
-    const fine = makeStepper('syncFine');
+    const fine = makeStepper('syncFine', t);
     fine.el.title = 'Fine shift, 5 ms steps.';
     row('Fine shift', fine.el);
 
-    const running = aligning && aligning.songId === current.song.id;
+    const running = aligning && aligning.songId === t.song.id;
     const alignActions = document.createElement('span');
     if (running) {
       alignActions.append(button('Cancel', () => aligning?.controller.abort()));
     } else {
-      alignActions.append(button(sync.align ? 'Re-align' : 'Auto-align', () => autoAlign(),
-        'Find where every measure falls in the recording, following its tempo changes.'));
+      alignActions.append(alignButton(sync.align, () => autoAlign(t)));
       if (sync.barTimes || sync.pins?.length) {
-        alignActions.append(button('Reset', () => applySync({ ...NO_TIMING }), 'Back to the score’s own tempo (clears the alignment, pins and shift).'));
+        alignActions.append(button('Reset', () => applySync(t, { ...NO_TIMING }), 'Back to the score’s own tempo (clears the alignment, pins and shift).'));
       }
     }
     row('Timing', alignActions).classList.add('sync-recording');
     const status = document.createElement('span');
     status.id = 'sync-align-status';
     status.className = 'sync-status';
-    status.textContent = alignStatusText(sync);
+    status.textContent = alignStatusText(sync, t);
     wrap.append(status);
 
-    if (!running) {
+    if (!running && t.live) {
       const pinActions = document.createElement('span');
       pinActions.append(button('Pin (P)', pinAtPlayhead,
         'While the recording plays, press at a downbeat: the nearest measure is pinned there and the chart re-aligns. Shortcut: P.'));
-      if (sync.pins?.length) pinActions.append(button('Clear', () => applySync({ pins: [] }), 'Forget the pinned measures (keeps the current timing).'));
+      if (sync.pins?.length) pinActions.append(button('Clear', () => applySync(t, { pins: [] }), 'Forget the pinned measures (keeps the current timing).'));
       row('Pins', pinActions).classList.add('sync-recording');
     }
 
-    const sepRunning = separating && separating.songId === current.song.id;
+    const sepRunning = separating && separating.songId === t.song.id;
     const sepActions = document.createElement('span');
     if (sepRunning) {
       sepActions.append(button('Cancel', () => separating?.controller.abort()));
@@ -4463,14 +4633,14 @@ function buildSyncSection() {
       use.checked = !!sync.stems.use;
       use.onchange = () => {
         const on = use.checked;
-        applySync((s) => (s.stems ? { stems: { ...s.stems, use: on }, kit: on ? false : s.kit } : null));
+        applySync(t, (s) => (s.stems ? { stems: { ...s.stems, use: on }, kit: on ? false : s.kit } : null));
       };
       const useLabel = document.createElement('label');
       useLabel.append(use, ' Use');
       useLabel.title = 'Play the drumless backing track, with every drum note playing its own hit from the recording.';
-      sepActions.append(useLabel, button('Remove', removeStems, 'Delete the separated stems of this song.'));
+      sepActions.append(useLabel, button('Remove', () => removeStems(t), 'Delete the separated stems of this song.'));
     } else {
-      const b = button('Separate drums', separateDrums,
+      const b = button('Separate drums', () => separateDrums(t),
         'Split the recording into a drumless backing track and drum keysounds, in this browser.');
       b.disabled = !modelsReady() || !!separating;
       sepActions.append(b);
@@ -4479,16 +4649,27 @@ function buildSyncSection() {
     const sepStatus = document.createElement('span');
     sepStatus.id = 'sync-sep-status';
     sepStatus.className = 'sync-status';
-    sepStatus.textContent = separateStatusText(sync);
+    sepStatus.textContent = separateStatusText(sync, t);
     wrap.append(sepStatus);
     if (!modelState) refreshModels();
   }
 }
 
+const alignButton = (again, onclick) => {
+  const b = document.createElement('button');
+  b.className = 'btn small';
+  b.textContent = again ? 'Re-align' : 'Auto-align';
+  b.disabled = !!aligning; // one at a time
+  b.title = aligning ? 'Another song is being aligned.' : 'Find where every measure falls in the recording, following its tempo changes.';
+  b.onclick = onclick;
+  return b;
+};
+
 // Audio & backing track of a chart-only DTX song: an attached recording
 // (timed by shift / Auto-align) or a synced YouTube video.
-function buildDtxAudioSection(wrap) {
-  const audio = currentDtxAudio();
+function buildDtxAudioSection(wrap, t) {
+  const audio = dtxAudioOf(t);
+  const ytOn = ytEnabled(t);
   const row = (text, ...nodes) => {
     const r = document.createElement('span');
     r.className = 'display-row';
@@ -4523,71 +4704,72 @@ function buildDtxAudioSection(wrap) {
   name.textContent = audio ? `${audio.name} (${fmtTime(audio.duration)})` : 'None';
   name.title = audio?.name || '';
   const actions = document.createElement('span');
-  actions.append(button(audio ? 'Replace…' : 'Attach…', attachDtxAudio,
+  actions.append(button(audio ? 'Replace…' : 'Attach…', () => attachDtxAudio(t),
     'Pick an audio file of this song (OGG, MP3, WAV, M4A…). It plays as the backing track, stored with the song in this browser; the chart file is left as it is.'));
-  if (audio) actions.append(button('Remove', removeDtxAudio));
+  if (audio) actions.append(button('Remove', () => removeDtxAudio(t)));
   row(name, actions).classList.add('sync-recording');
 
   if (audio) {
-    const coarse = makeStepper('dtxCoarse');
+    const coarse = makeStepper('dtxCoarse', t);
     coarse.el.title = 'Move the chart against the recording: positive = notes later. 100 ms steps.';
     row('Shift chart', coarse.el);
-    const fine = makeStepper('dtxFine');
+    const fine = makeStepper('dtxFine', t);
     fine.el.title = 'Fine shift, 5 ms steps.';
     row('Fine shift', fine.el);
 
-    const running = aligning && aligning.songId === current.song.id;
+    const running = aligning && aligning.songId === t.song.id;
     const alignActions = document.createElement('span');
     if (running) {
       alignActions.append(button('Cancel', () => aligning?.controller.abort()));
     } else {
-      alignActions.append(button(audio.align ? 'Re-align' : 'Auto-align', () => autoAlignDtx(),
-        'Find where every measure falls in the recording, following its tempo changes.'));
+      alignActions.append(alignButton(audio.align, () => autoAlignDtx(t)));
       if (audio.barTimes || audio.shiftMs) {
-        alignActions.append(button('Reset', resetDtxTiming, 'Back to the chart’s own tempo (clears the alignment and shift).'));
+        alignActions.append(button('Reset', () => resetDtxTiming(t), 'Back to the chart’s own tempo (clears the alignment and shift).'));
       }
     }
     row('Timing', alignActions).classList.add('sync-recording');
     const status = document.createElement('span');
     status.id = 'sync-align-status';
     status.className = 'sync-status';
-    status.textContent = alignStatusText(audio);
+    status.textContent = alignStatusText(audio, t);
     wrap.append(status);
   }
 
   heading('YouTube backing');
-  const yb = current.song.ytBacking;
+  const yb = t.song.ytBacking;
   const input = document.createElement('input');
   input.type = 'text';
   input.className = 'sync-yt-input';
   input.placeholder = 'YouTube link or video id';
   input.autocomplete = 'off';
   input.spellcheck = false;
-  input.value = yb?.videoId || current.song.catalog?.youtube || '';
-  input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); enableYouTubeBacking(input.value); } };
+  input.value = yb?.videoId || t.song.catalog?.youtube || '';
+  input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); enableYouTubeBacking(t, input.value); } };
   const ytActions = document.createElement('span');
-  if (ytBacking.active) {
-    ytActions.append(button('Disable', disableYouTubeBacking, 'Stop and close the YouTube video.'));
+  if (ytOn) {
+    ytActions.append(button('Disable', () => disableYouTubeBacking(t), 'Don’t play the YouTube video with this song.'));
   } else {
-    const b = button('Enable', () => enableYouTubeBacking(input.value), 'Play this video in sync with the chart.');
+    const b = button('Enable', () => enableYouTubeBacking(t, input.value), 'Play this video in sync with the chart.');
     b.disabled = !!audio;
     if (audio) b.title = 'The attached audio file plays instead. Remove it to use YouTube.';
     ytActions.append(b);
   }
   row(input, ytActions).classList.add('sync-recording');
 
-  if (ytBacking.active) {
-    const coarse = makeStepper('ytCoarse');
+  if (ytOn) {
+    const coarse = makeStepper('ytCoarse', t);
     coarse.el.title = 'Video time of the chart’s start: positive = the video runs ahead. 100 ms steps.';
     row('Offset', coarse.el);
-    const fine = makeStepper('ytFine');
+    const fine = makeStepper('ytFine', t);
     fine.el.title = 'Fine offset, 10 ms steps.';
     row('Fine offset', fine.el);
-    const syncActions = document.createElement('span');
-    syncActions.append(button('Sync here', syncYouTubeBeat1,
-      'Lock the video’s current time onto the chart’s playhead: pause both at the same beat (e.g. the first downbeat), then press.'));
-    row('Align', syncActions).classList.add('sync-recording');
-    if (ytError) note(`⚠ ${ytError.message}`);
+    if (t.live) {
+      const syncActions = document.createElement('span');
+      syncActions.append(button('Sync here', syncYouTubeBeat1,
+        'Lock the video’s current time onto the chart’s playhead: pause both at the same beat (e.g. the first downbeat), then press.'));
+      row('Align', syncActions).classList.add('sync-recording');
+    }
+    if (t.live && ytError) note(`⚠ ${ytError.message}`);
   }
   note('YouTube needs a connection and only offers 0.25x steps of play speed. A local audio file plays offline, follows any play speed exactly (pitch kept), and can be auto-aligned.');
 }
@@ -4607,7 +4789,7 @@ function setEditingFeet(on) {
 function editFoot(chip) {
   if (chip.m == null || !current) return;
   const path = current.chartInfo.path;
-  applySync((sync) => (current.chartInfo.path === path ? footEditPatch(chip, sync) : null));
+  applySync(songTarget(), (sync) => (current?.chartInfo.path === path ? footEditPatch(chip, sync) : null));
 }
 
 async function footEditPatch(chip, sync) {
@@ -4639,43 +4821,22 @@ async function footEditPatch(chip, sync) {
   return { feet: { ...feet, edits: all } };
 }
 
-function editCount(sync) {
-  return Object.keys(feetOf(sync).edits[current?.chartInfo.path] || {}).length;
+function editCount(sync, t) {
+  return Object.keys(feetOf(sync).edits[t.chartInfo.path] || {}).length;
 }
 
 // Run-limit clicks update the value at once; the chart regenerates after
 // the last one, like the sync shift.
-let pendingRun = null;
-let runTimer = null;
-
-function feetRunValue() {
-  return pendingRun ?? feetOf(currentSync()).runMs;
+function feetRunValue(t) {
+  return pendingValue('run', t) ?? feetOf(syncOf(t.song)).runMs;
 }
 
-function setFeetRun(v) {
-  pendingRun = v;
+function setFeetRun(v, t) {
+  pendEdit('run', t, v, (runMs) => applySync(t, (s) => ({ feet: { ...feetOf(s), runMs } })));
   refreshSteppers('feetRun');
-  clearTimeout(runTimer);
-  runTimer = setTimeout(() => {
-    const runMs = pendingRun;
-    applySync((s) => ({ feet: { ...feetOf(s), runMs } })).then(() => {
-      if (pendingRun === runMs) pendingRun = null;
-    });
-  }, 500);
 }
 
-function buildFeetSection() {
-  const wrap = $('feet-opts');
-  if (!wrap) return;
-  wrap.replaceChildren();
-  const sync = currentSync();
-  if (!sync) {
-    const p = document.createElement('p');
-    p.className = 'panel-note';
-    p.textContent = 'For charts imported from Guitar Pro files: split fast kick runs between both feet and add hi-hat pedal closes.';
-    wrap.append(p);
-    return;
-  }
+function buildFeetSection(wrap, t, sync) {
   const row = (text, ...nodes) => {
     const r = document.createElement('span');
     r.className = 'display-row';
@@ -4698,7 +4859,7 @@ function buildFeetSection() {
     input.checked = !!feet[key];
     input.onchange = () => {
       const on = input.checked;
-      applySync((s) => ({ feet: { ...feetOf(s), [key]: on } }));
+      applySync(t, (s) => ({ feet: { ...feetOf(s), [key]: on } }));
     };
     const label = document.createElement('label');
     label.append(input, ' ', text);
@@ -4707,7 +4868,7 @@ function buildFeetSection() {
   };
   row('Kicks', check('Split fast runs between both feet', 'kickSplit',
     'Kicks closer together than the run limit alternate right and left foot, by their place in the beat.'));
-  row('Run limit', makeStepper('feetRun').el).title = 'Kicks at most this far apart count as one run.';
+  row('Run limit', makeStepper('feetRun', t).el).title = 'Kicks at most this far apart count as one run.';
   row('Hi-hat', check('Close with the pedal', 'hhClose',
     'Adds a hi-hat pedal note where a closed hit follows an open hi-hat.'));
 
@@ -4719,18 +4880,18 @@ function buildFeetSection() {
   editLabel.append(edit, ' Edit in the tab strip');
   editLabel.title = 'While paused, tap a kick in the tab strip to switch feet, or a hi-hat note to add or remove the pedal. Needs the tab strip on.';
   const actions = document.createElement('span');
-  actions.append(editLabel);
-  const n = editCount(sync);
+  if (t.live) actions.append(editLabel); // needs the tab strip
+  const n = editCount(sync, t);
   if (n) {
-    const path = current.chartInfo.path;
-    actions.append(button(`Reset ${n} edit${n > 1 ? 's' : ''}`, () => applySync((s) => {
+    const path = t.chartInfo.path;
+    actions.append(button(`Reset ${n} edit${n > 1 ? 's' : ''}`, () => applySync(t, (s) => {
       const f = feetOf(s);
       const edits = { ...f.edits };
       delete edits[path];
       return { feet: { ...f, edits } };
     }), 'Forget the note edits on this chart.'));
   }
-  row('Edits', actions).classList.add('sync-recording');
+  if (actions.childNodes.length) row('Edits', actions).classList.add('sync-recording');
 }
 
 // ---- storage ----
@@ -4826,7 +4987,7 @@ async function buildStorageSection() {
 // the current song; `tab` picks the section (default: the last one used).
 function openSettingsPanel(tab) {
   buildPlaybackSection();
-  buildSyncSection();
+  buildSongOptions();
   buildModelsSection();
   buildLaneOrderList();
   buildNoteColorList();
@@ -4835,6 +4996,10 @@ function openSettingsPanel(tab) {
   buildStorageSection();
   paintAppearanceControls();
   paintLanePresets();
+  // This song: only for the chart on the stage.
+  const live = !!songTarget()?.live;
+  $('stab-song').hidden = !live;
+  if (!live && $('stab-song').getAttribute('aria-selected') === 'true') selectTab($('settings-tabs'), $('stab-appearance'));
   if (typeof tab === 'string') selectTab($('settings-tabs'), $(`stab-${tab}`));
   closeCardMenu();
   closeTransient();
@@ -6761,6 +6926,7 @@ function paintPreviewBar() {
   cover.setAttribute('aria-label', cover.title);
   cover.disabled = failed;
   paintPreviewLevels(rec, lib);
+  $('btn-song-options').hidden = !lib;
   if (!lib) paintCatActSlot(pvbSlot, rec);
   else {
     paintPickedPills(rec);
@@ -6785,6 +6951,7 @@ $('pvb-cover').addEventListener('click', () => {
   if (previewBarItem?.kind === 'lib') toggleLibPreview(previewBarItem.song);
   else if (previewBarItem) toggleCatPreview(previewBarItem.entry);
 });
+$('song-options-close').addEventListener('click', () => togglePopover('song-options-panel', false));
 $('pvb-close').addEventListener('click', () => {
   if (previewBarItem?.kind === 'lib') clearLibPick();
   dismissPreviewBar();

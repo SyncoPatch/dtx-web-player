@@ -1090,6 +1090,51 @@
       bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--sp-3) + var(--pvb-lift, 0px));
     }
   }
+  /* ---- Song options panel (#song-options-panel), above the bar -------- */
+  .song-options-panel {
+    position: fixed;
+    z-index: var(--z-popover);
+    left: var(--nav-w, 0px);
+    right: 0;
+    margin-inline: auto;
+    bottom: calc(var(--sp-4) + var(--safe-bottom) + var(--pvb-clear, 0px));
+    width: min(520px, calc(100vw - var(--nav-w, 0px) - 32px));
+    max-height: min(640px, calc(100dvh - var(--pvb-clear, 0px) - 96px));
+    display: flex;
+    flex-direction: column;
+    border: var(--border-w) solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: linear-gradient(var(--surface-1), var(--surface-1)), var(--bg); /* Arcade's surface is see-through */
+    box-shadow: var(--shadow-3);
+    overflow: hidden;
+    animation: pop-in var(--dur-2) var(--ease-out);
+  }
+  .song-options-panel[hidden] { display: none; }
+  .song-options-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-4);
+    border-bottom: 1px solid var(--border);
+  }
+  .song-options-head h2 {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-semibold);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #song-options-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  @media (max-width: 640px) {
+    .song-options-panel {
+      width: calc(100vw - 2 * var(--sp-3));
+      bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--sp-3) + var(--pvb-clear, 0px));
+      max-height: calc(100dvh - var(--tabbar-h) - var(--pvb-clear, 0px) - 80px);
+    }
+  }
   .yt-dock-bar {
     display: flex;
     align-items: center;

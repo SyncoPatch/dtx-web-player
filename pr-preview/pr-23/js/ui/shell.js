@@ -158,7 +158,7 @@ function registerPopover(triggerId, popId) {
   }
 }
 
-// Close the Import menu / Mixer. Returns true when something was open (so
+// Close the Import menu / Mixer / song options. Returns true when something was open (so
 // Escape stops there).
 export function closeTransient() {
   let closed = false;
@@ -174,6 +174,7 @@ export function closeTransient() {
 export function initPopovers() {
   registerPopover('btn-import', 'import-menu');
   registerPopover('btn-mixer', 'mixer-popover');
+  registerPopover('btn-song-options', 'song-options-panel');
   byId('mixer-close')?.addEventListener('click', () => setPopover('mixer-popover', false));
   document.addEventListener('pointerdown', (e) => {
     for (const [id, trigger] of popovers) {
@@ -181,6 +182,7 @@ export function initPopovers() {
       if (!isPopoverOpen(id) || pop.contains(e.target) || trigger.contains(e.target)) continue;
       // The console toggle doubles as a mixer trigger outside the docked layout.
       if (id === 'mixer-popover' && e.target.closest?.('#btn-console-toggle')) continue;
+      if (id === 'song-options-panel' && e.target.closest?.('[data-opens-song-options]')) continue;
       setPopover(id, false);
     }
   });
@@ -336,7 +338,7 @@ export function selectTab(tablist, tab, { focus = false } = {}) {
 
 export function initTablist(tablist, onSelect) {
   if (!tablist) return;
-  const tabs = () => [...tablist.querySelectorAll('[role="tab"]')];
+  const tabs = () => [...tablist.querySelectorAll('[role="tab"]:not([hidden])')];
   const vertical = () => tablist.getAttribute('aria-orientation') === 'vertical' && matchMedia('(min-width: 641px)').matches;
   tablist.addEventListener('click', (e) => {
     const tab = e.target.closest('[role="tab"]');

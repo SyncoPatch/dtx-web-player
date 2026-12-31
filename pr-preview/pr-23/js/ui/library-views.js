@@ -486,7 +486,9 @@ export function renderDawInspector(container, {
   acts.append(more);
   actSec.append(acts);
 
-  container.replaceChildren(head, statusBadges(song), props, chartsSec, actSec);
+  const optSec = el('section', 'daw-sec');
+  optSec.append(el('h3', 'daw-sec-title', 'Song options'), el('div', 'daw-options'));
+  container.replaceChildren(head, statusBadges(song), props, chartsSec, optSec, actSec);
 }
 
 // ---- Arcade: shared cabinet monitor parts ---------------------------------
@@ -549,7 +551,7 @@ function vitalsCol(vitals) {
 // 3-column music-select stage (with the wheel as the 3rd column):
 //   .arc-side  (BPM · CHARTS/SIZE · 9-lane GRAPH)
 //   .arc-main  (.arc-frame: jacket | title plate · .arc-deck · .arc-cta)
-function showcaseStage(container, { jacket, vitals, plate, deck, cta, graph }) {
+function showcaseStage(container, { jacket, vitals, plate, deck, cta, graph, options = null }) {
   const side = el('div', 'arc-side');
   side.append(vitalsCol(vitals), graph);
   const wrap = el('div', 'arc-jacket-wrap');
@@ -559,6 +561,7 @@ function showcaseStage(container, { jacket, vitals, plate, deck, cta, graph }) {
   const main = el('div', 'arc-main');
   if (cta) main.append(frame, deck, cta);
   else main.append(frame, deck);
+  if (options) main.append(options); // main.js fills it with the song's own options
   container.replaceChildren(side, main);
 }
 
@@ -651,7 +654,7 @@ function applyPreimage(node, gradient, hasPreimageSkin) {
 export function renderArcadeShowcase(container, {
   song = null, selectedChartPath = null, activeChart = null, hasPreimageSkin = false, jacketUrl = null,
   fmtSize, fmtLevel, songInfoText,
-  onSelectChart, onPlay, onMenu, onImage, onPdf, previewing = false, onPreview,
+  onSelectChart, onPlay, onMenu, onImage, onPdf, previewing = false, onPreview, onOptions,
 } = {}) {
   if (!container) return;
   delete container.dataset.tier;
@@ -723,6 +726,11 @@ export function renderArcadeShowcase(container, {
   const more = btn('btn btn-sm btn-icon', { iconName: 'more', title: 'More actions' });
   more.setAttribute('aria-haspopup', 'menu');
   more.addEventListener('click', (e) => { e.stopPropagation(); onMenu?.(more, song); });
+  if (onOptions) { // narrow screens; elsewhere the options sit right below
+    const opts = btn('btn btn-sm btn-icon arc-opts-btn', { iconName: 'sliders', title: 'Song options', onClick: () => onOptions() });
+    opts.dataset.opensSongOptions = '';
+    tools.append(opts);
+  }
   tools.append(more);
   cta.append(play, tools);
 
@@ -730,7 +738,7 @@ export function renderArcadeShowcase(container, {
     lanes: active?.d.lanes, level: active?.d.level, levelText: active ? fmtLevel?.(active.d.level) : '',
     notes: active?.d.notes, seed: `${song.id}|${active?.d.path ?? ''}`, tier: active?.tier,
   });
-  showcaseStage(container, { jacket, vitals, plate, deck, cta, graph });
+  showcaseStage(container, { jacket, vitals, plate, deck, cta, graph, options: el('section', 'arc-options') });
   if (active) container.dataset.tier = active.tier;
 }
 

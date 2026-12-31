@@ -616,10 +616,23 @@
     </button>
     <div class="pvb-meta"><div id="pvb-title"></div><div id="pvb-sub"></div></div>
     <div id="pvb-levels" class="pvb-levels"></div>
+    <button id="btn-song-options" class="btn btn-sm btn-ghost btn-icon" type="button" title="Song options" aria-label="Song options">
+      <svg class="icon icon-sm" aria-hidden="true"><use href="icons/sprite.svg#i-sliders"/></svg>
+    </button>
     <span id="pvb-act" class="pvb-act"></span>
     <button id="pvb-close" class="btn btn-sm btn-ghost btn-icon" type="button" title="Close the preview" aria-label="Close the preview">
       <svg class="icon icon-sm" aria-hidden="true"><use href="icons/sprite.svg#i-x"/></svg>
     </button>
+  </section>
+  <!-- The picked song's own options: over Modern's bar, and in Arcade on narrow screens. -->
+  <section id="song-options-panel" class="song-options-panel" role="dialog" aria-labelledby="song-options-title" hidden>
+    <header class="song-options-head">
+      <h2 id="song-options-title"></h2>
+      <button id="song-options-close" class="btn btn-sm btn-ghost btn-icon" type="button" title="Close" aria-label="Close song options">
+        <svg class="icon icon-sm" aria-hidden="true"><use href="icons/sprite.svg#i-x"/></svg>
+      </button>
+    </header>
+    <div id="song-options-body"></div>
   </section>
   <!-- Arcade stage shutter: covers the screen switch and chart loading, blocks input while shown. -->
   <div id="stage-shutter" class="stage-shutter" aria-hidden="true">
@@ -649,6 +662,9 @@
   <div class="modal-body">
     <div class="settings-layout">
       <nav id="settings-tabs" class="settings-tabs" role="tablist" aria-orientation="vertical" aria-label="Settings sections">
+        <button id="stab-song" type="button" role="tab" aria-selected="false" aria-controls="spanel-song" data-tab="song" hidden>
+          <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-music"/></svg>This song
+        </button>
         <button id="stab-appearance" type="button" role="tab" aria-selected="true" aria-controls="spanel-appearance" data-tab="appearance">
           <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-sparkles"/></svg>Appearance
         </button>
@@ -659,13 +675,18 @@
           <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-list"/></svg>Lanes &amp; Display
         </button>
         <button id="stab-audio" type="button" role="tab" aria-selected="false" aria-controls="spanel-audio" data-tab="audio">
-          <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-volume"/></svg>Audio &amp; Sync
+          <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-volume"/></svg>Drum separation
         </button>
         <button id="stab-library" type="button" role="tab" aria-selected="false" aria-controls="spanel-library" data-tab="library">
           <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-database"/></svg>Library &amp; Storage
         </button>
       </nav>
       <div class="settings-panels">
+
+        <section id="spanel-song" class="settings-panel" role="tabpanel" aria-labelledby="stab-song" hidden>
+          <h3 id="song-opts-name" class="settings-group-title"></h3>
+          <div id="song-opts"></div>
+        </section>
 
         <section id="spanel-appearance" class="settings-panel" role="tabpanel" aria-labelledby="stab-appearance">
           <h3 class="settings-group-title">Interface style</h3>
@@ -721,7 +742,7 @@
         </section>
 
         <section id="spanel-playback" class="settings-panel" role="tabpanel" aria-labelledby="stab-playback" hidden>
-          <h3 class="settings-group-title">Speed, offsets, count-in &amp; volume</h3>
+          <h3 class="settings-group-title">Speed, offset &amp; volume</h3>
           <div id="playback-opts" class="settings-group opts-list"></div>
         </section>
 
@@ -749,8 +770,6 @@
           </div>
           <h3 class="settings-group-title">Display</h3>
           <div id="display-opts" class="settings-group opts-list"></div>
-          <h3 class="settings-group-title">Guitar Pro feet</h3>
-          <div id="feet-opts" class="settings-group opts-list"></div>
           <div class="settings-foot">
             <button id="lane-reset" class="btn btn-ghost" type="button">
               <svg class="icon" aria-hidden="true"><use href="icons/sprite.svg#i-restart"/></svg>Reset lanes, colors &amp; display
@@ -759,8 +778,6 @@
         </section>
 
         <section id="spanel-audio" class="settings-panel" role="tabpanel" aria-labelledby="stab-audio" hidden>
-          <h3 class="settings-group-title">Recording, shift, auto-align &amp; YouTube backing</h3>
-          <div id="sync-opts" class="settings-group opts-list"></div>
           <h3 class="settings-group-title">Drum separation models (ONNX · OPFS)</h3>
           <div id="model-opts" class="settings-group opts-list"></div>
         </section>
@@ -822,7 +839,7 @@
       <p id="gp-import-files" class="gp-import-files"></p>
       <label class="display-row"><input type="checkbox" id="gp-kick-split"> Split fast kick runs between both feet</label>
       <label class="display-row"><input type="checkbox" id="gp-hh-close"> Close open hi-hats with the pedal</label>
-      <p class="panel-note">You can change these later in Settings → Lanes &amp; Display → Guitar Pro feet.</p>
+      <p class="panel-note">You can change these later in the song’s options → Guitar Pro feet.</p>
     </div>
     <footer class="modal-footer">
       <button value="cancel" class="btn">Cancel</button>

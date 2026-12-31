@@ -2142,6 +2142,14 @@
   .arc-tools .btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
   .arc-tools .btn:not(.btn-icon) { flex: 1; }
 
+  .arc-opts-btn { display: none; } /* shown on narrow screens, below */
+  .arc-options {
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    background: var(--surface-1);
+  }
+  .arc-options:empty { display: none; }
+
   /* Short cabinets (1280×720): tighter rhythm so ▶ PLAY + tools stay
      above the fold without a showcase scrollbar. */
   @media (min-width: 820px) and (max-height: 820px) {
@@ -2416,6 +2424,8 @@
     .arc-play { flex: 1; font-size: 16px; letter-spacing: 0.12em; }
     .arc-play-sub { display: none; }
     .arc-tools .btn-label { display: none; }
+    .arc-opts-btn { display: inline-flex; }
+    .arc-options { display: none; }
     .arc-tools .btn:not(.btn-icon) { flex: none; }
     .arcade-row .arc-row-bpm { display: none; }
     [data-style="arcade"] .arcade-row.is-selected {
