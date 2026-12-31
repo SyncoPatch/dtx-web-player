@@ -67,7 +67,7 @@ def http_text(url, timeout=30):
 
 def _text(h):
     h = re.sub(r'(?is)<a\b[^>]*class="note_super"[^>]*>.*?</a>', '', h)    # footnote marks
-    t = html.unescape(re.sub(r'<[^>]+>', '', re.sub(r'(?i)<br\s*/?>', ' ', h)))
+    t = html.unescape(re.sub(r'<[^>]+>', '', re.sub(r'(?i)<br\s*/?>', ' ', h))).replace('&heart;', '♥')     # not a real entity
     return re.sub(r'\s+', ' ', re.sub(r'\*\d+$', '', t.strip())).strip()
 
 
@@ -213,6 +213,32 @@ def consonants(key, soft_g=False):
     return re.sub('[^a-z0-9]|[aeiouwy]', '', key.translate(str.maketrans('cqvlzjm', 'kkbrssn')))
 
 
+# Checked by hand: titles no rule here can match. release -> {the pack's title: the wiki's}
+SAME_SONG = {
+    'dm7': {'Meilidejiaxiang': '美丽的家乡'},
+    'eemall': {'Munagoto no Umi': '空言の海', 'Neji no Hito': '螺子之人'},
+    'v2': {'Minamikaze': '南風', 'ShinkofukaTION': '￥真超深TION￥'},
+    'v3': {'Arche': 'αρχη'},
+    'v5': {'Colorful Pastel': 'からふるぱすてる', 'May Day': 'メーデー'},
+    'v6': {'Kimikagesou': '君影草'},
+    'xg': {'Kimi o Mamotte Kimi o Aishite': '君を守って 君を愛して'},
+    'xg2': {'Joyful': 'じょいふる'},
+    'xg3': {'Some Like It Hot': 'サムライハート(Some Like It Hot!!)'},
+    'overdrive': {'Uohi ni nobori kagayohite': '魚氷に上り 耀よひて'},
+    'triboost': {'Irodori': '彩', 'Kei': '京', 'Kyouki Musamasa': '狂鬼村正', 'Tawamure panda': '遊戯大熊猫',
+                 'Yuuzutsu no susukino to kiyu': '夕星の芒野と消ゆ'},
+    'triboostreevolve': {'Mizutori': '瑞鳥', 'Oboro': '朧'},
+    'matixx': {'Charles': 'シャルル'},
+    'exchain': {'Batsubatsu Keikoku': '××警告', 'E minor eleven': '全弦開放(イーマイナーイレブン)',
+                'Oh My Lovely Sweety Darling': 'おーまい！らぶりー！すうぃーてぃ！だーりん！'},
+    'nexage': {'Gurenge': '紅蓮華', 'Sadame': '運命', 'Soranaki': '天泣'},
+    'highvoltage': {'Itetsu no Pride': '鋳鉄の檻', 'Murasakibana': '斑咲花', 'Tokoshie': '永'},
+    'fuzzup': {'Fireball Bumble Bee': 'Fireball', 'Zouka no kanbase': '造花の貌'},
+    'galaxywave': {'Zanzou ni Tsunagi': '残像ニ繋ガレタ追憶ノHIDEAWAY'},
+    'galaxywavedelta': {'Ryuu Ginzureba Kumo Okori': '龍吟雲起 虎嘯風生 feat. Nana Takahashi / 709sec.', 'VENOM': 'VENΦM'},
+}
+
+
 def _alike(a, b):
     return SequenceMatcher(None, a, b, autojunk=False).ratio()
 
@@ -265,6 +291,10 @@ class SongArtists:
         if own and len({self.titles[i] for i in found}) == 1 and listings >= 2 * self.rows[other[0]][2]:
             return artist
         return None
+
+    def _known(self, name, release):
+        """The release's rows for a title in SAME_SONG."""
+        return [i for i, r in enumerate(self.rows) if release in r[1] and self.key(self.names[i]) == name] if name else []
 
     def _find(self, title, release):
         """Rows with this title, by spelling, then by reading (a short reading only within the release)."""
@@ -345,7 +375,8 @@ class SongArtists:
         """titles: every title of the pack, so songs that match by name are out of the way before the
         rest are compared with what is left of the release."""
         release = release_key(pack)
-        found = {t: self._find(t, release) for t in titles}
+        same = {self.key(t): self.key(name) for t, name in SAME_SONG.get(release, {}).items()}
+        found = {t: self._known(same.get(self.key(t)), release) or self._find(t, release) for t in titles}
 
         def unclaimed():
             taken = {k for rows in found.values() for i in rows for k in (*self.forms[i], self.key(self.names[i]))}

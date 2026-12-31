@@ -433,6 +433,9 @@ def apply_quality_meta(songs, quality_data):
 def apply_wiki_artists(songs, artists):
     """Fill missing artists of official game-pack songs. artists: bemaniwiki.SongArtists.
 
+    A song it can't settle is marked noArtistGuess: the wiki lists these games in full, so an artist
+    from another song with the same title would be a worse guess ("SA-DA-ME" is not "Sadame").
+
     -> (songs, { uid: {'ar'} }), copied like apply_quality_meta."""
     packs = defaultdict(list)
     for s in songs:
@@ -447,6 +450,8 @@ def apply_wiki_artists(songs, artists):
             if ar:
                 s = {**s, 'artist': ar}
                 recs[uid] = {'ar': ar}
+            elif _s(s.get('pack')) in packs:
+                s = {**s, 'noArtistGuess': True}
         out.append(s)
     return out, recs
 
@@ -539,7 +544,7 @@ def backfill(songs, t2s=None):
         game_only = game and not ak
         if pack_ar:
             rec['ar'] = pack_ar
-        elif not ak:
+        elif not ak and not s.get('noArtistGuess'):
             for k in tks:
                 if eligible_title(k) and t_artists.get(k):
                     top = dominant(t_artists[k])

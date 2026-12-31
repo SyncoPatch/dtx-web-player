@@ -59,6 +59,10 @@ class TestReading(unittest.TestCase):
         self.assertEqual(wiki.parse_song_lists(EX, 'GITADORA EXCHAIN/旧曲リスト'),
                          [('ヨルニカケル', 'YOASOBI', ''), ('一網打尽', '96', 'v4')])
 
+    def test_heart_that_is_not_an_entity(self):
+        self.assertEqual(wiki._text('meli&amp;heart;melo'), 'meli♥melo')
+        self.assertEqual(wiki._text('meli&heart;melo'), 'meli♥melo')
+
     def test_fetch_rows(self):
         waits = []
         rows = wiki.fetch_rows(lambda url, t: PAGES[url], waits.append, lambda m: None)
@@ -144,6 +148,14 @@ class TestLeftOvers(unittest.TestCase):
         self.assertEqual(self.pack(['まなつのこいは ちゅらちゅらLove☆', 'くさり ～KUSARIGAMA～', 'Light'], ['Manatsu no Koi', 'Kusarigama']),
                          {'Manatsu no Koi': 'まなつのこいは ちゅらちゅらLove☆', 'Kusarigama': 'くさり ～KUSARIGAMA～'})
 
+    def test_titles_checked_by_hand(self):
+        a = artists(['紅蓮華', 'LiSA', ['nexage']], ['運命', '池田山葵', ['nexage']], ['紅蓮華', 'Other', ['v6']])
+        self.assertEqual(a.fill('GITADORA NEX+AGE', ['Gurenge', 'SADAME']), {'Gurenge': 'LiSA', 'SADAME': '池田山葵'})
+        self.assertEqual(a.fill('DrumMania V6', ['Gurenge']), {})        # another release's song
+        self.assertEqual(artists(['Light', 'A', ['nexage']]).fill('GITADORA NEX+AGE', ['Gurenge']), {})
+        for release in wiki.SAME_SONG:
+            self.assertRegex(release, r'^(dm\d+|v\d?|xg\d?|eemall)$|^(' + '|'.join(wiki._GITADORA) + ')$')
+
     def test_a_song_listed_twice_is_one_song(self):
         self.assertEqual(self.pack(['ブルーバード', 'ブルーバード (CLASSIC)'], ['Blue Bird'])['Blue Bird'], 'ブルーバード')
 
@@ -168,6 +180,15 @@ class TestEnrich(unittest.TestCase):
         self.assertNotIn('ar', out.get('od:2', {}))
         self.assertNotIn('ar', out.get('od:3', {}))
         self.assertEqual(en.cache['bemaniwiki']['ts'], NOW)
+
+    def test_no_same_title_guess_for_a_song_the_wiki_cannot_settle(self):
+        rows = [['Sadame', 'Yamaaoi', ['nexage'], 1], ['SA-DA-ME', 'good-cool', ['dm9'], 9], ['SA-DA-ME', 'School', ['dm9'], 5]]
+        a = wiki.SongArtists(rows, enrich.key_of, lambda s: None, enrich._edit_close)
+        songs = [{'uid': str(i), 'title': t, 'pack': p, 'packKind': 'game', 'sourceId': 'approved-official-od'}
+                 for i, (t, p) in enumerate((('Sadame', 'GITADORA NEX+AGE'), ('SA-DA-ME', 'drummania 9thMIX')))]
+        songs, recs = enrich.apply_wiki_artists(songs, a)
+        self.assertEqual(recs, {'0': {'ar': 'Yamaaoi'}})
+        self.assertNotIn('ar', enrich.backfill(songs).get('1', {}))
 
     def test_the_charts_own_artist_wins(self):
         _, out = self.run_it(quality={'meta': {'od:1': {'ar': 'From DTX'}}})

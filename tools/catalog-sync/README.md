@@ -213,7 +213,8 @@ source lists:
 2. for official game packs, the song lists on [BEMANIWiki 2nd](https://bemaniwiki.com/)
    (`bemaniwiki.py`). Only titles, artists and game names are used
 3. another song in the catalog with the same title; a game song only accepts one
-   that another game song has too
+   that another game song has too, and an official song takes none once the wiki's
+   lists are loaded
 4. iTunes, except for game songs
 
 With `--bemaniwiki`, the wiki's lists (about 55 pages, one per second) are read
@@ -223,7 +224,8 @@ release's songs first. Romanized titles are matched to the Japanese ones (better
 with `pykakasi` installed), and a near spelling counts only within the release and
 only when one song is clearly closest. What is still left on both sides is paired
 up, surest first: English titles with katakana by their consonants ("Blue Bird" /
-ブルーバード), and shortened titles with the start of the full one. A title with two
+ブルーバード), and shortened titles with the start of the full one. Titles that no rule
+can match ("Gurenge" / 紅蓮華) are in `SAME_SONG`, checked by hand. A title with two
 different artists is left blank. If the wiki can't be read, the cached lists stay in use.
 
 `rate.mjs --search-index <search-index.json>` spends up to half of each run on
