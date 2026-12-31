@@ -11,6 +11,8 @@ It reads community.json (written by sync.py) and writes the compact
 Passes:
   0. Optional --quality quality.json (rate-index.yml): #ARTIST / #GENRE read from
      each package's .dtx headers fill songs that lack them, before anything else.
+     Then the artists of official GITADORA / DrumMania songs, from BEMANIWiki's song lists
+     (bemaniwiki.py; cached in enrich-cache.json, refreshed monthly with --bemaniwiki).
   1. Cross-catalog backfill: a song without an artist / a real genre takes it
      from other songs with the same title (only when the match is unambiguous).
   2. Readings: Japanese romaji (rm), Mandarin pinyin (py), Cantonese Jyutping (jy)
@@ -39,6 +41,9 @@ import urllib.request
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bemaniwiki  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -300,6 +305,13 @@ class Readings:
             return out
         return self._romaji_fallback(text)
 
+    def others(self, text):
+        """Less usual romanizations: every kanji in its on reading, and pinyin for a title without kana."""
+        nf = unicodedata.normalize('NFKC', _s(text))
+        if not RE_HAN_RUN.search(nf):
+            return []
+        return [self._romaji_fallback(nf)] + ([] if RE_KANA.search(nf) else [self.pinyin(nf)])
+
     def _romaji_fallback(self, nf):
         out = []
         for chunk in fold_text(nf).split(' '):
@@ -418,6 +430,32 @@ def apply_quality_meta(songs, quality_data):
     return out, recs
 
 
+def apply_wiki_artists(songs, artists):
+    """Fill missing artists of official game-pack songs. artists: bemaniwiki.SongArtists.
+
+    A song it can't settle is marked noArtistGuess: the wiki lists these games in full, so an artist
+    from another song with the same title would be a worse guess ("SA-DA-ME" is not "Sadame").
+
+    -> (songs, { uid: {'ar'} }), copied like apply_quality_meta."""
+    packs = defaultdict(list)
+    for s in songs:
+        if _s(s.get('packKind')) == 'game' and bemaniwiki.OFFICIAL_PACK_RE.search(_s(s.get('pack'))):
+            packs[_s(s['pack'])].append(_s(s.get('title')))
+    found = {pack: artists.fill(pack, titles) for pack, titles in packs.items()}
+    out, recs = [], {}
+    for s in songs:
+        uid = _s(s.get('uid') or s.get('id'))
+        if uid and not _s(s.get('artist')) and _s(s.get('packKind')) == 'game':
+            ar = found.get(_s(s.get('pack')), {}).get(_s(s.get('title')))
+            if ar:
+                s = {**s, 'artist': ar}
+                recs[uid] = {'ar': ar}
+            elif _s(s.get('pack')) in packs:
+                s = {**s, 'noArtistGuess': True}
+        out.append(s)
+    return out, recs
+
+
 def album_pack(song):
     """(artist, album) from a packKind 'album' pack named "Artist - Album", else (None, None)."""
     if _s(song.get('packKind')) != 'album':
@@ -506,7 +544,7 @@ def backfill(songs, t2s=None):
         game_only = game and not ak
         if pack_ar:
             rec['ar'] = pack_ar
-        elif not ak:
+        elif not ak and not s.get('noArtistGuess'):
             for k in tks:
                 if eligible_title(k) and t_artists.get(k):
                     top = dominant(t_artists[k])
@@ -857,7 +895,7 @@ def empty_cache():
 
 class Enricher:
     def __init__(self, cjk=None, aliases=None, cache=None, use_libs=True, libs=None,
-                 fetch=None, sleep=time.sleep, now=time.time, log=None, timeout=15):
+                 fetch=None, sleep=time.sleep, now=time.time, log=None, timeout=15, fetch_wiki=None):
         self.readings = Readings(cjk, libs if libs is not None else (_optional_libs() if use_libs else {}))
         self.t2s = self.readings.t2s
         self.aliases = aliases or {}
@@ -865,6 +903,9 @@ class Enricher:
         self.cache = empty_cache()
         self.cache['artists'].update(cache.get('artists') or {})
         self.cache['tracks'].update(cache.get('tracks') or {})
+        if isinstance(cache.get('bemaniwiki'), dict):
+            self.cache['bemaniwiki'] = cache['bemaniwiki']
+        self.fetch_wiki = fetch_wiki
         self.fetch = fetch or http_json
         self.sleep = sleep
         self.now = now
@@ -914,7 +955,16 @@ class Enricher:
 
     # ---- main ----
 
-    def run(self, catalog, max_lookups=0, new_uids=None, quality=None):
+    def _wiki_artists(self, refresh):
+        """bemaniwiki.SongArtists from the cache (refreshed when due), or None."""
+        if refresh and bemaniwiki.is_stale(self.cache.get('bemaniwiki'), self.now()):
+            rows = bemaniwiki.fetch_rows(self.fetch_wiki, self.sleep, self.log)
+            if rows:
+                self.cache['bemaniwiki'] = {'v': bemaniwiki.VERSION, 'ts': int(self.now()), 'rows': rows}
+        rows = (self.cache.get('bemaniwiki') or {}).get('rows')
+        return bemaniwiki.SongArtists(rows, self.key, self.readings.romaji, _edit_close, self.readings.others) if rows else None
+
+    def run(self, catalog, max_lookups=0, new_uids=None, quality=None, refresh_wiki=False):
         """new_uids: songs added since the previous catalog; looked up first.
         quality: parsed quality.json; its .dtx-harvested artist / genre fill gaps first."""
         songs = [s for s in (catalog or {}).get('songs') or [] if isinstance(s, dict) and _s(s.get('title'))]
@@ -928,6 +978,12 @@ class Enricher:
             recs[uid] = dict(q)
             self.stats['quality_ar'] += 'ar' in q
             self.stats['quality_gn'] += 'gn' in q
+        wiki = self._wiki_artists(refresh_wiki)
+        if wiki:
+            songs, wrecs = apply_wiki_artists(songs, wiki)
+            for uid, w in wrecs.items():
+                recs.setdefault(uid, {}).update(w)
+            self.stats['wiki_ar'] = len(wrecs)
 
         # Pass 1
         bf = backfill(songs, t2s)
@@ -1213,6 +1269,8 @@ def main(argv=None):
     ap.add_argument('--no-libs', action='store_true', help='ignore pykakasi / fugashi / pypinyin even if installed')
     ap.add_argument('--quality', default=None,
                     help='quality.json from rate.mjs: .dtx #ARTIST / #GENRE fill songs missing them')
+    ap.add_argument('--bemaniwiki', action='store_true',
+                    help="refresh BEMANIWiki's song lists when the cached ones are over a month old")
     a = ap.parse_args(argv)
 
     catalog = load_json(a.catalog)
@@ -1240,14 +1298,15 @@ def main(argv=None):
     en = Enricher(cjk=cjk, aliases=aliases, cache=cache, use_libs=not a.no_libs, timeout=a.timeout)
     libs = ', '.join(sorted(en.readings.libs)) or 'none (cjk-readings.json fallback)'
     print(f'enrich: optional libs: {libs}', file=sys.stderr)
-    index = en.run(catalog, max_lookups=max(0, a.max_lookups), new_uids=new_uids, quality=quality)
+    index = en.run(catalog, max_lookups=max(0, a.max_lookups), new_uids=new_uids, quality=quality,
+                   refresh_wiki=a.bemaniwiki)
     write_json_atomic(a.out, index)
     if a.cache:
         write_json_atomic(a.cache, en.cache)
     st = en.stats
     print(f"enrich: {st['songs']} song entries, {st['artists']} artist entries "
           f"({Path(a.out).stat().st_size} bytes) in {time.time() - t0:.1f}s; "
-          f"dtx ar={st['quality_ar']} gn={st['quality_gn']}; "
+          f"dtx ar={st['quality_ar']} gn={st['quality_gn']}; bemaniwiki ar={st['wiki_ar']}; "
           f"backfilled ar={st['inferred_ar']} gn={st['inferred_gn']} ab={st['inferred_ab']},cached ar={st['cache_ar']} gn={st['cache_gn']}; "
           f"requests mb={st['mb_calls']} (hits {st['mb_hits']}) itunes={st['itunes_calls']} (hits {st['itunes_hits']}); "
           f"cache {len(en.cache['artists'])} artists / {len(en.cache['tracks'])} tracks", file=sys.stderr)

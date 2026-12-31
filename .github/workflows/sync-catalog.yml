@@ -98,7 +98,7 @@ jobs:
             --out build-catalog/search-index.json \
             --cache build-catalog/enrich-cache.json \
             --prev-catalog prev-community.json \
-            --max-lookups 150
+            --max-lookups 150 --bemaniwiki
           if [ -f quality.json ]; then set -- "$@" --quality quality.json; fi
           python3 tools/catalog-sync/enrich.py "$@"
 

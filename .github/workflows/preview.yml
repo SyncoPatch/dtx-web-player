@@ -139,7 +139,7 @@ jobs:
             --out catalog/search-index.json \
             --cache catalog/enrich-cache.json \
             --prev-catalog "$RUNNER_TEMP/prev-community.json" \
-            --max-lookups 40 "$@" || rm -f catalog/search-index.json
+            --max-lookups 40 --bemaniwiki "$@" || rm -f catalog/search-index.json
           # The cache lives with the live catalog (sync-catalog.yml); previews stay lean.
           rm -f catalog/enrich-cache.json
 

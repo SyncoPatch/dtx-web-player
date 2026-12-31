@@ -12,6 +12,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 
 import { parseDTX, decodeText } from '../../js/dtx.js';
 import {
@@ -57,6 +58,7 @@ function parseArgs(argv) {
     out: '',
     cache: '',
     maxCharts: 80,
+    searchIndex: '',
     only: null,
     sources: null,
     gdriveKey: process.env.GDRIVE_API_KEY || '',
@@ -74,6 +76,7 @@ function parseArgs(argv) {
     if (a === '--catalog') opts.catalog = next();
     else if (a === '--out') opts.out = next();
     else if (a === '--cache') opts.cache = next();
+    else if (a === '--search-index') opts.searchIndex = next();
     else if (a === '--max-charts') opts.maxCharts = Math.max(0, parseInt(next(), 10) || 0);
     else if (a === '--only') opts.only = new Set(next().split(',').map((s) => s.trim()).filter(Boolean));
     else if (a === '--source') opts.sources = new Set(next().split(',').map((s) => s.trim()).filter(Boolean));
@@ -87,6 +90,8 @@ function parseArgs(argv) {
 Options:
   --cache <path>       Incremental cache JSON (read & updated)
   --max-charts <N>     Max uncached charts to inspect per run (default: 80; 0 = cache rebuild only)
+  --search-index <path>  search-index.json: up to half of each run goes to official game songs
+                       that have no artist in the catalog or here (their .dtx names it)
   --only <u1,u2,...>   Inspect only these song UIDs
   --source <s1,s2>     Inspect only these sourceIds
   --gdrive-key <key>   Google Drive v3 API key (defaults to $GDRIVE_API_KEY)
@@ -781,7 +786,10 @@ function isCacheFresh(entry, nowS, force) {
   return age < (entry.perm ? PERM_ERR_TTL_S : ERR_TTL_S);
 }
 
-function selectBatch(songs, cacheEntries, opts, nowS) {
+// An official game-pack song nobody names the artist of: reading its .dtx #ARTIST settles it.
+const needsArtist = (s, indexSongs) => s.packKind === 'game' && !s.artist && !indexSongs[s.uid || s.id]?.ar;
+
+export function selectBatch(songs, cacheEntries, opts, nowS, indexSongs = null) {
   if (opts.only) {
     return songs.filter((s) => {
       const uid = s.uid || s.id;
@@ -789,6 +797,8 @@ function selectBatch(songs, cacheEntries, opts, nowS) {
     });
   }
 
+  const batch = [];
+  const artistSlots = indexSongs ? Math.floor(opts.maxCharts / 2) : 0;
   const bySource = new Map();
   for (const s of songs) {
     const uid = s.uid || s.id;
@@ -804,6 +814,10 @@ function selectBatch(songs, cacheEntries, opts, nowS) {
     if ((dl.format === 'rar' || dl.format === '7z') && (!SEVEN_ZIP_BIN || (Number(s.size) || 0) > MAX_RAR_BYTES)) {
       continue;
     }
+    if (batch.length < artistSlots && needsArtist(s, indexSongs)) {
+      batch.push(s);
+      continue;
+    }
     const src = s.sourceId || 'other';
     if (!bySource.has(src)) bySource.set(src, []);
     bySource.get(src).push(s);
@@ -811,7 +825,6 @@ function selectBatch(songs, cacheEntries, opts, nowS) {
 
   // Round-robin across sources so every charter/source gets rated steadily.
   const queues = [...bySource.values()];
-  const batch = [];
   let idx = 0;
   while (batch.length < opts.maxCharts && queues.length) {
     const q = queues[idx % queues.length];
@@ -849,7 +862,13 @@ async function main() {
   }
 
   const nowS = Math.floor(Date.now() / 1000);
-  const batch = opts.maxCharts > 0 || opts.only ? selectBatch(songs, cache.entries, opts, nowS) : [];
+  let indexSongs = null;
+  if (opts.searchIndex) {
+    try {
+      indexSongs = JSON.parse(await fs.readFile(opts.searchIndex, 'utf8'))?.songs || null;
+    } catch { /* optional: plain round-robin */ }
+  }
+  const batch = opts.maxCharts > 0 || opts.only ? selectBatch(songs, cache.entries, opts, nowS, indexSongs) : [];
   console.error(`[rate] catalog=${songs.length} cached=${Object.keys(cache.entries).length} batch=${batch.length} ffmpeg=${FFMPEG_BIN || 'none'} 7z=${SEVEN_ZIP_BIN || 'none'}`);
 
   let okCount = 0, fmCount = 0, smCount = 0, noCount = 0, errCount = 0;
@@ -929,7 +948,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('[rate] fatal:', err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error('[rate] fatal:', err);
+    process.exit(1);
+  });
+}

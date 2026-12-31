@@ -64,6 +64,10 @@ jobs:
           curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/quality-cache.json -o build-quality/quality-cache.json \
             || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/quality-cache.json -o build-quality/quality-cache.json \
             || rm -f build-quality/quality-cache.json
+          # Optional: which official songs still have no artist (rated first).
+          curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/search-index.json -o search-index.json \
+            || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/search-index.json -o search-index.json \
+            || rm -f search-index.json
           # Snapshots for the idle-run check, kept outside build-quality/.
           curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-index/quality.json -o prev-quality.json \
             || curl -fsSL --max-time 60 https://syncopatch.github.io/dtx-web-player/catalog/quality.json -o prev-quality.json \
@@ -80,6 +84,7 @@ jobs:
             --catalog community.json \
             --out build-quality/quality.json \
             --cache build-quality/quality-cache.json \
+            --search-index search-index.json \
             --max-charts "$MAX_CHARTS"
 
       - name: Validate the quality index
@@ -111,7 +116,7 @@ jobs:
       # Only the two quality files: keep_files leaves everything else untouched.
       - name: Check the publish directory
         run: |
-          rm -f community.json prev-quality.json prev-quality-cache.json
+          rm -f community.json search-index.json prev-quality.json prev-quality-cache.json
           ls -la build-quality
           test "$(ls build-quality | sort | tr '\n' ' ')" = "quality-cache.json quality.json "
 
