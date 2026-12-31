@@ -824,22 +824,35 @@
   /* ---- Modern: floating glass chrome over a pure stage ------------------ */
   /* Full-bleed stage (y=0..100dvh); header + Now Playing bar float above it
      as matching Apple Music Liquid Glass panels. */
-  [data-style="modern"] #screen-player {
-    position: relative;
-    --stage-bg: #0f0f12;
+  /* One glass recipe for the stage chrome and the now-previewing bar. */
+  [data-style="modern"] :is(#screen-player, #preview-bar) {
     --modern-glass-bg: rgba(26, 26, 32, 0.56);
     --modern-glass-border: rgba(255, 255, 255, 0.14);
     --modern-glass-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.13);
     --modern-glass-shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
     --modern-glass-blur: blur(26px) saturate(180%);
   }
-  [data-style="modern"][data-mode="light"] #screen-player {
-    --stage-bg: #f8f7f5;
+  [data-style="modern"][data-mode="light"] :is(#screen-player, #preview-bar) {
     --modern-glass-bg: rgba(255, 255, 255, 0.62);
     --modern-glass-border: rgba(20, 18, 16, 0.10);
     --modern-glass-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.85);
     --modern-glass-shadow: 0 10px 30px rgba(20, 18, 16, 0.10);
     --modern-glass-blur: blur(26px) saturate(180%);
+  }
+  [data-style="modern"] #preview-bar {
+    border: 1px solid var(--modern-glass-border);
+    border-radius: 16px;
+    background: var(--modern-glass-bg);
+    -webkit-backdrop-filter: var(--modern-glass-blur);
+    backdrop-filter: var(--modern-glass-blur);
+    box-shadow: var(--modern-glass-sheen), var(--modern-glass-shadow);
+  }
+  [data-style="modern"] #screen-player {
+    position: relative;
+    --stage-bg: #0f0f12;
+  }
+  [data-style="modern"][data-mode="light"] #screen-player {
+    --stage-bg: #f8f7f5;
   }
   [data-style="modern"] #screen-player > .player-stage-body {
     flex: 1;

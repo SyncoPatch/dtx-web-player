@@ -947,6 +947,21 @@
   .is-previewing .art-preview-fx > .art-fx-play { display: none; }
   .is-previewing .art-preview-fx > .art-eq { display: flex; }
   .preview-cover:is(:hover, :focus-visible) .art-preview-fx { opacity: 1; }
+  /* Paused preview (Modern): the equalizer freezes. */
+  .preview-paused :is(.art-eq, .cat-eq) > i { animation-play-state: paused; }
+  /* Now-previewing bar cover: ▶ while paused / ended, ⏸ on hover while playing. */
+  .pvb-cover:not(:disabled) .art-preview-fx { opacity: 1; }
+  .pvb-cover .pvb-fx-pause { display: none; width: 18px; height: 18px; color: #fff; fill: #fff; }
+  .pvb-cover .art-eq { height: 18px; }
+  @media (hover: hover) {
+    .pvb-cover.is-previewing:hover .pvb-fx-pause { display: block; }
+    .pvb-cover.is-previewing:hover .art-preview-fx > .art-eq { display: none; }
+  }
+  .pvb-cover:disabled { cursor: default; }
+  .pvb-cover:disabled .art-preview-fx { opacity: 0; }
+  /* Its catalog levels are read-outs, not buttons. */
+  .pvb-levels > span.modern-lv-chip { pointer-events: none; }
+  .pvb-levels > span.modern-lv-chip[data-diff="real"] { --diff: var(--ok) !important; } /* as .cat-lv.real */
   .song-grid[data-view="grid"] .song-card.is-previewing .art-mono-mark { opacity: 0; }
   .arcade-row.is-previewing .arc-row-thumb { position: relative; overflow: hidden; }
 

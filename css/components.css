@@ -1014,6 +1014,70 @@
     overflow: hidden;
     animation: pop-in var(--dur-3) var(--ease-out);
   }
+  /* ---- Now previewing bar (#preview-bar) ------------------------------ */
+  /* Bottom center of the content area. main.js sets --pvb-lift (raises it over the
+     download queue when they'd overlap) and --pvb-clear (space it takes up).
+     Modern's glass is in player.css; the cover's play / pause overlay in library.css. */
+  .preview-bar {
+    position: fixed;
+    z-index: var(--z-dock);
+    left: var(--nav-w, 0px);
+    right: 0;
+    margin-inline: auto;
+    bottom: calc(var(--sp-4) + var(--safe-bottom) + var(--pvb-lift, 0px));
+    width: min(680px, calc(100vw - var(--nav-w, 0px) - 32px));
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2) var(--sp-3);
+    padding: var(--sp-2);
+    border: var(--border-w) solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: var(--glass-strong);
+    -webkit-backdrop-filter: var(--glass-filter);
+    backdrop-filter: var(--glass-filter);
+    box-shadow: var(--shadow-3);
+    animation: pop-in var(--dur-3) var(--ease-out);
+  }
+  .preview-bar[hidden] { display: none; }
+  .preview-bar > :not(.pvb-meta) { flex: none; }
+  .pvb-cover {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+  .pvb-cover > img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .pvb-meta {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-xs);
+    line-height: 1.4;
+  }
+  .pvb-meta > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #pvb-title { font-size: var(--fs-sm); font-weight: var(--fw-semibold); }
+  #pvb-sub { color: var(--text-2); }
+  .pvb-levels { display: flex; gap: 4px; }
+  .pvb-levels:empty { display: none; }
+  .pvb-act { flex: none; display: inline-flex; }
+  /* A failed download shows only Retry here; its tooltip has the reason. */
+  .pvb-act .cat-err { display: none; }
+  /* Keep toasts and the last library row clear of the bar. */
+  .has-preview-bar .toast-region { transform: translateY(calc(-1 * var(--pvb-clear, 0px))); }
+  .has-preview-bar #screen-select .screen-body { padding-bottom: calc(var(--sp-8) + var(--pvb-clear, 0px)); }
+  @media (max-width: 760px) {
+    /* Levels take a second row, so the title keeps its space. */
+    .preview-bar { flex-wrap: wrap; }
+    .preview-bar > .pvb-levels { order: 1; flex: 0 0 100%; }
+  }
+  @media (max-width: 640px) {
+    .preview-bar {
+      width: calc(100vw - 2 * var(--sp-3));
+      bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--sp-3) + var(--pvb-lift, 0px));
+    }
+  }
   .yt-dock-bar {
     display: flex;
     align-items: center;

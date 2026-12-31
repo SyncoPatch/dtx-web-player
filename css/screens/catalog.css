@@ -155,7 +155,7 @@
     padding: 0;
   }
   /* Room for the fixed queue / preview docks under the last row. */
-  #screen-catalog .screen-body { padding-bottom: calc(var(--sp-8) + 120px); }
+  #screen-catalog .screen-body { padding-bottom: max(var(--sp-8) + 120px, var(--sp-6) + var(--pvb-clear, 0px)); }
 
   /* ---- Filters slot: always between the header and the results -------- */
   #screen-catalog .cat-filters-slot {
@@ -1362,7 +1362,13 @@
      drives the GRAPH (default: hardest). */
   [data-style="arcade"] #cat-arcade-showcase .arc-tile { cursor: pointer; }
 
-  /* Below the deck: quality breakdown + quiet meta rows. */
+  /* ⬇ DOWNLOAD under the deck (.arc-play look from library.css). */
+  .arcade-cat-download { width: 100%; min-width: 0; text-decoration: none; }
+  .arcade-cat-download .btn-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .arcade-cat-download.is-busy { font-size: 14px; letter-spacing: 0.08em; }
+  .arcade-cat-download:is(.is-busy, .is-installed):disabled { opacity: 0.8; filter: none; }
+
+  /* Below it: quality breakdown + quiet meta rows. */
   [data-style="arcade"] .arc-cat-info {
     display: grid;
     gap: 8px;
@@ -1746,6 +1752,7 @@
     [data-style="arcade"] #screen-catalog #cat-arcade-showcase:is(:empty, :has(.arc-empty)) { display: none; }
     #cat-arcade-showcase .arc-title { font-size: var(--fs-lg); -webkit-line-clamp: 2; }
     #cat-arcade-showcase :is(.arc-meta, .arc-tile-name) { display: none; }
+    #cat-arcade-showcase .arc-cat-info { order: 5; }
     #cat-arcade-showcase .cat-levels .cat-lv { min-height: 36px; font-size: var(--fs-sm); }
     #cat-arcade-showcase .arcade-cat-status .arcade-pills { display: none; }
     [data-style="arcade"] #screen-catalog:not(.view-packs) #cat-arcade-showcase:not([hidden]) {

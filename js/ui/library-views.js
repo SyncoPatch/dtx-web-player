@@ -101,10 +101,10 @@ const TIER_LONG = { bsc: 'BASIC', adv: 'ADVANCED', ext: 'EXTREME', mas: 'MASTER'
 const levelNum = (l) => (l == null ? -1 : normLevel(l));
 
 // Charts with their tier, sorted easy → hard (stable for equal levels).
-function tieredCharts(song) {
+export function tieredCharts(song) {
   return (song?.dtxs || []).map((d, i) => ({ d, i, tier: diffTier(chartName(d), i) }));
 }
-function hardestChart(song) {
+export function hardestChart(song) {
   const list = song?.dtxs || [];
   let best = list[0] || null;
   for (const d of list) if (levelNum(d.level) > levelNum(best?.level)) best = d;
@@ -796,8 +796,33 @@ function catInfoPanel(entry, safe) {
   return info.childElementCount ? info : null;
 }
 
+// The monitor's one ⬇ DOWNLOAD bar (the jacket already toggles the preview).
+function catDownloadCta(entry, { installed, busy, busyText, failed, canDownload, onDownload, safe }) {
+  const cta = el('div', 'arc-cta');
+  const ext = !entry.direct && !installed && !busy ? safe(entry.url || entry.homepage) : null;
+  if (ext) {
+    const a = el('a', 'arc-play arcade-cat-download', 'EXTERNAL LINK ↗');
+    a.href = ext;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.title = entry.reason || 'Open the download page in a new tab';
+    cta.append(a);
+    return cta;
+  }
+  const state = installed ? ' is-installed' : busy ? ' is-busy' : '';
+  const b = btn(`arc-play arcade-cat-download${state}`, {
+    iconName: installed ? 'check' : 'download',
+    label: installed ? 'IN LIBRARY' : busy ? busyText || 'QUEUED' : failed ? 'RETRY DOWNLOAD' : 'DOWNLOAD',
+    title: installed ? 'Already in the library' : busy ? 'Downloading' : canDownload ? 'Download into the library' : entry.reason || 'No download link',
+    onClick: () => onDownload?.(),
+  });
+  b.disabled = installed || busy || !canDownload;
+  cta.append(b);
+  return cta;
+}
+
 export function renderCatalogArcadeShowcase(container, {
-  entry = null, installed = false, busy = false, busyText = '', previewing = false,
+  entry = null, installed = false, busy = false, busyText = '', failed = false, previewing = false,
   canDownload = false, canPreview, hasPreimageSkin = false, fmtSize, safeUrl,
   selectedTier = null, onSelectTier,
   onPreview, onDownload, onFilterCharter, onFilterPack, onExternalOpen,
@@ -918,7 +943,11 @@ export function renderCatalogArcadeShowcase(container, {
     lanes: entry.lanes, level: active?.raw, levelText: active?.lv, notes: entry.notes,
     seed: `${entry.id ?? ''}|${entry.title ?? ''}|${active?.k ?? ''}`, tier: active?.k,
   });
-  showcaseStage(container, { jacket, vitals, plate, deck, cta: catInfoPanel(entry, safe), graph });
+  const cta = document.createDocumentFragment();
+  cta.append(catDownloadCta(entry, { installed, busy, busyText, failed, canDownload, onDownload, safe }));
+  const info = catInfoPanel(entry, safe);
+  if (info) cta.append(info);
+  showcaseStage(container, { jacket, vitals, plate, deck, cta, graph });
   if (active) container.dataset.tier = active.k;
 }
 

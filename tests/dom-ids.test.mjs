@@ -40,7 +40,7 @@ test('the shell landmarks match the CSS contracts', () => {
     'id="screen-select"', 'id="screen-catalog"', 'id="screen-player"',
     'id="lane-panel" class="modal modal-full settings-sheet"', 'id="mixer-popover" class="mixer-popover"',
     'id="controls" class="transport"', 'id="canvas-wrap" class="stage-frame"',
-    'id="cat-yt-dock"', 'id="player-yt-dock"', 'id="cat-queue"', 'id="lib-dl-pill"',
+    'id="cat-yt-dock"', 'id="cat-yt-act"', 'id="preview-bar"', 'id="player-yt-dock"', 'id="cat-queue"', 'id="lib-dl-pill"',
   ]) assert.ok(HTML.includes(sel), `index.html has ${sel}`);
   for (const nav of ['library', 'catalog', 'settings']) {
     assert.ok(HTML.includes(`data-nav="${nav}"`), `nav item ${nav}`);
@@ -134,6 +134,14 @@ test('#arcade-footer sits in .app-main after the screens with the five key hints
   const hints = main.slice(foot, main.indexOf('</footer>', foot));
   assert.deepEqual([...hints.matchAll(/<kbd>([^<]+)<\/kbd>/g)].map((m) => m[1]), ['↑↓', '←→', 'Enter', '/', 'Esc']);
   assert.equal((hints.match(/class="af-key"/g) || []).length, 5);
+});
+
+test('#preview-bar sits in .app (it needs --nav-w) and its cover is the play / pause button', () => {
+  const bar = HTML.indexOf('<section id="preview-bar"');
+  assert.ok(bar > HTML.indexOf('</main>') && bar < HTML.indexOf('<div id="stage-shutter"'), 'between </main> and the shutter');
+  assert.match(HTML, /<button id="pvb-cover"/);
+  for (const id of ['pvb-levels', 'pvb-act', 'pvb-close']) assert.ok(ID_SET.has(id), `#${id}`);
+  assert.ok(!ID_SET.has('pvb-toggle'), 'no separate stop button');
 });
 
 test('main.js wires the Arcade catalog monitor and the menu-skin CSS vars', () => {
