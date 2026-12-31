@@ -1276,8 +1276,8 @@
   }
 
   /* ---- Arcade stage shutter (#stage-shutter, driven by main.js) ----------
-     .is-closing (170ms) → .is-holding → .is-opening (240ms); .is-sweep is
-     the 260ms card-less exit. Visual only: never intercepts input.       */
+     .is-closing → .is-holding (loading, on the way in) → .is-opening, each
+     --shutter-ms long (SHUTTER_MS in main.js). Takes input while shown.  */
   .stage-shutter {
     position: fixed;
     inset: 0;
@@ -1286,7 +1286,7 @@
     visibility: hidden;
     overflow: hidden;
   }
-  .stage-shutter:is(.is-closing, .is-holding, .is-opening, .is-sweep) { visibility: visible; }
+  .stage-shutter:is(.is-closing, .is-holding, .is-opening) { visibility: visible; pointer-events: auto; }
   .stage-shutter * { pointer-events: none; }
   .shutter-blade {
     position: absolute;
@@ -1304,16 +1304,12 @@
   [data-mode="light"] .shutter-top { border-bottom-color: #e07b24; }
   [data-mode="light"] .shutter-bot { border-top-color: #e07b24; }
   .stage-shutter:is(.is-closing, .is-holding) .shutter-blade { transform: translateY(0); }
-  .stage-shutter.is-closing .shutter-top { animation: shutter-top-in 170ms var(--ease-out) both; }
-  .stage-shutter.is-closing .shutter-bot { animation: shutter-bot-in 170ms var(--ease-out) both; }
-  .stage-shutter.is-opening .shutter-top { animation: shutter-top-in 240ms var(--ease-out) reverse both; }
-  .stage-shutter.is-opening .shutter-bot { animation: shutter-bot-in 240ms var(--ease-out) reverse both; }
-  .stage-shutter.is-sweep .shutter-top { animation: shutter-top-sweep 260ms var(--ease-out) both; }
-  .stage-shutter.is-sweep .shutter-bot { animation: shutter-bot-sweep 260ms var(--ease-out) both; }
+  .stage-shutter.is-closing .shutter-top { animation: shutter-top-in var(--shutter-ms, 260ms) var(--ease-out) both; }
+  .stage-shutter.is-closing .shutter-bot { animation: shutter-bot-in var(--shutter-ms, 260ms) var(--ease-out) both; }
+  .stage-shutter.is-opening .shutter-top { animation: shutter-top-in var(--shutter-ms, 380ms) var(--ease-out) reverse both; }
+  .stage-shutter.is-opening .shutter-bot { animation: shutter-bot-in var(--shutter-ms, 380ms) var(--ease-out) reverse both; }
   @keyframes shutter-top-in { from { transform: translateY(-100%); } to { transform: translateY(0); } }
   @keyframes shutter-bot-in { from { transform: translateY(100%); } to { transform: translateY(0); } }
-  @keyframes shutter-top-sweep { 0%, 100% { transform: translateY(-100%); } 45%, 55% { transform: translateY(0); } }
-  @keyframes shutter-bot-sweep { 0%, 100% { transform: translateY(100%); } 45%, 55% { transform: translateY(0); } }
 
   .shutter-card {
     position: absolute;
@@ -1392,6 +1388,15 @@
     white-space: nowrap;
   }
   .shutter-sub:empty { display: none; }
+  .shutter-status {
+    min-width: 26ch; /* the card keeps its width while the counter runs */
+    min-height: 1.4em;
+    color: rgba(244, 247, 252, 0.6);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
   @media (prefers-reduced-motion: reduce) {
     /* No blade travel: a short cross-fade only. */
     .stage-shutter .shutter-blade {
