@@ -641,7 +641,7 @@ class TestCacheAndLookups(unittest.TestCase):
         seen = []
         real = enrich.Enricher.run
 
-        def spy(self_, catalog, max_lookups=0, new_uids=None, quality=None):
+        def spy(self_, catalog, max_lookups=0, new_uids=None, quality=None, **kw):
             seen.append(new_uids)
             return real(self_, catalog, 0, new_uids, quality=quality)
         with tempfile.TemporaryDirectory() as d:

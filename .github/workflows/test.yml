@@ -25,3 +25,6 @@ jobs:
 
       - name: Unit tests
         run: node --test tests/*.test.mjs
+
+      - name: Catalog tool tests
+        run: python3 -m unittest tools/catalog-sync/test_*.py

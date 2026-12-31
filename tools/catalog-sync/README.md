@@ -203,6 +203,27 @@ To set up dtx-index: create the public repo `SyncoPatch/dtx-index` with GitHub
 Pages serving its `gh-pages` branch, add an SSH deploy key with write access to
 it, and store the private key as the `CATALOG_DEPLOY_KEY` secret here.
 
+## Artists
+
+APPROVED's official GITADORA / DrumMania packs name their files by title only.
+`enrich.py` fills a missing artist in this order, and never overwrites one the
+source lists:
+
+1. the chart's own `#ARTIST`, once `rate.mjs` has read it (`quality.json`)
+2. for official game packs, the song lists on [BEMANIWiki 2nd](https://bemaniwiki.com/)
+   (`bemaniwiki.py`). Only titles, artists and game names are used
+3. another song in the catalog with the same title; a game song only accepts one
+   that another game song has too
+4. iTunes, except for game songs
+
+With `--bemaniwiki`, the wiki's lists (about 55 pages, one per second) are read
+into `enrich-cache.json` at most once a month. Romanized titles are matched to
+the Japanese ones, better with `pykakasi` installed. A title with two different
+artists is left blank. If the wiki can't be read, the cached lists stay in use.
+
+`rate.mjs --search-index <search-index.json>` spends up to half of each run on
+official songs that still have no artist, so their `#ARTIST` is read first.
+
 ## Add a source
 
 Add an entry to `SOURCES`:
@@ -228,7 +249,7 @@ charter writes first anyway. The sheet or folder must be shared as **Anyone with
 ## Tests
 
 ```sh
-python3 -m unittest tools/catalog-sync/test_sync.py tools/catalog-sync/test_enrich.py
+python3 -m unittest tools/catalog-sync/test_*.py
 ```
 
 The tests use no network (YouTube API, RSS, watch pages and short links are

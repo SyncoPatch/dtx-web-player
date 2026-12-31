@@ -70,7 +70,7 @@ jobs:
           set -- --catalog community.json \
             --out build-enrich/search-index.json \
             --cache build-enrich/enrich-cache.json \
-            --max-lookups "$MAX_LOOKUPS"
+            --max-lookups "$MAX_LOOKUPS" --bemaniwiki
           if [ -f quality.json ]; then set -- "$@" --quality quality.json; fi
           python3 tools/catalog-sync/enrich.py "$@"
 
