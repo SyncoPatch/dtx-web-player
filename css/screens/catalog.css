@@ -414,9 +414,18 @@
     gap: var(--sp-2);
     min-width: 0;
   }
+  /* Download → Cancel / Queued → In library swap in place: one size. */
+  .cat-push > .cat-act-main {
+    box-sizing: border-box;
+    flex: none;
+    width: 108px;
+    height: 30px;
+    min-height: 30px;
+    padding-inline: var(--sp-1);
+    white-space: nowrap;
+  }
   /* Download-in-progress: the button itself is the progress bar. */
   .cat-cancel-btn {
-    min-width: 72px;
     position: relative;
     overflow: hidden;
   }
@@ -606,10 +615,11 @@
   .catq-fab[hidden] { display: none; }
   .catq-fab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .catq-ring {
+    /* Fills the button exactly, so ring and button stay concentric. */
     position: absolute;
-    inset: -1px;
-    width: 44px;
-    height: 44px;
+    inset: 0;
+    width: 100%;
+    height: 100%;
     transform: rotate(-90deg);
     pointer-events: none;
   }
@@ -646,14 +656,15 @@
   #screen-catalog:has(#cat-queue.is-min:not([hidden])) #cat-yt-dock {
     bottom: calc(var(--sp-4) + var(--safe-bottom) + 56px);
   }
+  /* Title bar: list toggle · now downloading · minimize (window corner). */
   .catq-head {
     display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--sp-2) var(--sp-3);
+    align-items: flex-start;
+    gap: var(--sp-2);
   }
+  .catq-head > .btn { flex: none; }
   .catq-now {
-    flex: 1 1 200px;
+    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -687,7 +698,14 @@
     background: var(--accent);
     transition: width var(--dur-2) var(--ease-out);
   }
-  .catq-actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+  .catq-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-1) var(--sp-2);
+  }
+  .catq-actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-left: auto; }
   #catq-list {
     list-style: none;
     margin: 0;

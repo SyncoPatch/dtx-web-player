@@ -412,20 +412,24 @@
         </button>
         <div id="catq-panel" class="catq-panel">
           <div class="catq-head">
-            <button id="catq-toggle" class="btn btn-sm btn-ghost btn-icon" type="button" aria-expanded="false" title="Show every download">▸</button>
+            <button id="catq-toggle" class="btn btn-sm btn-ghost btn-icon" type="button" aria-expanded="false" title="Show every download" aria-label="Show every download">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="icons/sprite.svg#i-chevron-right"/></svg>
+            </button>
             <div class="catq-now">
               <div id="catq-title"></div>
               <div id="catq-phase"></div>
               <div class="catq-bar"><div id="catq-fill"></div></div>
             </div>
+            <button id="catq-min" class="btn btn-sm btn-ghost btn-icon" type="button" title="Minimize downloads" aria-label="Minimize downloads">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="icons/sprite.svg#i-minus"/></svg>
+            </button>
+          </div>
+          <div class="catq-foot">
             <span id="catq-counts"></span>
             <span class="catq-actions">
               <button id="catq-cancel-all" class="btn btn-sm" type="button">Cancel all</button>
               <button id="catq-retry" class="btn btn-sm" type="button">Retry failed</button>
               <button id="catq-clear" class="btn btn-sm btn-ghost" type="button">Clear finished</button>
-              <button id="catq-min" class="btn btn-sm btn-ghost btn-icon" type="button" title="Minimize downloads" aria-label="Minimize downloads">
-                <svg class="icon icon-sm" aria-hidden="true"><use href="icons/sprite.svg#i-minimize"/></svg>
-              </button>
             </span>
           </div>
           <ul id="catq-list" hidden></ul>

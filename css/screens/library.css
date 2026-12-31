@@ -891,6 +891,12 @@
       opacity: 0;
     }
   }
+  /* Modern: the picked song (another click on the card plays it). */
+  [data-style="modern"] .song-card.is-selected {
+    background: color-mix(in srgb, var(--accent) 9%, var(--surface-1));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+
   /* Preview equalizer over the jacket (Modern grid/list · Arcade wheel),
      revealed by .is-previewing — matches catalog's .cat-cover-fx/.cat-eq. */
   .art-preview-fx {
@@ -932,7 +938,15 @@
   @media (prefers-reduced-motion: reduce) {
     .art-eq > i { animation: none; transform: scaleY(0.7); }
   }
-  :is(.song-card, .arcade-row).is-previewing .art-preview-fx { opacity: 1; }
+  :is(.song-card, .arcade-row, .preview-cover).is-previewing .art-preview-fx { opacity: 1; }
+  /* Cover art as a preview play / stop button. */
+  .preview-cover { cursor: pointer; }
+  .preview-cover:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .art-fx-play { width: 18px; height: 18px; color: #fff; fill: #fff; }
+  .art-preview-fx > .art-eq,
+  .is-previewing .art-preview-fx > .art-fx-play { display: none; }
+  .is-previewing .art-preview-fx > .art-eq { display: flex; }
+  .preview-cover:is(:hover, :focus-visible) .art-preview-fx { opacity: 1; }
   .song-grid[data-view="grid"] .song-card.is-previewing .art-mono-mark { opacity: 0; }
   .arcade-row.is-previewing .arc-row-thumb { position: relative; overflow: hidden; }
 
@@ -946,16 +960,9 @@
   @media (hover: none) {
     .art-play { opacity: 0.92; transform: none; width: 38px; height: 38px; }
   }
-  .song-grid[data-view="list"] .art-play {
-    inset: 0;
-    width: auto;
-    height: auto;
-    border-radius: inherit;
-    background: rgba(0, 0, 0, 0.45);
-    color: #fff;
-    box-shadow: none;
-  }
-  .song-grid[data-view="list"] .art-play .icon { width: 16px; height: 16px; }
+  /* List rows are too small for two targets: the cover is the preview toggle
+     and charts open from the row's chips. */
+  .song-grid[data-view="list"] .art-play { display: none; }
   .song-grid[data-view="list"] .art-mono { font-size: 14px; }
 
   /* Modern list = Spotify tracklist */
