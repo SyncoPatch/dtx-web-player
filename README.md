@@ -62,7 +62,7 @@ aren't served from the offline cache; pass `--sw` to test offline mode.
   The same button accepts **Guitar Pro** files (`.gp`, `.gp3`, `.gp4`, `.gp5`,
   `.gpx`): each drum track becomes a chart, with repeats and D.S./coda jumps
   played out in order, voiced by a built-in synthesized drum kit.
-- **Recording** (Settings, with a Guitar Pro chart open) — attach an audio file
+- **Recording** (Guitar Pro songs: song options → Backing audio) — attach an audio file
   of the song (OGG / MP3 / WAV / M4A…); it is stored with the song and plays as
   the chart's BGM. The drum kit is muted by default once a recording is
   attached (toggle "Play drum kit"). **Shift chart** (100 ms steps) and
@@ -75,7 +75,7 @@ aren't served from the offline cache; pass `--sw` to test offline mode.
   typical song). It finds the intro length and overall tempo, then tracks the
   measures one by one against kick / snare / cymbal onsets; a click-tracked
   recording gets a steady tempo. A confidence figure and any uncertain
-  measures are shown. If it looks wrong, press **P** (or "Pin") at a few
+  measures are shown. If it looks wrong, open the chart and press **P** (or "Pin") at a few
   downbeats while the recording plays: the nearest measure is pinned there
   (tapping a little late is fine) and the chart re-aligns. **Reset** returns
   to the score's own tempo. The shift steppers still nudge the result.
@@ -89,7 +89,7 @@ aren't served from the offline cache; pass `--sw` to test offline mode.
   the next hit. Slices are recomputed whenever the chart loads, so they follow
   re-alignment and shifts; align the chart first. The models aren't shipped:
   convert them once with [`tools/msst-onnx`](tools/msst-onnx/README.md) and add
-  them under **Separation models** in Settings (stored in the browser's
+  them under **Settings → Drum separation** (stored in the browser's
   private file storage). Stems are saved with the song as Ogg Opus, or FLAC where
   that comes out smaller (nearly silent stems): at most about 5 MB for the
   backing track plus 3 MB per drum stem for a 4-minute song.
@@ -130,13 +130,18 @@ aren't served from the offline cache; pass `--sw` to test offline mode.
 
 ### Playback options (persisted per browser)
 
-All settings live in a **Settings** panel available from both the library
+App-wide settings live in a **Settings** panel available from both the library
 screen and the player screen; the player's bottom bar keeps quick controls.
+What belongs to one song (count-in, chart offset, backing audio, Guitar Pro
+feet) is in its **song options**: in Arcade's info pane, behind the sliders
+button on Modern's bottom bar, and under **Settings → This song** while its
+chart is open. They can be changed without opening the chart, except for what
+needs the playhead (pins, Sync here, Playhead, editing feet in the tab strip).
 Scroll, play speed and offsets are adjusted with −/+ steppers (hold to
 repeat), or click the value and type any number in range.
 
 - **Scroll** (0.25x–10x, 0.25 steps) — visual note-scroll speed.
-- **Count-in** (per song, with a chart open: Off / 1 / 2 / 4 bars) — clicks
+- **Count-in** (song options: Off / 1 / 2 / 4 bars) — clicks
   that count you in at the bar where you come in. **Enter at bar** is Auto
   (the first measure with drum notes) or a measure number as the lanes show
   it (**Playhead** picks the one under the playhead). The clicks play over

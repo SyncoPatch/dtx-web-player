@@ -144,6 +144,18 @@ test('Arcade: the chart loads behind the shutter and starts only once it has ope
   assert.ok(order.every((n, i) => n > (i ? order[i - 1] : -1)), `in order: ${order}`);
 });
 
+test('song-specific options live in the song options, not in the app-wide Settings tabs', () => {
+  for (const id of ['stab-song', 'spanel-song', 'song-opts', 'btn-song-options', 'song-options-panel', 'song-options-body']) assert.ok(ID_SET.has(id), `#${id}`);
+  assert.match(HTML, /<button id="stab-song"[^>]* hidden>/, 'the tab only shows with a chart open');
+  for (const id of ['sync-opts', 'feet-opts']) assert.ok(!ID_SET.has(id), `no #${id} in Settings`);
+  const body = (name) => MAIN.match(new RegExp(`^(?:async )?function ${name}\\(.*?^}`, 'ms'))[0];
+  assert.doesNotMatch(body('buildPlaybackSection'), /offsetChart|CountIn/);
+  // Leaving the stage forgets the open chart, so nothing can edit it from the library.
+  assert.match(body('stopStage'), /current = null;\s+currentChartKey = null;/);
+  // Saves name their song instead of writing to whichever chart was open last.
+  for (const name of ['applySync', 'saveDtxSong', 'saveSongCountIn', 'setChartOffset']) assert.match(body(name), /\bt\b/, `${name} takes its target`);
+});
+
 test('#preview-bar sits in .app (it needs --nav-w) and its cover is the play / pause button', () => {
   const bar = HTML.indexOf('<section id="preview-bar"');
   assert.ok(bar > HTML.indexOf('</main>') && bar < HTML.indexOf('<div id="stage-shutter"'), 'between </main> and the shutter');
