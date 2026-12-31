@@ -129,7 +129,7 @@ test('design-system files are precached and VERSION bumped', () => {
     assert.ok(existsSync(join(ROOT, f)), `${f} exists`);
     assert.ok(SHELL_SET.has(f), `${f} in SHELL`);
   }
-  assert.match(SW, /const VERSION = 'dtx-shell-v71';/);
+  assert.match(SW, /const VERSION = 'dtx-shell-v72';/);
   for (const f of [
     'assets/arcade-dark-bg.webp', 'assets/arcade-light-bg.webp', 'assets/default-jacket.webp',
     'fonts/barlow-condensed-600.woff2', 'fonts/barlow-condensed-700.woff2',
@@ -198,4 +198,14 @@ test('icon sprite has every required symbol with Lucide stroke attributes', () =
   }
   assert.equal(found.size, symbols.length, 'duplicate symbol ids');
   assert.equal((svg.match(/<symbol\b/g) || []).length, (svg.match(/<\/symbol>/g) || []).length);
+});
+
+test('dialogs size to their content in Safari (no 0% flex basis)', () => {
+  const css = read('css/components.css');
+  for (const sel of ['.modal-body', '.modal-form']) {
+    const rule = css.match(new RegExp(`^  \\${sel} \\{([^}]*)\\}`, 'm'));
+    assert.ok(rule, `${sel} rule exists`);
+    assert.match(rule[1], /flex: 1 1 auto;/, sel);
+    assert.match(rule[1], /min-height: 0;/, `${sel} can still shrink, so long lists scroll`);
+  }
 });
