@@ -1360,7 +1360,10 @@ function paintPickedPills(song) {
   const path = song ? pickedChart(song)?.path : null;
   for (const chip of el.songList.querySelectorAll('.song-card .modern-lv-chip')) {
     const on = !!song && chip.dataset.path === path && chip.closest('li').dataset.songId === String(song.id);
-    if ((chip.getAttribute('aria-pressed') === 'true') !== on) chip.setAttribute('aria-pressed', String(on));
+    if ((chip.getAttribute('aria-pressed') === 'true') === on) continue;
+    chip.setAttribute('aria-pressed', String(on));
+    chip.title = chip.title.replace(/^(Select|Play) /, on ? 'Play ' : 'Select '); // what a click does now
+    chip.setAttribute('aria-label', chip.title);
   }
   for (const chip of $('pvb-levels').querySelectorAll('button')) {
     const on = chip.dataset.path === path;

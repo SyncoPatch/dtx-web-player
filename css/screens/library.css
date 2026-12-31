@@ -847,8 +847,7 @@
   [data-style="modern"] .modern-lv-chip[aria-pressed="true"],
   [data-mode="light"][data-style="modern"] .modern-lv-chip[aria-pressed="true"] {
     background: color-mix(in srgb, var(--diff) 38%, var(--surface-1));
-    border-color: var(--diff);
-    box-shadow: inset 0 0 0 1px var(--diff);
+    border-color: color-mix(in srgb, var(--diff) 75%, transparent);
   }
   @media (pointer: coarse) {
     [data-style="modern"] .modern-lv-chip { height: 32px; padding: 0 10px; font-size: 12.5px; }

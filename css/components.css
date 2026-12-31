@@ -1063,7 +1063,10 @@
     position: relative; /* main.js scrolls the picked pill into view */
     display: flex;
     gap: 4px;
-    max-width: 360px;
+    max-width: 368px;
+    /* The scroller clips at its edges: room for the pills' hover lift and focus ring. */
+    padding: 4px;
+    margin: -4px;
     overflow-x: auto;
     scrollbar-width: none;
   }

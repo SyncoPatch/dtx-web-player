@@ -1146,7 +1146,12 @@ export function renderSongItem(song, aesthetic = 'modern', {
     const dot = el('span', 'modern-lv-dot');
     dot.setAttribute('aria-hidden', 'true');
     chip.append(dot, el('span', 'modern-lv-val', lvl || TIER_SHORT[tier]));
-    chip.addEventListener('click', (e) => { e.stopPropagation(); onPickChart?.(song, d); });
+    // The picked one again: into the player, like a click on a selected card.
+    chip.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (chip.getAttribute('aria-pressed') === 'true') onPlaySelected?.(song);
+      else onPickChart?.(song, d);
+    });
     charts.append(chip);
   }
   li.append(infoEl, meta, charts);
