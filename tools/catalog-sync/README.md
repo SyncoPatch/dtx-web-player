@@ -221,7 +221,9 @@ genre).
 
 For Drive folders, file names are read as `Artist - Title.zip`. Set
 `'filenameOrder': 'title-artist'` for a charter who names files the other way
-round. The sheet or folder must be shared as **Anyone with the link**.
+round. `_names(…, namePrefix=r'…')` drops a leading release number or tag
+("005 - ", "【Fung】"), and `artistFirst=(…)` lists the artists a `title-artist`
+charter writes first anyway. The sheet or folder must be shared as **Anyone with the link**.
 
 ## Tests
 

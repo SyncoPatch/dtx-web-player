@@ -266,6 +266,61 @@ class TestBlogger(unittest.TestCase):
                                            src('approved'))[0], src('approved'))
         self.assertEqual((t['title'], t.get('artist')), ('Lonely', None))
 
+    def approved(self, title, body):
+        (s,) = finish(sync.parse_blog_feed(feed(post(title, body + f'<a href="{DRIVE_A}">DL</a>')), src('approved'))[0],
+                      src('approved'))
+        return s
+
+    def test_approved_artist_after_a_line_break(self):
+        # the markup of post #1324: a newline in the source right before the slash
+        s = self.approved('#1324. Vertigo',
+                          '<br />\n<br /><b><span>&nbsp;&nbsp; &nbsp;</span></b><div><b><span>&nbsp;&nbsp; &nbsp;</span>'
+                          'Vertigo\n /&nbsp;</b><b>Ave Mujica</b></div><div>\n<br /><span>&nbsp;&nbsp; &nbsp;</span>'
+                          '200BPM : 2.10/4.80/6.70/7.90 ')
+        self.assertEqual((s['title'], s['artist'], s['bpm']), ('Vertigo', 'Ave Mujica', 200))
+        self.assertEqual(s['levels'], {'bsc': 2.1, 'adv': 4.8, 'ext': 6.7, 'mas': 7.9})
+        s = self.approved('Starry-Go-Round', '<div>Starry-Go-Round /</div><div>前川みく、大槻唯</div>'
+                          '<div>141BPM : 2.90/4.20/6.00/7.10</div>')
+        self.assertEqual((s['title'], s['artist'], s['bpm']), ('Starry-Go-Round', '前川みく、大槻唯', 141))
+
+    def test_approved_number_as_artist_or_title(self):
+        s = self.approved('COMMANDO', '<div>COMMANDO / 96</div><div>172BPM : 3.20/5.30/6.40/7.70</div>')
+        self.assertEqual((s['title'], s['artist']), ('COMMANDO', '96'))
+        s = self.approved('101', '<div>101 / 三月のパンタシア</div><div>136BPM : 3.00/4.40/6.20/7.40</div>')
+        self.assertEqual((s['title'], s['artist']), ('101', '三月のパンタシア'))
+        s = self.approved('Lonely', '<div>3.00 / 5.00 / 7.00</div>')
+        self.assertEqual((s['title'], s.get('artist')), ('Lonely', None))
+
+
+class TestSourceFileNames(unittest.TestCase):
+    def check(self, source, name, title, artist):
+        self.assertEqual(sync.source_title_artist(name, src(source)), (title, artist), name)
+
+    def test_release_numbers(self):
+        self.check('raelin30', '005 - SHIORI - ClariS.zip', 'SHIORI', 'ClariS')
+        self.check('raelin30', '022 - 228080 - YuuyuP.zip', '228080', 'YuuyuP')
+        self.check('raelin30', '041 - The SAFARI - NEETs Ver.zip', 'The SAFARI - NEETs Ver', '')
+        self.check('raelin30', '066 - Set It On Me.zip', 'Set It On Me', '')
+        self.check('hskuraki', '015 Good Morning - Minami.zip', 'Good Morning', 'Minami')
+        self.check('hskuraki', '022 Kiarosukuuro.zip', 'Kiarosukuuro', '')
+        self.check('hskuraki', '014 Fix patch.zip', '014 Fix patch', '')
+
+    def test_release_tags(self):
+        self.check('mega-fung', '【Fung】五月天 - 入陣曲.rar', '入陣曲', '五月天')
+        self.check('mega-fung', '(非本人製作)Galneryus - DESTINY.rar', 'DESTINY', 'Galneryus')
+        self.check('theawkwardtofu', '[Tofu018]Shishamo - Ashita wanai.rar', 'Ashita wanai', 'Shishamo')
+        self.check('theawkwardtofu', '[UnPubTofu001]Bionos.rar', 'Bionos', '')
+
+    def test_mixed_order(self):
+        self.check('nero', 'ハルジオン - YOASOBI.zip', 'ハルジオン', 'YOASOBI')
+        self.check('nero', "I'm Awake - Intervals.zip", "I'm Awake", 'Intervals')
+        self.check('nero', 'Intervals - Mnemonic.zip', 'Mnemonic', 'Intervals')
+
+    def test_other_sources_are_unchanged(self):
+        self.check('bon', '311 - Down.zip', 'Down', '311')
+        self.check('bon', '[Tag]Artist - Song.zip', 'Song', '[Tag]Artist')
+        self.check('bon', '005 - SHIORI - ClariS.zip', 'SHIORI - ClariS', '005')
+
 
 DRIVE_HTML = '''<html><head><title>Charter</title></head><body><div class="flip-entries">
 <div class="flip-entry" id="entry-1FILEAAAAAAAAAAAAAAAAAAAAAAAAAAAA"><div class="flip-entry-info">

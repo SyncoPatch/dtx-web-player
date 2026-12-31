@@ -90,6 +90,23 @@ class TestBackfill(unittest.TestCase):
         songs = [song('a:1', 'Lemon', 'Kenshi Yonezu'), song('b:1', 'Lemon', 'N.E.R.D'), song('c:1', 'Lemon')]
         self.assertEqual(enrich.backfill(songs), {})
 
+    def test_game_entry_only_takes_a_title_match_from_game_entries(self):
+        u2 = song('rb:1', 'Vertigo', 'U2', 'RB4', sourceId='rb-fnf')
+        game = song('approved:1', 'Vertigo', sourceId='approved')
+        other = song('bon:1', 'Vertigo', sourceId='bon')
+        self.assertEqual(enrich.backfill([u2, game, other]), {'bon:1': {'ar': 'U2', 'gn': 'RB4'}})
+        ave = song('approved:2', 'Vertigo', 'Ave Mujica', 'Anime', sourceId='approved')
+        self.assertEqual(enrich.backfill([game, ave]), {'approved:1': {'ar': 'Ave Mujica', 'gn': 'Anime'}})
+        # two different songs with this title: no guess (DrumMania V4's Vertigo is not Ave Mujica's)
+        self.assertEqual(enrich.backfill([u2, game, ave]), {})
+        # its own artist still finds a genre anywhere
+        own = song('approved:3', 'Vertigo', 'U2', sourceId='approved')
+        self.assertEqual(enrich.backfill([u2, own]), {'approved:3': {'gn': 'RB4'}})
+
+    def test_unreadable_dtx_header_is_ignored(self):
+        songs, recs = enrich.apply_quality_meta([song('a:1', 'X')], {'meta': {'a:1': {'ar': '\ufffd\u070c', 'gn': 'Ro\ufffd'}}})
+        self.assertEqual((songs[0]['artist'], recs), ('', {}))
+
     def test_dominant_artist_at_75_percent(self):
         songs = [song(f'a:{i}', 'Lemon', 'Kenshi Yonezu') for i in range(3)]
         songs += [song('b:1', 'Lemon', 'N.E.R.D'), song('c:1', 'Lemon')]

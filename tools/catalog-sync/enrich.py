@@ -380,6 +380,12 @@ def dominant(counter, share=DOMINANT):
     return top if n / total >= share else None
 
 
+def _readable(v):
+    """A harvested header value, or '' when it was decoded with the wrong charset (U+FFFD)."""
+    v = _s(v)
+    return '' if '\ufffd' in v else v
+
+
 def apply_quality_meta(songs, quality_data):
     """Fill missing artist / genre from quality.json's .dtx-harvested `meta`.
 
@@ -396,10 +402,11 @@ def apply_quality_meta(songs, quality_data):
             out.append(s)
             continue
         rec = {}
-        if not _s(s.get('artist')) and _s(m.get('ar')):
-            rec['ar'] = _s(m['ar'])
-        if not is_real_genre(s.get('genre'), s) and _s(m.get('gn')) and is_real_genre(m.get('gn'), s):
-            rec['gn'] = _s(m['gn'])
+        ar, gn = _readable(m.get('ar')), _readable(m.get('gn'))
+        if not _s(s.get('artist')) and ar:
+            rec['ar'] = ar
+        if not is_real_genre(s.get('genre'), s) and gn and is_real_genre(gn, s):
+            rec['gn'] = gn
         if rec:
             s = dict(s)
             if 'ar' in rec:
@@ -426,11 +433,16 @@ def backfill(songs, t2s=None):
 
     Titles are indexed by their folded key AND their clean_title key, so "Idol (Full Version)"
     inherits from "Idol". An "Artist - Album" album pack gives its songs ar / ab. An album
-    shared by >= 75 % of the songs with the same (clean title, artist) fills the rest."""
+    shared by >= 75 % of the songs with the same (clean title, artist) fills the rest.
+
+    A rhythm-game entry without an artist only takes a title-only match that another rhythm-game
+    entry also has: elsewhere the same title is usually another song (APPROVED "Vertigo" -> U2)."""
     t_artists = defaultdict(Counter)        # title key -> Counter(artist key)
+    game_artists = defaultdict(Counter)     # the same, from rhythm-game entries only
     a_display = defaultdict(Counter)        # artist key -> Counter(raw artist)
     real_g = defaultdict(Counter)           # (title key, artist key) -> Counter(genre key)
     real_gt = defaultdict(Counter)          # title key -> Counter(genre key)
+    game_gt = defaultdict(Counter)          # the same, from rhythm-game entries only
     gen_g = defaultdict(Counter)            # generic genre fallback, same keys as real_g
     g_display = defaultdict(Counter)
     albums = defaultdict(Counter)           # (clean title key, artist key) -> Counter(album key)
@@ -450,12 +462,15 @@ def backfill(songs, t2s=None):
         pack_ab = None
         if not own_ab and p_ab and (pack_ar or ak == key_of(p_ar, t2s)):
             pack_ab = p_ab
-        keyed.append((s, tk, ck, tks, ak, pack_ar, pack_ab))
+        game = is_rhythm_game_entry(s)
+        keyed.append((s, tk, ck, tks, ak, pack_ar, pack_ab, game))
         if not tks:
             continue
         if ak:
             for k in tks:
                 t_artists[k][ak] += 1
+                if game:
+                    game_artists[k][ak] += 1
             a_display[ak][artist] += 1
             album = own_ab or pack_ab
             if album and ck:
@@ -470,6 +485,8 @@ def backfill(songs, t2s=None):
                 if is_real_genre(genre, s):
                     real_g[(k, ak)][gk] += 1
                     real_gt[k][gk] += 1
+                    if game:
+                        game_gt[k][gk] += 1
                 else:
                     gen_g[(k, ak)][gk] += 1
 
@@ -481,18 +498,19 @@ def backfill(songs, t2s=None):
         return None
 
     out = {}
-    for s, tk, ck, tks, ak, pack_ar, pack_ab in keyed:
+    for s, tk, ck, tks, ak, pack_ar, pack_ab, game in keyed:
         uid = _s(s.get('uid') or s.get('id'))
         if not uid or not tks:
             continue
         rec = {}
+        game_only = game and not ak
         if pack_ar:
             rec['ar'] = pack_ar
         elif not ak:
             for k in tks:
                 if eligible_title(k) and t_artists.get(k):
                     top = dominant(t_artists[k])
-                    if top:
+                    if top and (not game_only or top in game_artists[k]):
                         ak = top
                         rec['ar'] = a_display[top].most_common(1)[0][0]
                         break
@@ -506,6 +524,8 @@ def backfill(songs, t2s=None):
                     # Title-only genre match only when every charted artist agrees.
                     if len(arts) <= 1 and (not ak or not arts or ak in arts):
                         gk = dominant(real_gt.get(k, Counter()))
+                        if game_only and gk not in game_gt[k]:
+                            gk = None
                         if gk:
                             break
             if not gk and not _s(s.get('genre')) and ak:
