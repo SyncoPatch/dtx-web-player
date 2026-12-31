@@ -2846,7 +2846,7 @@ el.seek.addEventListener('change', () => {
 // ---- shared setting setters (keep the bottom bar and the panel in sync) ----
 
 const steppers = {
-  scroll: [], playSpeed: [], offsetGlobal: [], offsetChart: [], tabZoom: [], syncCoarse: [], syncFine: [], feetRun: [],
+  scroll: [], playSpeed: [], offsetGlobal: [], offsetChart: [], tabZoom: [], syncCoarse: [], syncFine: [], feetRun: [], countIn: [],
   dtxCoarse: [], dtxFine: [], ytCoarse: [], ytFine: [],
 };
 const volEls = { volMaster: [], volBgm: [], volNotes: [], volClick: [] }; // range inputs
@@ -2960,6 +2960,11 @@ const STEPPER_DEFS = {
     min: -1000, max: 1000, step: 5, fmt: fmtMs,
     get: (t) => chartOffsets[chartKeyOf(t)] || 0, apply: setChartOffset,
   },
+  // Per song; values: the only ones there are.
+  countIn: {
+    min: 0, max: 4, step: 1, values: [0, 1, 2, 4], fmt: (v) => (v ? `${v} bar${v > 1 ? 's' : ''}` : 'Off'),
+    get: (t) => t.song.countIn?.bars || 0, apply: setCountInBars,
+  },
   tabZoom: {
     min: 0.25, max: 4, step: 0.25, fmt: fmtX,
     get: () => settings.tabZoom, apply: setTabZoomSetting,
@@ -3009,7 +3014,7 @@ const STEPPER_DEFS = {
 // that takes any number in range (not snapped to the step).
 function makeStepper(key, target = null) {
   const def = STEPPER_DEFS[key];
-  const { min, max, step, fmt } = def;
+  const { min, max, step, fmt, values } = def;
   const get = () => def.get(target);
   const applyValue = (v) => def.apply(v, target);
   const enabled = def.enabled && (() => def.enabled(target));
@@ -3049,8 +3054,13 @@ function makeStepper(key, target = null) {
   };
   const bump = (d) => {
     if (enabled && !enabled()) return;
-    let v = Math.round((get() + d * step) / step) * step;
-    v = Math.max(min, Math.min(max, +v.toFixed(4)));
+    let v;
+    if (values) {
+      v = d > 0 ? values.find((x) => x > get()) ?? max : values.findLast((x) => x < get()) ?? min;
+    } else {
+      v = Math.round((get() + d * step) / step) * step;
+      v = Math.max(min, Math.min(max, +v.toFixed(4)));
+    }
     if (v !== get()) applyValue(v);
   };
   // Typed entry: focus shows the bare number; Enter or leaving commits,
@@ -3062,7 +3072,8 @@ function makeStepper(key, target = null) {
   const commit = () => {
     const n = parseFloat(val.value.replace(/[x×\s]|ms/gi, '').replace(',', '.'));
     if (Number.isFinite(n) && !(enabled && !enabled())) {
-      const v = Math.max(min, Math.min(max, +n.toFixed(decimals)));
+      let v = Math.max(min, Math.min(max, +n.toFixed(decimals)));
+      if (values) v = values.reduce((a, b) => (Math.abs(b - n) < Math.abs(a - n) ? b : a));
       if (v !== get()) applyValue(v);
     }
     stepper.refresh();
@@ -3433,22 +3444,39 @@ function buildPlaybackSection() {
   }
 }
 
+// A control like the stage bar's Scroll / Speed: small label, then the control.
+function labelledCtl(text, control, title = '') {
+  const wrap = document.createElement('span');
+  wrap.className = 'speed-ctl';
+  wrap.title = title;
+  const label = document.createElement('span');
+  label.className = 'ctl-label';
+  label.textContent = text;
+  wrap.append(label, control);
+  control.querySelector('input')?.setAttribute('aria-label', text);
+  return wrap;
+}
+
 // Per-song count-in: how many bars, and the bar you come in at. The clicks
 // play over the bars before it while the music runs; starting at or after
 // it (Play, Restart, a loop pass) counts in with silent bars instead.
-function buildCountInRows(row, t) {
-  const cfg = t.song.countIn || { bars: 0, entry: null };
-  const on = { start: true, resume: true, loop: true, ...cfg.on };
-  const bars = document.createElement('select');
-  for (const [v, text] of [[0, 'Off'], [1, '1 bar'], [2, '2 bars'], [4, '4 bars']]) {
-    const o = document.createElement('option');
-    o.value = String(v);
-    o.textContent = text;
-    bars.append(o);
-  }
-  bars.value = String(cfg.bars || 0);
-  bars.title = 'Clicks before the bar you come in at, for this song (all its charts)';
+const COUNT_IN_DEFAULT = { bars: 0, entry: null, on: { start: true, resume: true, loop: true } };
+const lastCountIn = new Map(); // song id -> its last settings, so stepping through Off keeps them (session only)
+function countInOf(t) {
+  const last = t.song.countIn || { ...lastCountIn.get(t.song.id), bars: 0 };
+  return { ...COUNT_IN_DEFAULT, ...last, on: { ...COUNT_IN_DEFAULT.on, ...last.on } };
+}
 
+function setCountInBars(bars, t) {
+  saveSongCountIn(t, { ...countInOf(t), bars });
+  refreshSteppers('countIn');
+  const more = songOpts.main.querySelector('.countin-more');
+  if (more) more.hidden = !bars;
+}
+
+// Where you come in and when it counts, below the main controls while the count-in is on.
+function countInDetails(t) {
+  const cfg = countInOf(t);
   const entryWrap = document.createElement('span');
   entryWrap.className = 'countin-entry';
   const entry = document.createElement('input');
@@ -3458,27 +3486,20 @@ function buildCountInRows(row, t) {
   entry.inputMode = 'numeric';
   entry.value = cfg.entry ?? '';
   entry.placeholder = t.live ? `Auto (${String(player.autoEntryNum()).padStart(3, '0')})` : 'Auto';
-  entry.title = 'Measure number where you come in, as the lanes show it. Empty = Auto: the first measure with drum notes.';
-  const here = document.createElement('button');
-  here.className = 'btn small';
-  here.textContent = 'Playhead';
-  here.title = 'Come in at the measure under the playhead';
   entryWrap.append(entry);
-  if (t.live) entryWrap.append(here);
 
-  // When to count in.
   const when = document.createElement('span');
   when.className = 'countin-when';
   const boxes = {};
   for (const [key, text, title] of [
-    ['start', 'Start', 'Playing from the top, and Restart'],
-    ['resume', 'After pause', 'Play from anywhere else'],
-    ['loop', 'Loop passes', 'Each pass of a practice loop'],
+    ['start', 'Start', 'Count in when playing from the top, and on Restart'],
+    ['resume', 'After pause', 'Count in when playing from anywhere else'],
+    ['loop', 'Loop', 'Count in on each pass of a practice loop'],
   ]) {
     const label = document.createElement('label');
     const box = document.createElement('input');
     box.type = 'checkbox';
-    box.checked = on[key];
+    box.checked = cfg.on[key];
     label.title = title;
     label.append(box, ` ${text}`);
     when.append(label);
@@ -3487,31 +3508,38 @@ function buildCountInRows(row, t) {
 
   const save = () => {
     const v = entry.value.trim();
-    const next = {
-      bars: Number(bars.value),
+    saveSongCountIn(t, {
+      bars: countInOf(t).bars,
       entry: v === '' || !Number.isFinite(Number(v)) ? null : Math.max(0, Math.round(Number(v))),
       on: { start: boxes.start.checked, resume: boxes.resume.checked, loop: boxes.loop.checked },
-    };
-    saveSongCountIn(t, next);
+    });
   };
   for (const b of Object.values(boxes)) b.onchange = save;
-  bars.onchange = save;
   entry.onchange = save;
-  here.onclick = () => {
-    entry.value = String(player.barNumAt(player.time));
-    save();
-  };
-  row('Count-in', bars);
-  row('Enter at bar', entryWrap);
-  row('Count in on', when);
-  const extra = [entryWrap.parentElement, when.parentElement];
-  for (const r of extra) r.hidden = !cfg.bars;
-  bars.addEventListener('change', () => { for (const r of extra) r.hidden = !Number(bars.value); });
+  if (t.live) {
+    const here = document.createElement('button');
+    here.className = 'btn small';
+    here.textContent = 'Playhead';
+    here.title = 'Come in at the measure under the playhead';
+    here.onclick = () => {
+      entry.value = String(player.barNumAt(player.time));
+      save();
+    };
+    entryWrap.append(here);
+  }
+
+  const more = document.createElement('div');
+  more.className = 'song-opts-ctls countin-more';
+  more.hidden = !cfg.bars;
+  more.append(labelledCtl('Enter at', entryWrap,
+    'Measure number where you come in, as the lanes show it. Empty = Auto: the first measure with drum notes.'), when);
+  return more;
 }
 
 async function saveSongCountIn(t, cfg) {
   const { id } = t.song;
   const value = cfg.bars ? cfg : null;
+  lastCountIn.set(id, cfg);
   // The copies in memory too, so no list reload (or lost focus) is needed.
   for (const song of [t.song, current?.song, libSongs.find((x) => x.id === id)]) if (song?.id === id) song.countIn = value;
   if (isLive(id)) player.setCountIn(value);
@@ -4460,27 +4488,23 @@ function updateAlignStatus() {
 
 // One element, moved to wherever the options show now (so open sections and ids are kept):
 // the Arcade info pane, the panel over Modern's bar, or Settings → This song on the stage.
-const optsSection = (title) => {
+const songOpts = (() => {
+  const root = document.createElement('div');
+  root.className = 'song-opts';
+  const main = document.createElement('div');
+  main.className = 'song-opts-main';
   const box = document.createElement('details');
   box.className = 'song-opts-sec';
   const head = document.createElement('summary');
+  const title = document.createElement('span');
   const state = document.createElement('span');
   state.className = 'song-opts-state';
   head.append(icon('chevron-right', 'icon icon-sm'), title, state);
   const rows = document.createElement('div');
   rows.className = 'opts-list';
   box.append(head, rows);
-  return { box, state, rows };
-};
-const songOpts = (() => {
-  const root = document.createElement('div');
-  root.className = 'song-opts';
-  const main = document.createElement('div');
-  main.className = 'opts-list';
-  const audio = optsSection('Backing audio');
-  const feet = optsSection('Guitar Pro feet');
-  root.append(main, audio.box, feet.box);
-  return { root, main, audio, feet };
+  root.append(main, box);
+  return { root, main, title, state, rows };
 })();
 const SONG_OPTS_WIDE = matchMedia('(min-width: 820px)'); // Arcade: narrower, the pane sits over the wheel
 let songOptsFor = null; // the target they were built for
@@ -4513,42 +4537,35 @@ function buildSongOptions() {
   songOptsFor = t;
   $('song-options-title').textContent = t.song.title || 'Untitled';
   $('song-opts-name').textContent = t.song.title || 'Untitled';
-  const { main, audio, feet } = songOpts;
+  const { main, title, state, rows } = songOpts;
 
-  main.replaceChildren();
-  const row = (text, node) => {
-    const r = document.createElement('span');
-    r.className = 'display-row';
-    r.append(text, node);
-    main.append(r);
+  const ctls = document.createElement('div');
+  ctls.className = 'song-opts-ctls';
+  const chart = t.chartInfo.label || t.chartInfo.title || basename(t.chartInfo.path);
+  ctls.append(
+    labelledCtl('Count-in', makeStepper('countIn', t).el, 'Clicks before the bar you come in at, for this song (all its charts)'),
+    labelledCtl('Offset', makeStepper('offsetChart', t).el,
+      `Extra offset for this chart (${chart}), added on top of the global display offset (song-time ms, scales with play speed)`),
+  );
+  main.replaceChildren(ctls, countInDetails(t));
+
+  const heading = (text) => {
+    const h = document.createElement('span');
+    h.className = 'sync-subhead';
+    h.textContent = text;
+    rows.append(h);
   };
-  buildCountInRows(row, t);
-  const c = makeStepper('offsetChart', t);
-  c.el.title = 'Extra offset for this chart, added on top of the global display offset (song-time ms, scales with play speed)';
-  const label = document.createElement('span');
-  label.textContent = 'Chart offset';
-  if (t.song.dtxs.length > 1) {
-    const d = document.createElement('span');
-    d.className = 'song-opts-chart';
-    d.textContent = t.chartInfo.label || t.chartInfo.title || basename(t.chartInfo.path);
-    label.append(' ', d);
-  }
-  row(label, c.el);
-
   const sync = syncOf(t.song);
-  audio.rows.replaceChildren();
-  if (sync) buildSyncSection(audio.rows, t, sync);
-  else buildDtxAudioSection(audio.rows, t);
-  audio.state.textContent = (sync ? sync.audio : dtxAudioOf(t))?.name
+  title.textContent = sync ? 'Backing audio & feet' : 'Backing audio';
+  state.textContent = (sync ? sync.audio : dtxAudioOf(t))?.name
     || (sync ? 'Drum sounds only' : ytEnabled(t) ? 'YouTube' : 'From the chart');
-
-  feet.box.hidden = !sync;
-  feet.rows.replaceChildren();
+  rows.replaceChildren();
   if (sync) {
-    buildFeetSection(feet.rows, t, sync);
-    const f = feetOf(sync);
-    feet.state.textContent = [f.kickSplit && 'Split kicks', f.hhClose && 'Pedal close'].filter(Boolean).join(' · ') || 'Off';
-  }
+    heading('Recording');
+    buildSyncSection(rows, t, sync);
+    heading('Guitar Pro feet');
+    buildFeetSection(rows, t, sync);
+  } else buildDtxAudioSection(rows, t);
   // Freshly made controls register themselves; put the block in place last.
   paintSongOptions();
 }
@@ -4759,10 +4776,10 @@ function buildDtxAudioSection(wrap, t) {
   if (ytOn) {
     const coarse = makeStepper('ytCoarse', t);
     coarse.el.title = 'Video time of the chart’s start: positive = the video runs ahead. 100 ms steps.';
-    row('Offset', coarse.el);
+    row('Video offset', coarse.el);
     const fine = makeStepper('ytFine', t);
     fine.el.title = 'Fine offset, 10 ms steps.';
-    row('Fine offset', fine.el);
+    row('Fine video offset', fine.el);
     if (t.live) {
       const syncActions = document.createElement('span');
       syncActions.append(button('Sync here', syncYouTubeBeat1,
