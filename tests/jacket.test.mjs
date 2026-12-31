@@ -1,8 +1,10 @@
 // Song jackets: iTunes album-cover lookup and #PREIMAGE paths from the library scan.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { lookupItunesArtwork } from '../js/catalog.js';
 import { scanTree } from '../js/library.js';
+import { setSongJacket } from '../js/ui/library-views.js';
 
 function itunesFetch(byCountry) {
   const urls = [];
@@ -82,4 +84,26 @@ test('scanTree: preimagePath is relative to the box and null when the file is mi
   assert.ok(by.A.files.some((f) => f.path === 'a/img/cover.jpg'));
   assert.equal(by.B.preimagePath, null);
   assert.equal(by.C.preimagePath, null);
+});
+
+test('setSongJacket swaps a late cover into the jacket box', () => {
+  const classes = (...init) => {
+    const set = new Set(init);
+    return { add: (c) => set.add(c), remove: (c) => set.delete(c), contains: (c) => set.has(c) };
+  };
+  const img = { hidden: true, src: 'assets/default-jacket.webp', classList: classes('jacket-img', 'is-default') };
+  // data-song-jacket sits on the box around the <img>, not on the <img> itself.
+  const box = { classList: classes('art-jacket'), querySelector: () => img };
+  const root = { querySelectorAll: (sel) => (sel === '[data-song-jacket="s1"]' ? [box] : []) };
+  assert.equal(setSongJacket(root, 's1', 'blob:cover'), 1);
+  assert.equal(img.src, 'blob:cover');
+  assert.equal(img.hidden, false);
+  assert.ok(!img.classList.contains('is-default') && box.classList.contains('has-jacket'));
+  assert.equal(setSongJacket(root, 's2', 'blob:cover'), 0);
+});
+
+test('main.js paints late covers through setSongJacket', () => {
+  const main = readFileSync(new URL('../js/main.js', import.meta.url), 'utf8');
+  assert.match(main, /function paintSongJacket\(id, url\) \{[^}]*setSongJacket\(document, id, url\)/);
+  assert.ok(!main.includes('img[data-song-jacket'));
 });

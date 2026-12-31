@@ -43,6 +43,7 @@ import {
 import {
   renderSidebarBoxes, renderBoxHero, renderDawTree, renderDawInspector, renderArcadeShowcase,
   renderSongItem, diffTier, chartForTier, updateArcadeRowTier, renderCatalogArcadeShowcase, artGradientFor, tieredCharts,
+  setSongJacket,
 } from './ui/library-views.js';
 
 // GITADORA tier colors (css/tokens.css --diff-*), for the player's cabinet HUD.
@@ -495,69 +496,79 @@ function showScreen(name) {
   if (prev === name) return;
   if (previewBarItem) dismissPreviewBar();
   else paintPreviewBar(); // Modern library: back with its picked song
-  // Purely visual transitions — run after the switch, never awaited.
-  if (settings.aesthetic === 'arcade') {
-    if (name === 'player') {
-      const song = current?.song;
-      const label = currentMeta?.label || '';
-      playStageShutter({
-        title: currentMeta?.title || song?.title || '',
-        sub: currentMeta?.artist || '',
-        tier: [label, currentMeta?.level].filter(Boolean).join(' '),
-        tierColor: TIER_COLORS[diffTier(label, 0)],
-        jacketUrl: song ? resolveSongJacketUrl(song) : null,
-        mode: 'enter',
-      });
-    } else if (prev === 'player') {
-      playStageShutter({ mode: 'exit' });
-    }
-  } else {
-    playScreenFade(screens[name]);
-  }
+  // Arcade's stage shutter is run by openChart() / leaveStage(), around this switch.
+  if (settings.aesthetic !== 'arcade') playScreenFade(screens[name]);
 }
 
-// ---- screen transitions (visual only; pointer-events: none) ----
+// ---- screen transitions ----
 
-const SHUTTER_CLASSES = ['is-closing', 'is-holding', 'is-opening', 'is-sweep', 'has-card'];
 const DEFAULT_JACKET = 'assets/default-jacket.webp';
-let _shutterTimers = [];
 let _fadeTimer = 0;
 let _fadeNode = null;
 
-function resetStageShutter() {
-  for (const t of _shutterTimers) clearTimeout(t);
-  _shutterTimers = [];
-  $('stage-shutter')?.classList.remove(...SHUTTER_CLASSES);
+// Arcade stage shutter: the blades close over the old screen, the switch (and, on the way in,
+// all the loading) happens behind them, then they open. Blocks input until they are gone.
+const SHUTTER_CLASSES = ['is-closing', 'is-holding', 'is-opening', 'has-card'];
+const SHUTTER_MS = {
+  enterClose: 260, enterHold: 400, enterOpen: 380, // enterHold: the least time the song card is readable
+  enterBeat: 250,                                  // clear view of the stage before the chart starts
+  exitClose: 320, exitHold: 120, exitOpen: 420,
+};
+const SHUTTER_REDUCED_MS = 80; // blades cross-fade instead (player.css)
+let shutterBusy = false;
+
+const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+function shutterPhase(cls, ms) {
+  const root = $('stage-shutter');
+  const t = matchMedia('(prefers-reduced-motion: reduce)').matches ? SHUTTER_REDUCED_MS : ms;
+  root.style.setProperty('--shutter-ms', `${t}ms`);
+  root.classList.remove('is-closing', 'is-holding', 'is-opening');
+  root.classList.add(cls);
+  return wait(t);
 }
 
-// Arcade: 'enter' closes the blades over a song card (170ms), holds ~160ms,
-// then opens (240ms) onto the stage; 'exit' is a 260ms card-less sweep.
-function playStageShutter({ title = '', sub = '', tier = '', tierColor = '', jacketUrl = null, mode = 'enter' } = {}) {
+// card: { title, sub, tier, tierColor, jacketUrl } on the way in, null on the way out.
+async function closeStageShutter(card = null) {
   const root = $('stage-shutter');
-  if (!root) return;
-  resetStageShutter();
-  void root.offsetWidth; // restart CSS animations when re-triggered quickly
-  const later = (ms, fn) => _shutterTimers.push(setTimeout(fn, ms));
-  if (mode === 'exit') {
-    root.classList.add('is-sweep');
-    later(260, resetStageShutter);
-    return;
+  shutterBusy = true;
+  root.classList.remove(...SHUTTER_CLASSES);
+  void root.offsetWidth; // start from the open position
+  if (card) {
+    $('shutter-title').textContent = card.title || '';
+    $('shutter-sub').textContent = card.sub || '';
+    const tierEl = $('shutter-tier');
+    tierEl.textContent = card.tier || '';
+    tierEl.hidden = !card.tier;
+    if (card.tierColor) tierEl.style.setProperty('--tier', card.tierColor);
+    else tierEl.style.removeProperty('--tier');
+    const art = $('shutter-art');
+    const src = card.jacketUrl || DEFAULT_JACKET;
+    art.onerror = () => { art.onerror = null; art.src = DEFAULT_JACKET; };
+    if (art.getAttribute('src') !== src) art.src = src;
+    root.classList.add('has-card');
   }
-  $('shutter-title').textContent = title;
-  $('shutter-sub').textContent = sub;
-  const tierEl = $('shutter-tier');
-  tierEl.textContent = tier;
-  tierEl.hidden = !tier;
-  if (tierColor) tierEl.style.setProperty('--tier', tierColor);
-  else tierEl.style.removeProperty('--tier');
-  const art = $('shutter-art');
-  const src = safeUrl(jacketUrl) || (String(jacketUrl || '').startsWith('blob:') ? jacketUrl : DEFAULT_JACKET);
-  art.onerror = () => { art.onerror = null; art.src = DEFAULT_JACKET; };
-  if (art.getAttribute('src') !== src) art.src = src;
-  root.classList.add('has-card', 'is-closing');
-  later(170, () => root.classList.replace('is-closing', 'is-holding'));
-  later(330, () => root.classList.replace('is-holding', 'is-opening'));
-  later(570, resetStageShutter);
+  await shutterPhase('is-closing', card ? SHUTTER_MS.enterClose : SHUTTER_MS.exitClose);
+  root.classList.replace('is-closing', 'is-holding');
+}
+
+async function openStageShutter(ms) {
+  await shutterPhase('is-opening', ms);
+  $('stage-shutter').classList.remove(...SHUTTER_CLASSES);
+  shutterBusy = false;
+}
+
+// The shutter element takes the pointer; this takes the keys (not browser shortcuts).
+window.addEventListener('keydown', (e) => {
+  if (!shutterBusy || e.metaKey || e.ctrlKey || e.altKey || /^F\d+$/.test(e.key)) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}, true);
+
+// Progress while a chart opens: on the shutter's song card (Arcade) and the loading overlay.
+function setLoadText(text) {
+  el.overlayText.textContent = text;
+  $('shutter-status').textContent = text;
 }
 
 // Modern / Studio: a subtle 200ms fade-in on the newly shown screen.
@@ -1208,7 +1219,6 @@ const _jacketUrlCache = new Map(); // song id -> object URL of its #PREIMAGE, or
 const _jacketPending = new Set();  // song ids whose #PREIMAGE load / iTunes lookup has started
 const _jacketLoads = new Map();    // song id -> Promise<string|null> of its #PREIMAGE object URL
 let _jacketLookupTimer = 0;
-let _showcaseJacket = { id: null, url: null }; // what the Arcade showcase was last rendered with
 
 // One stored file's blob, or null (a single keyed read, not the whole song).
 async function readSongFile(songId, path) {
@@ -1233,17 +1243,12 @@ function loadPreimageUrl(song) {
   return _jacketLoads.get(song.id);
 }
 
-// Puts a resolved jacket on the rendered rows / showcase of that song, in place (no re-render
-// unless the Arcade showcase shows the song but has no jacket <img> to update).
+// Puts a resolved jacket on every rendered card / row / showcase of that song, in place, and on
+// the now-previewing bar when it shows the song.
 function paintSongJacket(id, url) {
   if (!url) return;
-  const sel = `img[data-song-jacket="${CSS.escape(id)}"]`;
-  for (const img of document.querySelectorAll(sel)) {
-    if (img.getAttribute('src') !== url) img.src = url;
-  }
-  if (id === selectedLibSongId && settings.aesthetic === 'arcade' && !el.screenSelect.hidden
-    && _showcaseJacket.id === id && _showcaseJacket.url !== url
-    && !$('lib-arcade-showcase').querySelector(sel)) paintLibSelection();
+  setSongJacket(document, id, url);
+  if (previewBarItem?.kind === 'lib' && previewBarItem.song.id === id) paintPreviewBar();
 }
 
 async function persistCoverUrl(id, url) {
@@ -1446,11 +1451,9 @@ function paintLibSelection() {
   } else $('lib-daw-inspector').replaceChildren();
   if (aesthetic === 'arcade') {
     scheduleJacketLookup(song);
-    const jacketUrl = resolveSongJacketUrl(song);
-    _showcaseJacket = { id: song?.id ?? null, url: jacketUrl };
     renderArcadeShowcase($('lib-arcade-showcase'), {
       song, selectedChartPath: song ? selectedLibChart(song)?.path ?? null : null,
-      jacketUrl,
+      jacketUrl: resolveSongJacketUrl(song),
       hasPreimageSkin: hasMenuPreimage(),
       fmtSize, fmtLevel, songInfoText,
       onSelectChart: (s, d) => selectLibSong(s.id, { chartPath: d.path }),
@@ -2242,8 +2245,20 @@ document.addEventListener('pointerdown', (e) => {
 async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = null, autoplay = true } = {}) {
   stopPreview(); // AUDIO_CONTRACT §7: no catalog preview over chart playback
   stopYouTubeBacking(); // §8: a reload or another song never keeps the old video
+  // Arcade, coming from another screen: load behind the closed shutter instead of the overlay.
+  let shutter = null; // resolves once it is closed and the song card had its moment
+  if (settings.aesthetic === 'arcade' && el.screenPlayer.hidden) {
+    shutter = closeStageShutter({
+      title: song.title,
+      sub: song.artist || '',
+      tier: [chartInfo.label, fmtLevel(chartInfo.level)].filter(Boolean).join(' '),
+      tierColor: TIER_COLORS[diffTier(chartInfo.label || '', 0)],
+      jacketUrl: resolveSongJacketUrl(song),
+    }).then(() => wait(SHUTTER_MS.enterHold));
+  }
   try {
-    showOverlay('Loading files…');
+    setLoadText('Loading files…');
+    if (!shutter) showOverlay('Loading files…');
     if (!fileMap) {
       const stored = await getSongFiles(song.id);
       fileMap = new Map(stored.map((f) => [f.path, f.blob]));
@@ -2273,7 +2288,7 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
         refreshSteppers('tabZoom');
       };
       player.onStretchProgress = (p) => {
-        el.overlayText.textContent = `Time-stretching audio… ${Math.round(p * 100)}%`;
+        setLoadText(`Time-stretching audio… ${Math.round(p * 100)}%`);
       };
       applySettings(player);
     }
@@ -2303,7 +2318,7 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
     if (audioAt != null) at = Math.max(0, audioAt + bgmTime(dtx));
     player.setCountIn(song.countIn || null);
     const { missing, failed } = await player.load(dtx, resolve, (done, total) => {
-      el.overlayText.textContent = `Decoding audio ${done} / ${total}…`;
+      setLoadText(`Decoding audio ${done} / ${total}…`);
     });
     await loadStemKeysounds(song, fileMap, dtx, missing, failed);
     const bgmChips = dtx.chips.filter((c) => c.ch === 0x01);
@@ -2380,6 +2395,11 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
 
     el.timeTotal.textContent = fmtTime(player.duration);
     if (catalogVisible() && $('catalog-sources-dialog').open) $('catalog-sources-dialog').close();
+    if (shutter) {
+      // Now, not after the animation: iOS wants the resume close to the tap.
+      if (autoplay) player.ctx.resume().catch(() => {});
+      await shutter;
+    }
     showScreen('player');
     hideOverlay();
     if (noAudioDismissed !== song.id) noAudioDismissed = null;
@@ -2389,6 +2409,13 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
     if (lanePanel.open) buildSyncSection();
 
     if (at > 0) player.seek(at);
+    if (shutter) {
+      setPlayButton(false);
+      await openStageShutter(SHUTTER_MS.enterOpen);
+      if (autoplay) await wait(SHUTTER_MS.enterBeat);
+      // Left again, on another chart, or in a background tab: don't start.
+      if (shutterBusy || el.screenPlayer.hidden || currentDtx !== dtx || document.hidden) return;
+    }
     if (!autoplay) {
       setPlayButton(false);
       return;
@@ -2408,6 +2435,10 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
   } catch (err) {
     console.error(err);
     hideOverlay();
+    if (shutter && shutterBusy) {
+      await shutter;
+      await openStageShutter(SHUTTER_MS.enterOpen);
+    }
     notify(`Failed to load chart:\n${err.message}`);
   }
 }
@@ -2492,13 +2523,28 @@ function paintLcd(p) {
   }
 }
 
-function backToSelect() {
+function stopStage() {
   player?.pause();
   setPlayButton(false);
   stopYouTubeBacking();
   missingBgm = false;
   updatePlayerAudioUI();
+}
+
+function backToSelect() {
+  stopStage();
   showScreen('library');
+}
+
+// Back / Escape on the stage. Arcade: silent at once, then out through the shutter.
+async function leaveStage() {
+  if (settings.aesthetic !== 'arcade') { backToSelect(); return; }
+  if (shutterBusy) return;
+  stopStage();
+  await closeStageShutter();
+  showScreen('library');
+  await wait(SHUTTER_MS.exitHold);
+  await openStageShutter(SHUTTER_MS.exitOpen);
 }
 
 // ---- events ----
@@ -2515,7 +2561,7 @@ $('btn-import-folder').onclick = () => el.fileFolder.click();
 el.fileZip.onchange = () => { importZipFiles([...el.fileZip.files]); el.fileZip.value = ''; };
 el.fileFolder.onchange = () => { importFolder(el.fileFolder.files); el.fileFolder.value = ''; };
 
-$('btn-back').onclick = backToSelect;
+$('btn-back').onclick = () => leaveStage();
 
 $('btn-play').onclick = async () => {
   if (!player) return;
@@ -3970,7 +4016,7 @@ async function loadStemKeysounds(song, fileMap, dtx, missing, failed) {
     player.setStemKeysounds(null);
     return;
   }
-  el.overlayText.textContent = 'Decoding drum stems…';
+  setLoadText('Decoding drum stems…');
   const buffers = {};
   for (const [name, path] of Object.entries(sync.stems.files)) {
     if (name === 'nodrums') continue;
@@ -4865,7 +4911,7 @@ document.addEventListener('keydown', (e) => {
     else if (closeTransient()) { /* closed a popover */ }
     else if (document.querySelector('dialog[open]')) { /* native cancel closes it */ }
     else if (!el.screenPlayer.hidden && isZen()) setZen(false);
-    else if (!el.screenPlayer.hidden) backToSelect();
+    else if (!el.screenPlayer.hidden) leaveStage();
     else if (catalogVisible() && e.target.id !== 'cat-search') closeCatalog();
     return;
   }

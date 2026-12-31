@@ -136,6 +136,14 @@ test('#arcade-footer sits in .app-main after the screens with the five key hints
   assert.equal((hints.match(/class="af-key"/g) || []).length, 5);
 });
 
+test('Arcade: the chart loads behind the shutter and starts only once it has opened', () => {
+  assert.ok(ID_SET.has('shutter-status'), 'load progress on the song card');
+  const open = MAIN.slice(MAIN.indexOf('async function openChart('), MAIN.indexOf('function onPlayerFrame('));
+  const order = ['closeStageShutter(', 'player.load(', 'await shutter;', "showScreen('player')", 'await openStageShutter(', 'player.play(']
+    .map((s) => open.indexOf(s));
+  assert.ok(order.every((n, i) => n > (i ? order[i - 1] : -1)), `in order: ${order}`);
+});
+
 test('#preview-bar sits in .app (it needs --nav-w) and its cover is the play / pause button', () => {
   const bar = HTML.indexOf('<section id="preview-bar"');
   assert.ok(bar > HTML.indexOf('</main>') && bar < HTML.indexOf('<div id="stage-shutter"'), 'between </main> and the shutter');
