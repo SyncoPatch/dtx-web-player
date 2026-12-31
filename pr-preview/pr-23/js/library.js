@@ -297,6 +297,7 @@ export async function scanTree(entries, readText) {
         if (m) m.label = c.label;
       }
     }
+    xgSong({ dtxs });
     dtxs.sort((a, b) => (a.level ?? 999) - (b.level ?? 999));
     const base = boxKey || '';
     const dirOrig = dirs.get(d).orig;
@@ -472,10 +473,32 @@ export function passesFilters(song, f) {
   return true;
 }
 
-// DTX levels are written either 1–100 (#DLEVEL 65) or 1.00–9.99; compare on
-// the 0–10 scale the cards show.
+// DTX levels are written either classic 1–99.9 (#DLEVEL 65) or XG/GITADORA
+// 1.00–9.99. Everything is shown and compared on the XG scale: a classic value
+// is divided by 10 and rounded to the nearest 0.05 (0.01 above 9.80).
 export function normLevel(l) {
-  return l > 10 ? l / 10 : l;
+  if (!(l >= 10)) return l;
+  if (l >= 100) return l / 10;
+  return l > 98 ? Math.round(l * 10) / 100 : Math.round(l * 2) / 20;
+}
+
+// Converts one song's levels together: beside a classic sibling (>= 10), a
+// whole number below 10 is classic too (8 -> 0.80). Values >= 100 stay raw.
+export function toXGLevels(list) {
+  const classic = list.some((l) => l >= 10);
+  return list.map((l) => {
+    if (classic && Number.isInteger(l) && l > 0 && l < 10) return Math.round(l * 2) / 20;
+    return l >= 100 ? l : normLevel(l);
+  });
+}
+
+// Converts a song record's chart levels in place.
+export function xgSong(song) {
+  if (song?.dtxs) {
+    const levels = toXGLevels(song.dtxs.map((d) => d.level));
+    song.dtxs.forEach((d, i) => { d.level = levels[i]; });
+  }
+  return song;
 }
 
 // ---- Shift-JIS ----

@@ -9,6 +9,7 @@
 // counts: { total: Map<boxId, n>, kids: Map<parentId|null, boxId[]> }
 
 import { icon } from './icons.js';
+import { normLevel } from '../library.js';
 
 // ---- tiny pure helpers -----------------------------------------------------
 
@@ -97,7 +98,7 @@ export function diffTier(label, idx = 0) {
 const TIER_ORDER = ['bsc', 'adv', 'ext', 'mas', 'real'];
 const TIER_SHORT = { bsc: 'BSC', adv: 'ADV', ext: 'EXT', mas: 'MAS', real: 'DTX' };
 const TIER_LONG = { bsc: 'BASIC', adv: 'ADVANCED', ext: 'EXTREME', mas: 'MASTER', real: 'REAL' };
-const levelNum = (l) => (l == null ? -1 : l > 10 ? l / 10 : l);
+const levelNum = (l) => (l == null ? -1 : normLevel(l));
 
 // Charts with their tier, sorted easy → hard (stable for equal levels).
 function tieredCharts(song) {
@@ -424,7 +425,7 @@ export function renderDawTree(container, {
 
 export function renderDawInspector(container, {
   song = null, boxPath = '', fmtSize, fmtLevel, songInfoText,
-  onPlayChart, onMenu, onImage, onPdf, onExportZip,
+  onPlayChart, onMenu, onImage, onPdf, onExportZip, previewing = false, onPreview,
 } = {}) {
   if (!container) return;
   if (!song) {
@@ -434,7 +435,9 @@ export function renderDawInspector(container, {
     return;
   }
   const head = el('header', 'daw-insp-head');
-  head.append(artTile(song, 'art daw-insp-art', { badges: false }));
+  const art = artTile(song, 'art daw-insp-art', { badges: false });
+  songPreviewCover(art, song, previewing, onPreview);
+  head.append(art);
   const ht = el('div', 'daw-insp-titles');
   const title = el('h3', 'daw-insp-title', song.title || 'Untitled');
   title.title = song.title || '';
@@ -648,7 +651,7 @@ function applyPreimage(node, gradient, hasPreimageSkin) {
 export function renderArcadeShowcase(container, {
   song = null, selectedChartPath = null, activeChart = null, hasPreimageSkin = false, jacketUrl = null,
   fmtSize, fmtLevel, songInfoText,
-  onSelectChart, onPlay, onMenu, onImage, onPdf,
+  onSelectChart, onPlay, onMenu, onImage, onPdf, previewing = false, onPreview,
 } = {}) {
   if (!container) return;
   delete container.dataset.tier;
@@ -666,6 +669,7 @@ export function renderArcadeShowcase(container, {
   const cover = jacketUrlOf(song, jacketUrl);
   const jacket = artTile(song, 'art arc-jacket', { badges: false, jacket: true, jacketUrl: cover, preimage: hasPreimageSkin });
   if (!cover) applyPreimage(jacket, artGradientFor(song.title).gradient, hasPreimageSkin);
+  songPreviewCover(jacket, song, previewing, onPreview);
   const bpm = bpmText(song);
   const length = fmtDuration(song.duration ?? song.sync?.audio?.duration);
   const vitals = [['bpm', 'BPM', bpm], ['charts', 'CHARTS', String(charts.length)]];
@@ -819,6 +823,10 @@ export function renderCatalogArcadeShowcase(container, {
     img?.classList.add('arcade-cat-banner');
     img?.addEventListener('error', () => jacket.classList.remove('has-banner'));
   } else applyPreimage(jacket, artGradientFor(entry.title).gradient, hasPreimageSkin);
+  if (onPreview && canPreview !== false) {
+    previewToggle(jacket, onPreview);
+    jacket.classList.toggle('is-previewing', previewing);
+  }
   const bpmNum = Number(entry.bpm);
 
   // Nameplate + status pills.
@@ -922,8 +930,39 @@ function previewEqOverlay() {
   fx.setAttribute('aria-hidden', 'true');
   const eq = el('span', 'art-eq');
   eq.append(el('i'), el('i'), el('i'));
-  fx.append(eq);
+  fx.append(icon('play', 'icon art-fx-play'), eq);
   return fx;
+}
+
+// Makes a cover art box play / stop the preview on click, Enter or Space,
+// without triggering whatever the surrounding row or card does.
+function previewToggle(node, toggle) {
+  node.classList.add('preview-cover');
+  node.setAttribute('role', 'button');
+  node.tabIndex = 0;
+  node.title = 'Play / stop preview';
+  node.setAttribute('aria-label', node.title);
+  node.append(previewEqOverlay());
+  node.addEventListener('click', (e) => {
+    if (e.target.closest('button, a')) return;
+    e.stopPropagation();
+    toggle();
+  });
+  node.addEventListener('dblclick', (e) => e.stopPropagation());
+  node.addEventListener('keydown', (e) => {
+    if (e.target !== node || (e.key !== 'Enter' && e.key !== ' ')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggle();
+  });
+}
+
+// A cover outside the song list: main.js repaints it by data-preview-for.
+function songPreviewCover(node, song, previewing, onPreview) {
+  if (!onPreview) return;
+  previewToggle(node, () => onPreview(song));
+  node.dataset.previewFor = song.id;
+  node.classList.toggle('is-previewing', !!previewing);
 }
 
 export function renderSongItem(song, aesthetic = 'modern', {
@@ -990,8 +1029,7 @@ export function renderSongItem(song, aesthetic = 'modern', {
     li.tabIndex = 0;
     li.setAttribute('aria-selected', String(!!selected));
     const thumb = artTile(song, 'art arc-row-thumb', { badges: false, jacket: true, jacketUrl });
-    thumb.setAttribute('aria-hidden', 'true');
-    thumb.append(previewEqOverlay());
+    if (onPreviewSong) previewToggle(thumb, () => { onSelectSong?.(song); onPreviewSong(song, { toggle: true }); });
     // Right-edge tier bar: tinted by the hardest tier, banded by the tier set.
     const tierBar = el('span', 'arc-row-tier-bar');
     tierBar.setAttribute('aria-hidden', 'true');
@@ -1038,11 +1076,15 @@ export function renderSongItem(song, aesthetic = 'modern', {
   }
 
   // modern
-  li.className = 'song-card' + (previewing ? ' is-previewing' : '');
+  li.className = 'song-card' + (selected ? ' is-selected' : '') + (previewing ? ' is-previewing' : '');
+  // First click selects and previews; a click on a selected card (outside the
+  // cover, which only toggles the preview) goes to the player.
   li.addEventListener('click', (ev) => {
     if (ev.target.closest('button, a, input, label, select, textarea')) return;
     if (window.getSelection?.().toString()) return;
-    onPreviewSong?.(song, { toggle: true });
+    const d = hardestChart(song);
+    if (li.classList.contains('is-selected') && d) onOpenChart?.(song, d);
+    else { onSelectSong?.(song); onPreviewSong?.(song, { toggle: false }); }
   });
   const art = artTile(song, 'art', { jacketUrl, jacket: true });
   const hover = el('button', 'art-play');
@@ -1053,7 +1095,8 @@ export function renderSongItem(song, aesthetic = 'modern', {
   hover.append(icon('play'));
   hover.disabled = !def;
   hover.addEventListener('click', (e) => { e.stopPropagation(); if (def) onOpenChart?.(song, def); });
-  art.append(previewEqOverlay(), hover);
+  if (onPreviewSong) previewToggle(art, () => { onSelectSong?.(song); onPreviewSong(song, { toggle: true }); });
+  art.append(hover);
   const head = el('div', 'song-head');
   const title = el('span', 'song-title', song.title);
   title.title = song.title;

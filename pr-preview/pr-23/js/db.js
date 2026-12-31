@@ -12,6 +12,8 @@
 // Store "skins": { id, name, addedAt, size, fileCount }
 // Store "skinFiles": { skinId, name (lowercased basename), blob }
 
+import { xgSong } from './library.js';
+
 const DB_NAME = 'dtx-web-player';
 const DB_VERSION = 2;
 
@@ -56,7 +58,7 @@ export function openDB() {
 export async function listSongs() {
   const db = await openDB();
   const songs = await req(db.transaction('songs').objectStore('songs').getAll());
-  return songs.sort((a, b) => b.addedAt - a.addedAt);
+  return songs.map(xgSong).sort((a, b) => b.addedAt - a.addedAt);
 }
 
 export async function addSong(song, files) {
@@ -104,7 +106,7 @@ export async function patchSong(id, change, putFiles = [], deletePaths = []) {
 
 export async function getSong(id) {
   const db = await openDB();
-  return req(db.transaction('songs').objectStore('songs').get(id));
+  return xgSong(await req(db.transaction('songs').objectStore('songs').get(id)));
 }
 
 // ---- library boxes ----

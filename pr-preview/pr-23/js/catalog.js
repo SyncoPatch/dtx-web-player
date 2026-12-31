@@ -16,7 +16,7 @@
 //   packKind ('game' | 'album' | 'folder' | 'pack', or null)
 // }
 
-import { normalizeForSearch, normLevel } from './library.js';
+import { normalizeForSearch, normLevel, toXGLevels } from './library.js';
 import { parseMegaUrl } from './mega.js';
 import { createSearchEngine } from './search.js';
 import { damerauDistance, foldText } from './phonetics.js';
@@ -674,6 +674,13 @@ const LEVEL_WORDS = {
 const LX = { 1: 'bsc', 2: 'adv', 3: 'ext', 4: 'mas', 5: 'real' };
 export const PACK_KINDS = ['game', 'album', 'folder', 'pack'];
 
+// Converts an entry's { key: level } map to the XG scale in place.
+function xgLevelMap(levels) {
+  const keys = Object.keys(levels);
+  toXGLevels(keys.map((k) => levels[k])).forEach((v, i) => { levels[keys[i]] = v; });
+  return levels;
+}
+
 function makeEntry(f, source, order, { hasRelay = false } = {}) {
   const url = f.url ? String(f.url).trim() : '';
   const dl = url ? resolveDownloadUrl(url, f.filename || '', { hasRelay }) : { url: null, direct: false, host: null, reason: 'No download link listed' };
@@ -682,6 +689,7 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
     const n = parseLevel(f.levels?.[k]);
     if (n != null) levels[k] = n;
   }
+  xgLevelMap(levels);
   const norm = Object.values(levels).map(normLevel);
   const key = dl.fileId ? 'gd:' + dl.fileId : url || `${f.title}|${f.artist || ''}`;
   const size = parseNumber(f.size);
@@ -1556,7 +1564,7 @@ export function applyQualityIndex(entries, qualityIndex) {
         if (n != null) levels[k] = n;
       }
       if (Object.keys(levels).length) {
-        e.levels = levels;
+        e.levels = xgLevelMap(levels);
         e.level = Math.max(...Object.values(levels).map(normLevel));
       }
     }

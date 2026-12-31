@@ -582,8 +582,7 @@ function fmtTime(s) {
 function fmtLevel(l) {
   if (l == null) return null;
   // #DLEVEL is usually an integer out of 100; show DTXMania-style x.xx.
-  const v = l > 10 ? l / 10 : l;
-  return v.toFixed(2);
+  return normLevel(l).toFixed(2);
 }
 
 function fmtSize(bytes) {
@@ -1182,6 +1181,7 @@ function paintLibrary() {
 let libVisibleSongs = [];       // songs in the list, in display order
 let selectedLibSongId = null;   // Studio inspector / Arcade showcase song
 let selectedLibChartPath = null; // Arcade showcase difficulty (null = sticky tier)
+let libPickedId = null;         // song the user clicked (Modern: click again to play)
 let preferredLibTier = 'mas';    // GITADORA / DTXMania sticky difficulty tier
 
 function libGoToBox(id) {
@@ -1305,7 +1305,8 @@ function libSongItem(s, { pathChip = false } = {}) {
     pathChip,
     boxPathText: pathChip ? boxPathText(songBox(s)) : '',
     matchHint: hint ? matchHintBadge(hint) : null,
-    selected: settings.aesthetic !== 'modern' && s.id === selectedLibSongId,
+    // Modern has no default selection: only a song the user clicked.
+    selected: s.id === (settings.aesthetic === 'modern' ? libPickedId : selectedLibSongId),
     previewing: s.id === libPreviewId,
     preferredTier: settings.aesthetic === 'arcade' ? preferredLibTier : null,
     fmtSize, fmtLevel, songInfoText,
@@ -1346,6 +1347,7 @@ function selectLibSong(id, { chartPath = null, reveal = false } = {}) {
   if (id !== selectedLibSongId) selectedLibChartPath = chartPath;
   else if (chartPath) selectedLibChartPath = chartPath;
   selectedLibSongId = id;
+  libPickedId = id;
   if (chartPath) {
     const song = libVisibleSongs.find((s) => s.id === id);
     const idx = song?.dtxs ? song.dtxs.findIndex((d) => d.path === chartPath) : -1;
@@ -1354,9 +1356,8 @@ function selectLibSong(id, { chartPath = null, reveal = false } = {}) {
       preferredLibTier = diffTier(d.label || d.title || '', idx);
     }
   }
-  const mark = settings.aesthetic !== 'modern';
   for (const li of el.songList.querySelectorAll(':scope > li[data-song-id]')) {
-    const on = mark && li.dataset.songId === id;
+    const on = li.dataset.songId === id;
     li.classList.toggle('is-selected', on);
     if (li.hasAttribute('aria-selected')) li.setAttribute('aria-selected', String(on));
     if (on && reveal) {
@@ -1377,6 +1378,7 @@ function paintLibSelection() {
       song, boxPath: song ? boxPathText(songBox(song)) : '', fmtSize, fmtLevel, songInfoText,
       onPlayChart: openChartFromLibrary, onMenu: showCardMenu,
       onImage: openChartViewerFromLibrary, onPdf: exportChartPdfFromLibrary, onExportZip: exportSongZip,
+      previewing: !!song && song.id === libPreviewId, onPreview: (s) => toggleLibPreview(s),
     });
   } else $('lib-daw-inspector').replaceChildren();
   if (aesthetic === 'arcade') {
@@ -1391,6 +1393,7 @@ function paintLibSelection() {
       onSelectChart: (s, d) => selectLibSong(s.id, { chartPath: d.path }),
       onPlay: openChartFromLibrary, onMenu: showCardMenu,
       onImage: openChartViewerFromLibrary, onPdf: exportChartPdfFromLibrary,
+      previewing: !!song && song.id === libPreviewId, onPreview: (s) => toggleLibPreview(s),
     });
   } else $('lib-arcade-showcase').replaceChildren();
 }
@@ -2250,7 +2253,7 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
     if (dtx.artist) sub.push(dtx.artist);
     sub.push(`BPM ${shownBpm}`);
     if (chartInfo.label) sub.push(chartInfo.label);
-    const lvl = fmtLevel(dtx.level);
+    const lvl = fmtLevel(chartInfo.level ?? dtx.level);
     if (lvl) sub.push(`Lv ${lvl}`);
     el.npSub.textContent = sub.join(' · ');
 
@@ -2538,7 +2541,7 @@ async function exportChartPdfFromLibrary(song, chartInfo) {
       title: dtx.title || song.title,
       artist: dtx.artist,
       bpm,
-      level: fmtLevel(dtx.level),
+      level: fmtLevel(chartInfo.level ?? dtx.level),
       label: chartInfo.label,
     });
   } catch (err) {
@@ -2601,7 +2604,7 @@ async function openChartViewerFromLibrary(song, chartInfo) {
       title: dtx.title || song.title,
       artist: dtx.artist,
       bpm,
-      level: fmtLevel(dtx.level),
+      level: fmtLevel(chartInfo.level ?? dtx.level),
       label: chartInfo.label,
     });
   } catch (err) {
@@ -5893,7 +5896,7 @@ function paintCardActs(c) {
   push.className = 'cat-push';
   if (st === 'queued' || st === 'running') {
     const b = smallBtn(st === 'queued' ? 'Queued' : 'Cancel', () => catQueue.cancelItem(e.uid), {
-      cls: 'cat-cancel-btn' + (st === 'running' ? ' is-running' : ''),
+      cls: 'cat-act-main cat-cancel-btn' + (st === 'running' ? ' is-running' : ''),
       title: st === 'queued' ? 'Queued — click to cancel' : `${dlProgressText(it.phase ? it : null)} — click to cancel`,
     });
     if (st === 'running') {
@@ -5903,13 +5906,13 @@ function paintCardActs(c) {
     push.append(b);
   } else if (archBusy) {
     const q = document.createElement('span');
-    q.className = 'btn small cat-state-btn is-queued';
+    q.className = 'btn small cat-act-main cat-state-btn is-queued';
     q.textContent = 'Queued';
     q.title = 'Its packed ZIP is already being downloaded for another song';
     push.append(q);
   } else if (inLib) {
     const badge = document.createElement('span');
-    badge.className = 'btn small cat-badge cat-in-lib';
+    badge.className = 'btn small cat-act-main cat-badge cat-in-lib';
     badge.textContent = '✓ In library';
     push.append(badge);
   } else if (st === 'error') {
@@ -5931,7 +5934,7 @@ function paintCardActs(c) {
       push.append(none);
     }
   } else {
-    push.append(smallBtn('Download', () => enqueueCatalog([e]), { cls: 'primary', title: e.downloadUrl }));
+    push.append(smallBtn('Download', () => enqueueCatalog([e]), { cls: 'primary cat-act-main', title: e.downloadUrl }));
   }
   c.acts.replaceChildren(...nodes.filter(Boolean), push);
 }
@@ -6262,6 +6265,10 @@ function typedAudioBlob(blob, path) {
 function paintLibPreviewState() {
   for (const li of el.songList.querySelectorAll(':scope > li[data-song-id]')) {
     li.classList.toggle('is-previewing', libPreviewId != null && li.dataset.songId === String(libPreviewId));
+  }
+  // Jackets outside the list: Arcade showcase, Studio inspector.
+  for (const box of document.querySelectorAll('[data-preview-for]')) {
+    box.classList.toggle('is-previewing', libPreviewId != null && box.dataset.previewFor === String(libPreviewId));
   }
 }
 
@@ -6823,7 +6830,7 @@ $('cat-dl-filtered').onclick = () => downloadCatList(catFiltered.filter(catCanDo
 $('catq-toggle').onclick = () => {
   const ul = $('catq-list');
   ul.hidden = !ul.hidden;
-  $('catq-toggle').textContent = ul.hidden ? '▸' : '▾';
+  $('catq-toggle').querySelector('use').setAttribute('href', `icons/sprite.svg#i-chevron-${ul.hidden ? 'right' : 'down'}`);
   $('catq-toggle').setAttribute('aria-expanded', String(!ul.hidden));
   catqListSig = '';
   if (!ul.hidden) paintQueueList();
