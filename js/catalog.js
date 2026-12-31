@@ -1176,14 +1176,25 @@ function linkKey(url) {
   return r.fileId ? 'gd:' + r.fileId : String(url).trim().replace(/\/+$/, '');
 }
 
+// Two songs' catalog records ({ uid, url }) name different catalog charts: both
+// say where they came from, and neither the uid nor the link agrees.
+export function isOtherCatalogChart(a, b) {
+  if (!(a?.uid || a?.url) || !(b?.uid || b?.url)) return false;
+  if (a.uid && a.uid === b.uid) return false;
+  return !a.url || linkKey(a.url) !== linkKey(b.url);
+}
+
 // Index the library's songs for isEntryInstalled. Songs imported from the
-// catalog may carry catalog: { uid, url }; others match on title + artist.
+// catalog carry catalog: { uid, url } and match only on those; others (file
+// imports) match on title + artist. Two charters' charts of one song are
+// different downloads.
 export function buildInstalledMatcher(songs) {
   const m = { uids: new Set(), links: new Set(), pairs: new Set(), titles: new Set(), titlesNoArtist: new Set() };
   for (const s of songs || []) {
     const c = s.catalog || {};
     if (c.uid) m.uids.add(c.uid);
     for (const u of [c.url, c.downloadUrl]) { const k = linkKey(u); if (k) m.links.add(k); }
+    if (c.uid || c.url || c.downloadUrl) continue;
     const artist = songKey(s.artist);
     for (const t of [s.title, ...(s.dtxs || []).map((d) => d.title)]) {
       const k = songKey(t);

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, parseSourceInput, gvizUrl, parseGvizResponse,
   parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
-  isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
+  isEntryInstalled, isOtherCatalogChart, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
   downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, applyQualityIndex, lookupItunesPreview,
   packKeyOf, buildPacks, groupCatalogEntries, difficultyTier, difficultyHalfStep, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
@@ -879,6 +879,18 @@ test('buildInstalledMatcher: catalog uid, download link, title + artist', () => 
   const m2 = buildInstalledMatcher([{ title: 'Beta', artist: 'Someone' }]);
   assert.ok(!isEntryInstalled(b, m2));
   assert.ok(isEntryInstalled({ title: 'beta', artist: '' }, m2));
+});
+
+test('two charts of one song: downloading one leaves the other available', () => {
+  const a = { uid: 's:1', url: 'https://example.com/a.zip', title: 'Aerials', artist: 'System of a Down' };
+  const b = { ...a, uid: 's:2', url: 'https://example.com/b.zip' };
+  const m = buildInstalledMatcher([{ title: a.title, artist: a.artist, catalog: { uid: a.uid, url: a.url } }]);
+  assert.ok(isEntryInstalled(a, m));
+  assert.ok(!isEntryInstalled(b, m));
+  assert.ok(isOtherCatalogChart(a, b));
+  assert.ok(!isOtherCatalogChart(a, { ...a }));
+  assert.ok(!isOtherCatalogChart(a, { uid: 's:3', url: a.url })); // one archive listed twice
+  assert.ok(!isOtherCatalogChart(undefined, b));                  // a file import
 });
 
 // ---- download queue ----

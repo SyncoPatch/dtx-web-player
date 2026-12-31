@@ -20,7 +20,7 @@ import {
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
   applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, applyQualityIndex,
   lookupItunesPreview, lookupItunesArtwork, previewArtistAliasesFor, packKeyOf, buildPacks, groupCatalogEntries, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
-  dedupeDownloadList, filterPacks, songKey as catSongKey, archiveKey,
+  dedupeDownloadList, filterPacks, songKey as catSongKey, archiveKey, isOtherCatalogChart,
 } from './catalog.js';
 import { createSearchEngine } from './search.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
@@ -684,7 +684,10 @@ async function importTree(fallbackTitle, entries, opts = {}) {
   }
 
   const songKey = (box, folder, paths) => `${box ?? ''}\n${(folder || '').toLowerCase()}\n${[...paths].sort().join('\n')}`;
-  const have = new Set((await listSongs()).map((s) => songKey(s.box ?? null, s.folder, s.dtxs.map((d) => d.path))));
+  const have = new Map(); // songKey -> the catalog record of each song with it
+  const addHave = (key, rec) => (have.get(key) || have.set(key, []).get(key)).push(rec);
+  for (const s of await listSongs()) addHave(songKey(s.box ?? null, s.folder, s.dtxs.map((d) => d.path)), s.catalog);
+  const origin = { uid: catalogUid, url: catalogUrl };
 
   const res = { imported: 0, duplicates: 0, failed: [], boxes: newBoxes, stopped: false, songs: [] };
   for (let i = 0; i < songs.length; i++) {
@@ -692,7 +695,8 @@ async function importTree(fallbackTitle, entries, opts = {}) {
     const box = sc.boxKey == null ? base : keyToId.get(sc.boxKey) ?? base;
     const title = sc.title || fallbackTitle;
     const key = songKey(box, sc.folder, sc.dtxs.map((d) => d.path));
-    if (have.has(key)) { res.duplicates++; continue; }
+    // Another catalog entry's chart may use the same folder and file names.
+    if (have.get(key)?.some((rec) => !isOtherCatalogChart(rec, origin))) { res.duplicates++; continue; }
     if (!silent) el.overlayText.textContent = songs.length > 1 ? `Importing ${i + 1} / ${songs.length} — ${title}` : `Importing ${title}…`;
     const song = {
       id: newId(),
@@ -713,7 +717,7 @@ async function importTree(fallbackTitle, entries, opts = {}) {
     if (sc.preimagePath) song.preimagePath = sc.preimagePath; // #PREIMAGE jacket (a path in its files)
     try {
       await storeSong(song, sc.files);
-      have.add(key);
+      addHave(key, song.catalog);
       res.imported++;
       res.songs.push(song);
     } catch (err) {
