@@ -1,0 +1,307 @@
+/* ==========================================================================
+   Color modes — the 6 [data-style] × [data-mode] surface/elevation matrices.
+   Hex values for --bg match META_THEME_COLORS in js/ui/theme.js.
+   ========================================================================== */
+
+@layer themes {
+  /* ======================= MODERN ======================================= */
+  :root,
+  :root[data-style="modern"][data-mode="dark"],
+  :root[data-style="modern"]:not([data-mode]) {
+    color-scheme: dark;
+    --bg: #0f0f12;
+    --bg-gradient: radial-gradient(1100px 540px at 14% -8%, rgba(250, 77, 92, 0.06), transparent 62%);
+    --surface-1: #16161b;
+    --surface-2: #1e1e25;
+    --surface-3: #272730;
+    --glass: rgba(20, 20, 25, 0.68);
+    --glass-strong: rgba(24, 24, 30, 0.88);
+    --nav-bg: rgba(16, 16, 20, 0.80);
+    --input-bg: rgba(255, 255, 255, 0.06);
+    --hover: rgba(255, 255, 255, 0.055);
+    --pressed: rgba(255, 255, 255, 0.095);
+    --border: rgba(255, 255, 255, 0.075);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #f3f3f6;
+    --text-2: #a0a0ad;
+    --text-3: #6c6c78;
+    --accent: #fa4d5c;
+    --accent-hover: #ff6472;
+    --accent-soft: rgba(250, 77, 92, 0.14);
+    --accent-contrast: #ffffff;
+    --accent-2: #ff8a65;
+    --accent-3: #4fd1c5;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --danger: #ff5d6c;
+    --danger-soft: rgba(255, 93, 108, 0.14);
+    --focus-ring: rgba(250, 77, 92, 0.68);
+    --scrim: rgba(4, 6, 10, 0.56);
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.38);
+    --shadow-3: 0 24px 64px rgba(0, 0, 0, 0.55);
+    --glow-accent: 0 0 0 1px rgba(250, 77, 92, 0.24), 0 8px 24px rgba(250, 77, 92, 0.16);
+    --stage-bg: #0f0f12;
+    --elev-card: 0 1px 2px rgba(0, 0, 0, 0.30), 0 6px 18px rgba(0, 0, 0, 0.28);
+    --art-shadow: 0 8px 22px rgba(0, 0, 0, 0.44);
+  }
+
+  :root[data-style="modern"][data-mode="light"],
+  :root:not([data-style])[data-mode="light"] {
+    color-scheme: light;
+    --bg: #f8f7f5;
+    --bg-gradient: radial-gradient(1100px 540px at 12% -8%, rgba(217, 43, 75, 0.045), transparent 60%);
+    --surface-1: #ffffff;
+    --surface-2: #f3f1ee;
+    --surface-3: #e8e5e0;
+    --glass: rgba(255, 255, 255, 0.74);
+    --glass-strong: rgba(255, 255, 255, 0.92);
+    --nav-bg: rgba(244, 242, 238, 0.82);
+    --input-bg: rgba(20, 18, 16, 0.045);
+    --hover: rgba(20, 18, 16, 0.045);
+    --pressed: rgba(20, 18, 16, 0.085);
+    --border: rgba(20, 18, 16, 0.09);
+    --border-strong: rgba(20, 18, 16, 0.18);
+    --text: #141418;
+    --text-2: #585864;
+    --text-3: #838391;
+    --accent: #d92b4b;
+    --accent-hover: #be213e;
+    --accent-soft: rgba(217, 43, 75, 0.10);
+    --accent-contrast: #ffffff;
+    --accent-2: #e06a4b;
+    --accent-3: #0f9488;
+    --ok: #059669;
+    --warn: #b45309;
+    --danger: #dc2638;
+    --danger-soft: rgba(220, 38, 56, 0.10);
+    --focus-ring: rgba(217, 43, 75, 0.52);
+    --scrim: rgba(20, 18, 16, 0.34);
+    --shadow-1: 0 1px 2px rgba(20, 18, 16, 0.06);
+    --shadow-2: 0 8px 24px rgba(20, 18, 16, 0.08);
+    --shadow-3: 0 24px 60px rgba(20, 18, 16, 0.15);
+    --glow-accent: 0 0 0 1px rgba(217, 43, 75, 0.18), 0 8px 22px rgba(217, 43, 75, 0.10);
+    --stage-bg: #f8f7f5;
+    --elev-card: 0 1px 2px rgba(15, 23, 42, 0.06), 0 6px 18px rgba(15, 23, 42, 0.07);
+    --art-shadow: 0 8px 20px rgba(20, 18, 16, 0.14);
+    --diff-real: #334155;
+    --diff-on: #ffffff;
+  }
+
+  /* ======================= STUDIO ======================================= */
+  :root[data-style="studio"][data-mode="dark"],
+  :root[data-style="studio"]:not([data-mode]) {
+    color-scheme: dark;
+    --bg: #0c0e12;
+    --bg-gradient: none;
+    --surface-1: #13161b;
+    --surface-2: #191c22;
+    --surface-3: #22262d;
+    --glass: #13161b;
+    --glass-strong: #191c22;
+    --nav-bg: #0f1115;
+    --input-bg: #0a0b0e;
+    --hover: rgba(255, 255, 255, 0.05);
+    --pressed: rgba(255, 255, 255, 0.09);
+    --border: #262a32;
+    --border-strong: #353a44;
+    --text: #e6e8ec;
+    --text-2: #9aa1ad;
+    --text-3: #666d79;
+    --accent: #f59e0b;
+    --accent-hover: #fbb13c;
+    --accent-soft: rgba(245, 158, 11, 0.14);
+    --accent-contrast: #1a1205;
+    --accent-2: #38bdf8;
+    --accent-3: #4ade80;
+    --ok: #4ade80;
+    --warn: #f59e0b;
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.12);
+    --focus-ring: rgba(56, 189, 248, 0.75);
+    --scrim: rgba(0, 0, 0, 0.62);
+    --shadow-1: 0 1px 0 rgba(0, 0, 0, 0.5);
+    --shadow-2: 0 4px 14px rgba(0, 0, 0, 0.5);
+    --shadow-3: 0 16px 40px rgba(0, 0, 0, 0.6);
+    --glow-accent: 0 0 0 1px rgba(245, 158, 11, 0.35);
+    --stage-bg: #000000;
+    /* Recessed LCD readouts (transport time, BPM, inspector values). */
+    --lcd-bg: #07090b;
+    --lcd-text: #9be7ff;
+    --lcd-text-dim: rgba(155, 231, 255, 0.45);
+    --lcd-border: #2a2f37;
+    --lcd-inset: inset 0 1px 2px rgba(0, 0, 0, 0.7);
+    --hairline: #20242b;
+    --pane-bg: #101216;
+    --pane-head-bg: #15181d;
+  }
+
+  :root[data-style="studio"][data-mode="light"] {
+    color-scheme: light;
+    --bg: #eeede7;
+    --bg-gradient: none;
+    --surface-1: #faf9f5;
+    --surface-2: #f4f3ee;
+    --surface-3: #e7e5dd;
+    --glass: #faf9f5;
+    --glass-strong: #faf9f5;
+    --nav-bg: #e6e4dc;
+    --input-bg: #ffffff;
+    --hover: rgba(28, 25, 23, 0.05);
+    --pressed: rgba(28, 25, 23, 0.09);
+    --border: #d6d3c9;
+    --border-strong: #b9b5a8;
+    --text: #1c1917;
+    --text-2: #57534e;
+    --text-3: #78716c;
+    --accent: #b45309;
+    --accent-hover: #92400e;
+    --accent-soft: rgba(180, 83, 9, 0.10);
+    --accent-contrast: #ffffff;
+    --accent-2: #0369a1;
+    --accent-3: #15803d;
+    --ok: #15803d;
+    --warn: #b45309;
+    --danger: #b91c1c;
+    --danger-soft: rgba(185, 28, 28, 0.08);
+    --focus-ring: rgba(3, 105, 161, 0.60);
+    --scrim: rgba(28, 25, 23, 0.32);
+    --shadow-1: 0 1px 0 rgba(28, 25, 23, 0.10);
+    --shadow-2: 0 4px 14px rgba(28, 25, 23, 0.10);
+    --shadow-3: 0 16px 40px rgba(28, 25, 23, 0.18);
+    --glow-accent: 0 0 0 1px rgba(180, 83, 9, 0.30);
+    --stage-bg: #eeede7;
+    --lcd-bg: #dfe3d3;
+    --lcd-text: #1f2a16;
+    --lcd-text-dim: rgba(31, 42, 22, 0.50);
+    --lcd-border: #b9b5a8;
+    --lcd-inset: inset 0 1px 2px rgba(28, 25, 23, 0.18);
+    --hairline: #dcd9cf;
+    --pane-bg: #f4f3ee;
+    --pane-head-bg: #e9e7e0;
+    --diff-bsc: #0274b8;
+    --diff-adv: #a86800;
+    --diff-ext: #c41e30;
+    --diff-mas: #8a2bc2;
+    --diff-real: #44403c;
+    --diff-on: #ffffff;
+  }
+
+  /* ======================= ARCADE ======================================= */
+  /* Konasute / NEX+AGE: flat smoked-steel frosted glass, brushed-silver
+     hairlines, restrained warm gold accent, cool steel-blue secondary. */
+  :root[data-style="arcade"][data-mode="dark"],
+  :root[data-style="arcade"]:not([data-mode]) {
+    color-scheme: dark;
+    --bg: #0a0c12;
+    --bg-gradient: none;
+    --surface-1: rgba(15, 18, 26, 0.78);
+    --surface-2: rgba(22, 26, 36, 0.84);
+    --surface-3: rgba(30, 36, 48, 0.90);
+    --glass: rgba(15, 18, 26, 0.72);
+    --glass-strong: rgba(15, 18, 26, 0.90);
+    --nav-bg: rgba(12, 15, 22, 0.82);
+    --input-bg: rgba(255, 255, 255, 0.05);
+    --hover: rgba(196, 210, 228, 0.07);
+    --pressed: rgba(196, 210, 228, 0.12);
+    --border: rgba(168, 182, 202, 0.22);
+    --border-strong: rgba(196, 210, 228, 0.42);
+    --border-w: 1px;
+    --radius-sm: 3px;
+    --radius-md: 4px;
+    --radius-lg: 6px;
+    --text: #f0f4fa;
+    --text-2: #9aa8bc;
+    --text-3: #64748b;
+    --accent: #f0c929;
+    --accent-hover: #f6d655;
+    --accent-soft: rgba(240, 201, 41, 0.14);
+    --accent-contrast: #0d1018;
+    --accent-2: #5b9cf0;
+    --accent-3: #8fd3a8;
+    --ok: #5fd08a;
+    --warn: #f0c929;
+    --danger: #f2606c;
+    --danger-soft: rgba(242, 96, 108, 0.14);
+    --focus-ring: rgba(240, 201, 41, 0.75);
+    --scrim: rgba(4, 6, 10, 0.64);
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45);
+    --shadow-2: 0 6px 18px rgba(0, 0, 0, 0.40);
+    --shadow-3: 0 18px 44px rgba(0, 0, 0, 0.55);
+    --glow-accent: 0 0 0 1px rgba(240, 201, 41, 0.55);
+    --stage-bg: #000000;
+    --glass-filter: blur(14px) saturate(135%);
+    /* Difficulty strips (muted cabinet colors). */
+    --strip-bsc: #4aa8f0;
+    --strip-adv: #f0c929;
+    --strip-ext: #f2606c;
+    --strip-mas: #b67cf0;
+    --strip-real: #c4d0e0;
+    /* Brushed-steel hairlines (header / footer edges). */
+    --neon-edge: linear-gradient(90deg, transparent, rgba(196, 210, 228, 0.34) 20%, rgba(196, 210, 228, 0.34) 80%, transparent);
+    --diag-accent: none;
+    /* Shared by .app-nav and the Player's .player-top. Active tab: dark
+       smoked steel + gold edge (aesthetics.css), not a solid gold fill. */
+    --chrome-bg: rgba(12, 15, 22, 0.84);
+    --chrome-active: linear-gradient(180deg, rgba(40, 44, 54, 0.94), rgba(24, 28, 36, 0.96));
+    --chrome-active-text: #f4f7fc;
+    --chrome-active-edge: #f0c929;
+  }
+
+  /* Refined GALAXY WAVE luminous broadcast: frosted pearl glass, 1px indigo
+     hairlines, warm amber accent, royal indigo-slate chrome. */
+  :root[data-style="arcade"][data-mode="light"] {
+    color-scheme: light;
+    --bg: #f4f6fc;
+    --bg-gradient: none;
+    --surface-1: rgba(255, 255, 255, 0.80);
+    --surface-2: rgba(255, 255, 255, 0.90);
+    --surface-3: #eef1fb;
+    --glass: rgba(255, 255, 255, 0.76);
+    --glass-strong: rgba(255, 255, 255, 0.92);
+    --nav-bg: rgba(255, 255, 255, 0.82);
+    --input-bg: rgba(255, 255, 255, 0.86);
+    --hover: rgba(46, 58, 140, 0.06);
+    --pressed: rgba(46, 58, 140, 0.11);
+    --border: rgba(52, 66, 134, 0.18);
+    --border-strong: rgba(52, 66, 134, 0.34);
+    --border-w: 1px;
+    --text: #141828;
+    --text-2: #475270;
+    --text-3: #7682a0;
+    --accent: #e07b24;
+    --accent-hover: #c8691a;
+    --accent-soft: rgba(224, 123, 36, 0.12);
+    --accent-contrast: #ffffff;
+    --accent-2: #2e3a8c;
+    --accent-3: #1f8a70;
+    --ok: #15803d;
+    --warn: #a15c07;
+    --danger: #c0263a;
+    --danger-soft: rgba(192, 38, 58, 0.10);
+    --focus-ring: rgba(224, 123, 36, 0.70);
+    --scrim: rgba(20, 24, 40, 0.34);
+    --shadow-1: 0 1px 2px rgba(20, 28, 64, 0.06);
+    --shadow-2: 0 2px 10px rgba(20, 28, 64, 0.06);
+    --shadow-3: 0 16px 40px rgba(20, 28, 64, 0.14);
+    --glow-accent: 0 0 0 1px rgba(224, 123, 36, 0.55);
+    --stage-bg: #f4f6fc;
+    --glass-filter: blur(14px) saturate(140%);
+    --strip-bsc: #1d6fb8;
+    --strip-adv: #b07a00;
+    --strip-ext: #c0263a;
+    --strip-mas: #7a3cc0;
+    --strip-real: #475270;
+    --neon-edge: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.28) 20%, rgba(255, 255, 255, 0.28) 80%, transparent);
+    --diag-accent: none;
+    --diff-bsc: #1d6fb8;
+    --diff-adv: #a86800;
+    --diff-ext: #c0263a;
+    --diff-mas: #7a3cc0;
+    --diff-real: #334155;
+    --diff-on: #ffffff;
+    --chrome-bg: rgba(36, 44, 108, 0.92);
+    --chrome-active: #e07b24;
+    --chrome-active-text: #ffffff;
+  }
+}

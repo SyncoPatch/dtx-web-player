@@ -8,7 +8,7 @@ import { parseDTX, decodeText } from './dtx.js';
 import {
   listSongs, addSong, patchSong, getSong, deleteSong, getSongFiles, listFileMeta,
   listSkins, addSkin, deleteSkin, getBoxes, updateBoxes,
-  getCatalogCache, putCatalogCache, deleteCatalogCache,
+  getCatalogCache, putCatalogCache, deleteCatalogCache, openDB,
 } from './db.js';
 import {
   normPath, dirname, basename, makeResolver, scanTree,
@@ -19,8 +19,8 @@ import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, resolveOneDriveDownloadUrl, parseSourceInput, fetchCatalogSource,
   resolveGoogleDriveDownloadUrl, distinctCharters, buildInstalledMatcher, isEntryInstalled, filterCatalog, createDownloadQueue,
   applyRelayAvailability, resolveRelayDownloadUrl, downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, applyQualityIndex,
-  lookupItunesPreview, previewArtistAliasesFor, packKeyOf, buildPacks, groupCatalogEntries, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
-  dedupeDownloadList, filterPacks, songKey as catSongKey, archiveKey,
+  lookupItunesPreview, lookupItunesArtwork, previewArtistAliasesFor, packKeyOf, buildPacks, groupCatalogEntries, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
+  dedupeDownloadList, filterPacks, songKey as catSongKey, archiveKey, isOtherCatalogChart,
 } from './catalog.js';
 import { createSearchEngine } from './search.js';
 import { Player, NOTE_TYPES, LANE_IDS, GROUP_RULES, defaultColors, defaultDisplay } from './player.js';
@@ -33,8 +33,34 @@ import { assignFeet, kickKey, pedalKey, DEFAULT_FEET, CH_BD, CH_LBD, CH_LP } fro
 import { SoundBank } from './audio.js';
 import { createYouTubeBacking, parseYouTubeId } from './ytback.js'; // the IFrame API itself loads lazily
 import { ROLES, listModels, removeModel, installFromFiles, installFromUrl, opfsAvailable } from './models.js';
+import { applyAppTheme, canvasThemeFor, DEFAULT_AESTHETIC, DEFAULT_MODE, normalizeTheme } from './ui/theme.js';
+import { icon } from './ui/icons.js';
+import { toast, confirmDialog, promptDialog } from './ui/dialogs.js';
+import {
+  initShell, setScreen, setPlaying, setZen, isZen, closeTransient,
+  setFilterCount, initTablist, selectTab, syncRangeFill, refreshRangeFills, setConsoleOpen,
+  togglePopover,
+} from './ui/shell.js';
+import {
+  renderSidebarBoxes, renderBoxHero, renderDawTree, renderDawInspector, renderArcadeShowcase,
+  renderSongItem, diffTier, chartForTier, updateArcadeRowTier, renderCatalogArcadeShowcase, artGradientFor, tieredCharts,
+  setSongJacket,
+} from './ui/library-views.js';
+
+// GITADORA tier colors (css/tokens.css --diff-*), for the player's cabinet HUD.
+const TIER_COLORS = { bsc: '#3fb8ff', adv: '#ffc02e', ext: '#ff4a5c', mas: '#c45cff', real: '#e8e8f0' };
+const CONSOLE_WIDE = '(min-width: 960px)';
 
 const $ = (id) => document.getElementById(id);
+
+// Non-blocking feedback (replaces window.alert). Failures stay up longer.
+function notify(message, tone) {
+  const text = String(message ?? '');
+  const t = tone || (/fail|couldn|could not|can’t|can't|cannot|isn’t ready|doesn’t look|no longer|missing|error/i.test(text) ? 'error'
+    : /warning/i.test(text) ? 'warn'
+      : /^(imported|exported|removed|saved)/i.test(text) ? 'ok' : 'info');
+  return toast(text, { tone: t });
+}
 
 // ---- multilingual search (aliases, CJK readings, catalog search index) ----
 // One engine for catalog and library. Dictionaries load lazily, once each, in
@@ -184,6 +210,7 @@ function newId() {
 
 const el = {
   screenSelect: $('screen-select'),
+  screenCatalog: $('screen-catalog'),
   screenPlayer: $('screen-player'),
   songList: $('song-list'),
   emptyHint: $('empty-hint'),
@@ -209,8 +236,12 @@ let current = null;      // { song, chartInfo, fileMap } of the open chart
 // ---- persisted playback settings ----
 
 const SETTINGS_KEY = 'dtx-settings';
+// Tab strip: tabPos is what's showing ('off' or a dock); tabDock is the
+// remembered side it returns to when switched back on.
+const TAB_DOCKS = ['bottom', 'top', 'right', 'left'];
+const TAB_DOCK_LABELS = { bottom: 'Bottom', top: 'Top', right: 'Right', left: 'Left' };
 const settings = {
-  scroll: 1, playSpeed: 1, offsetMs: 0, tabPos: 'off', tabZoom: 1,
+  scroll: 1, playSpeed: 1, offsetMs: 0, tabPos: 'off', tabDock: 'bottom', tabZoom: 1,
   volMaster: 0.9, volBgm: 1, volNotes: 1,
   groups: { lc: false, lp: false, ft: false, rd: false },
   laneOrder: [...LANE_IDS],
@@ -221,7 +252,11 @@ const settings = {
   gpFeet: { kickSplit: true, hhClose: true }, // last choice in the GP import dialog
   keepVideos: false, // store BGA videos found in imports (they aren't played)
   libSort: 'title',  // library order: title | artist | level | bpm | added
+  libView: 'grid',   // library layout: grid | list
+  libTier: null,     // Modern: last difficulty tier picked (null = start on the hardest)
   volClick: 0.8,     // count-in click volume (the count-in itself is per song)
+  aesthetic: DEFAULT_AESTHETIC, // interface style: modern | studio | arcade
+  mode: DEFAULT_MODE,           // color mode: dark | light (high-contrast)
 };
 try {
   const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
@@ -233,11 +268,103 @@ try {
     hiddenLanes: Array.isArray(saved.hiddenLanes) ? saved.hiddenLanes : [],
     // Migrate the old full-screen tab mode to the bottom strip.
     tabPos: saved.tabPos ?? (saved.view === 'tab' ? 'bottom' : 'off'),
+    tabDock: TAB_DOCKS.includes(saved.tabDock) ? saved.tabDock
+      : TAB_DOCKS.includes(saved.tabPos) ? saved.tabPos : 'bottom',
   });
 } catch { /* keep defaults */ }
+if (settings.tabPos !== 'off' && !TAB_DOCKS.includes(settings.tabPos)) settings.tabPos = 'off';
+Object.assign(settings, normalizeTheme(settings.aesthetic, settings.mode));
+// Studio DAW is hidden from the pickers until it pairs with the chart editor.
+if (settings.aesthetic === 'studio') settings.aesthetic = 'modern';
+if (settings.libView !== 'list') settings.libView = 'grid';
+// Appearance applies at once on boot (index.html pre-applies it before first paint).
+applyAppTheme({ aesthetic: settings.aesthetic, mode: settings.mode });
 
 function saveSettings() {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch { /* storage blocked: settings stay for this session */ }
+}
+
+// ---- appearance (aesthetic × mode) ----
+
+const canvasTheme = () => canvasThemeFor(settings.aesthetic, settings.mode);
+
+function paintAppearanceControls() {
+  for (const r of document.querySelectorAll('input[name="aesthetic"]')) r.checked = r.value === settings.aesthetic;
+  for (const r of document.querySelectorAll('input[name="mode"]')) r.checked = r.value === settings.mode;
+  for (const o of document.querySelectorAll('.theme-option, .empty-style-card')) o.dataset.modePreview = settings.mode;
+  for (const b of document.querySelectorAll('[data-onboarding-style]')) {
+    b.setAttribute('aria-pressed', String(b.dataset.onboardingStyle === settings.aesthetic));
+  }
+  const light = settings.mode === 'light';
+  const t = $('btn-theme-mode');
+  if (t) {
+    t.setAttribute('aria-pressed', String(light));
+    t.title = light ? 'Switch to Dark' : 'Switch to Light / High-Contrast';
+    t.replaceChildren(icon(light ? 'moon' : 'sun'));
+    const label = document.createElement('span');
+    label.className = 'nav-label';
+    label.textContent = light ? 'Dark' : 'Light / HC';
+    t.append(label);
+  }
+}
+
+let themeSwitchTimer = 0;
+
+// Updates the DOM, the player canvas and an open chart image live. A real
+// look change animates (View Transition, else a CSS fallback) unless the
+// user prefers reduced motion or a chart is playing on stage.
+function setAppearance({ aesthetic = settings.aesthetic, mode = settings.mode } = {}) {
+  const commit = () => {
+    const prevAesthetic = settings.aesthetic;
+    Object.assign(settings, applyAppTheme({ aesthetic, mode, player }));
+    saveSettings();
+    paintAppearanceControls();
+    if (settings.aesthetic !== prevAesthetic) {
+      // Each style has its own library layout: rebuild it live.
+      paintLibrary();
+      lcdOn = settings.aesthetic === 'studio';
+      resetLcd();
+      // Studio docks the DAW console beside the stage on wide viewports.
+      if (settings.aesthetic === 'studio' && matchMedia(CONSOLE_WIDE).matches) setConsoleOpen(true);
+      // Arcade menus wear the skin's 5_* art: decode it now if the player
+      // hasn't yet (applySkin then sets the vars), else just toggle the vars.
+      if (settings.aesthetic === 'arcade' && (settings.skinId || null) !== loadedSkinId) applySkin();
+      else applySkinMenuVars();
+      if (catalogVisible()) paintCatalogArcadeShowcase();
+      paintCatBatch(); // Arcade swaps Select visible for the Select-mode toggle
+    }
+    if (!$('chart-view-panel').hidden && viewerDtx) {
+      import('./chartview.js')
+        .then(({ renderChartView }) => renderChartView($('chart-view'), viewerDtx, chartViewerOpts()))
+        .catch((err) => console.warn('chart image re-theme failed', err));
+    }
+  };
+  if (aesthetic === settings.aesthetic && mode === settings.mode) {
+    commit();
+    return;
+  }
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const playingOnStage = !el.screenPlayer.hidden && !!player?.playing;
+  const root = document.documentElement;
+  if (!reduced && !playingOnStage && typeof document.startViewTransition === 'function') {
+    root.classList.add('is-theme-vt');
+    try {
+      const vt = document.startViewTransition(commit);
+      vt.finished.finally(() => root.classList.remove('is-theme-vt')).catch(() => {});
+    } catch {
+      root.classList.remove('is-theme-vt');
+      commit();
+    }
+  } else if (!reduced) {
+    root.classList.add('is-theme-switching');
+    commit();
+    clearTimeout(themeSwitchTimer);
+    themeSwitchTimer = setTimeout(() => root.classList.remove('is-theme-switching'), 260);
+  } else {
+    commit();
+  }
 }
 
 // Per-chart display offsets (ms), added on top of the global offsetMs.
@@ -284,6 +411,7 @@ async function applySkin() {
   const id = settings.skinId || null;
   if (id === loadedSkinId) {
     player?.setSkin(currentSkin);
+    applySkinMenuVars();
     return;
   }
   const gen = ++skinGen;
@@ -296,20 +424,174 @@ async function applySkin() {
     }
   }
   if (gen !== skinGen) { next?.dispose(); return; } // superseded
-  currentSkin?.dispose();
+  const prev = currentSkin;
   currentSkin = next;
   loadedSkinId = next ? id : null;
   player?.setSkin(currentSkin);
+  // Swap the CSS menu art before revoking the old skin's blob: URLs.
+  applySkinMenuVars();
+  prev?.dispose();
 }
+
+// DTXManiaNX song-select art (5_*.png) as CSS custom properties, Arcade only.
+const MENU_SKIN_VARS = {
+  bg: '--skin-menu-bg', header: '--skin-header-img', footer: '--skin-footer-img',
+  status: '--skin-status-img', preimage: '--skin-preimage',
+  barScore: '--skin-bar-score', barSelected: '--skin-bar-selected',
+  barBox: '--skin-bar-box', barBoxSelected: '--skin-bar-box-selected',
+  diffPanel: '--skin-diff-panel', historyPanel: '--skin-history-panel', bpmPanel: '--skin-bpm-panel',
+};
+function applySkinMenuVars() {
+  const urls = settings.aesthetic === 'arcade' ? currentSkin?.getMenuUrls?.() : null;
+  const root = document.documentElement;
+  let any = false;
+  for (const [k, cssVar] of Object.entries(MENU_SKIN_VARS)) {
+    if (urls?.[k]) {
+      root.style.setProperty(cssVar, `url("${urls[k]}")`);
+      any = true;
+    } else root.style.removeProperty(cssVar);
+  }
+  if (any) root.dataset.hasMenuSkin = 'true';
+  else delete root.dataset.hasMenuSkin;
+  // Jackets read hasPreimageSkin at render time.
+  if (settings.aesthetic === 'arcade') {
+    paintLibSelection();
+    if (catalogVisible()) paintCatalogArcadeShowcase();
+  }
+}
+const hasMenuPreimage = () => Boolean(settings.aesthetic === 'arcade' && currentSkin?.getMenuUrls?.()?.preimage);
 
 // ---- helpers ----
 
+// The overlay is a manual popover where supported, so progress stays visible
+// above an open modal (Settings → skin / model import).
+const canPopover = 'showPopover' in HTMLElement.prototype;
+if (canPopover) el.overlay.setAttribute('popover', 'manual');
 function showOverlay(text) {
   el.overlayText.textContent = text;
   el.overlay.hidden = false;
+  if (canPopover) {
+    try {
+      if (el.overlay.matches(':popover-open')) el.overlay.hidePopover();
+      el.overlay.showPopover();
+    } catch { /* not supported here */ }
+  }
 }
 function hideOverlay() {
   el.overlay.hidden = true;
+  if (canPopover && el.overlay.matches(':popover-open')) el.overlay.hidePopover();
+}
+
+// ---- screens ----
+
+// What #preview-bar shows: { kind: 'lib', song } | { kind: 'cat', entry } | null.
+// Up here so a showScreen() during startup can read it.
+let previewBarItem = null;
+
+const SCREEN_EL = () => ({ library: el.screenSelect, catalog: el.screenCatalog, player: el.screenPlayer });
+function showScreen(name) {
+  const screens = SCREEN_EL();
+  const prev = Object.keys(screens).find((k) => !screens[k].hidden) || null;
+  for (const [key, node] of Object.entries(screens)) node.hidden = key !== name;
+  setScreen(name);
+  if (prev === name) return;
+  paintSongOptions();
+  if (previewBarItem) dismissPreviewBar();
+  else paintPreviewBar(); // Modern library: back with its picked song
+  // Arcade's stage shutter is run by openChart() / leaveStage(), around this switch.
+  if (settings.aesthetic !== 'arcade') playScreenFade(screens[name]);
+}
+
+// ---- screen transitions ----
+
+const DEFAULT_JACKET = 'assets/default-jacket.webp';
+let _fadeTimer = 0;
+let _fadeNode = null;
+
+// Arcade stage shutter: the blades close over the old screen, the switch (and, on the way in,
+// all the loading) happens behind them, then they open. Blocks input until they are gone.
+const SHUTTER_CLASSES = ['is-closing', 'is-holding', 'is-opening', 'has-card'];
+const SHUTTER_MS = {
+  enterClose: 260, enterHold: 400, enterOpen: 380, // enterHold: the least time the song card is readable
+  enterBeat: 250,                                  // clear view of the stage before the chart starts
+  exitClose: 320, exitHold: 120, exitOpen: 420,
+};
+const SHUTTER_REDUCED_MS = 80; // blades cross-fade instead (player.css)
+let shutterBusy = false;
+
+const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+function shutterPhase(cls, ms) {
+  const root = $('stage-shutter');
+  const t = matchMedia('(prefers-reduced-motion: reduce)').matches ? SHUTTER_REDUCED_MS : ms;
+  root.style.setProperty('--shutter-ms', `${t}ms`);
+  root.classList.remove('is-closing', 'is-holding', 'is-opening');
+  root.classList.add(cls);
+  return wait(t);
+}
+
+// card: { title, sub, tier, tierColor, jacketUrl } on the way in, null on the way out.
+async function closeStageShutter(card = null) {
+  const root = $('stage-shutter');
+  shutterBusy = true;
+  root.classList.remove(...SHUTTER_CLASSES);
+  void root.offsetWidth; // start from the open position
+  if (card) {
+    $('shutter-title').textContent = card.title || '';
+    $('shutter-sub').textContent = card.sub || '';
+    const tierEl = $('shutter-tier');
+    tierEl.textContent = card.tier || '';
+    tierEl.hidden = !card.tier;
+    if (card.tierColor) tierEl.style.setProperty('--tier', card.tierColor);
+    else tierEl.style.removeProperty('--tier');
+    const art = $('shutter-art');
+    const src = card.jacketUrl || DEFAULT_JACKET;
+    art.onerror = () => { art.onerror = null; art.src = DEFAULT_JACKET; };
+    if (art.getAttribute('src') !== src) art.src = src;
+    root.classList.add('has-card');
+  }
+  await shutterPhase('is-closing', card ? SHUTTER_MS.enterClose : SHUTTER_MS.exitClose);
+  root.classList.replace('is-closing', 'is-holding');
+}
+
+async function openStageShutter(ms) {
+  await shutterPhase('is-opening', ms);
+  $('stage-shutter').classList.remove(...SHUTTER_CLASSES);
+  shutterBusy = false;
+}
+
+// The shutter element takes the pointer; this takes the keys (not browser shortcuts).
+window.addEventListener('keydown', (e) => {
+  if (!shutterBusy || e.metaKey || e.ctrlKey || e.altKey || /^F\d+$/.test(e.key)) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}, true);
+
+// Progress while a chart opens: on the shutter's song card (Arcade) and the loading overlay.
+function setLoadText(text) {
+  el.overlayText.textContent = text;
+  $('shutter-status').textContent = text;
+}
+
+// Modern / Studio: a subtle 200ms fade-in on the newly shown screen.
+function playScreenFade(node) {
+  clearTimeout(_fadeTimer);
+  _fadeNode?.classList.remove('is-entering');
+  if (!node) return;
+  void node.offsetWidth;
+  node.classList.add('is-entering');
+  _fadeNode = node;
+  _fadeTimer = setTimeout(() => { node.classList.remove('is-entering'); _fadeNode = null; }, 220);
+}
+
+// Play/Pause hero button (icon + accessible label) and .app[data-playing].
+function setPlayButton(playing) {
+  const b = el.btnPlay;
+  b.setAttribute('aria-pressed', String(!!playing));
+  b.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+  b.title = playing ? 'Pause (Space)' : 'Play (Space)';
+  b.replaceChildren(icon(playing ? 'pause' : 'play'));
+  setPlaying(!!playing && !el.screenPlayer.hidden);
 }
 
 function fmtTime(s) {
@@ -320,8 +602,7 @@ function fmtTime(s) {
 function fmtLevel(l) {
   if (l == null) return null;
   // #DLEVEL is usually an integer out of 100; show DTXMania-style x.xx.
-  const v = l > 10 ? l / 10 : l;
-  return v.toFixed(2);
+  return normLevel(l).toFixed(2);
 }
 
 function fmtSize(bytes) {
@@ -423,15 +704,19 @@ async function importTree(fallbackTitle, entries, opts = {}) {
   }
 
   const songKey = (box, folder, paths) => `${box ?? ''}\n${(folder || '').toLowerCase()}\n${[...paths].sort().join('\n')}`;
-  const have = new Set((await listSongs()).map((s) => songKey(s.box ?? null, s.folder, s.dtxs.map((d) => d.path))));
+  const have = new Map(); // songKey -> the catalog record of each song with it
+  const addHave = (key, rec) => (have.get(key) || have.set(key, []).get(key)).push(rec);
+  for (const s of await listSongs()) addHave(songKey(s.box ?? null, s.folder, s.dtxs.map((d) => d.path)), s.catalog);
+  const origin = { uid: catalogUid, url: catalogUrl };
 
-  const res = { imported: 0, duplicates: 0, failed: [], boxes: newBoxes, stopped: false };
+  const res = { imported: 0, duplicates: 0, failed: [], boxes: newBoxes, stopped: false, songs: [] };
   for (let i = 0; i < songs.length; i++) {
     const sc = songs[i];
     const box = sc.boxKey == null ? base : keyToId.get(sc.boxKey) ?? base;
     const title = sc.title || fallbackTitle;
     const key = songKey(box, sc.folder, sc.dtxs.map((d) => d.path));
-    if (have.has(key)) { res.duplicates++; continue; }
+    // Another catalog entry's chart may use the same folder and file names.
+    if (have.get(key)?.some((rec) => !isOtherCatalogChart(rec, origin))) { res.duplicates++; continue; }
     if (!silent) el.overlayText.textContent = songs.length > 1 ? `Importing ${i + 1} / ${songs.length} — ${title}` : `Importing ${title}…`;
     const song = {
       id: newId(),
@@ -449,10 +734,12 @@ async function importTree(fallbackTitle, entries, opts = {}) {
     }
     if (charter) song.charter = charter;
     if (album) song.album = album;
+    if (sc.preimagePath) song.preimagePath = sc.preimagePath; // #PREIMAGE jacket (a path in its files)
     try {
       await storeSong(song, sc.files);
-      have.add(key);
+      addHave(key, song.catalog);
       res.imported++;
+      res.songs.push(song);
     } catch (err) {
       console.error(err);
       res.failed.push({ title, error: err.message });
@@ -481,7 +768,7 @@ function importSummary(r) {
 
 function importNotes(...notes) {
   const text = notes.filter(Boolean).join('\n\n');
-  if (text) alert(text);
+  if (text) notify(text);
 }
 
 // Guitar Pro: each drum track becomes a generated .dtx chart played with a
@@ -606,10 +893,10 @@ async function importZipFiles(fileList) {
       if (!gpOpts) continue; // dialog cancelled
       try {
         const warnings = await importGuitarPro(file, gpOpts);
-        if (warnings.length) alert(`Imported ${file.name} with warnings:\n\n${warnings.join('\n')}`);
+        if (warnings.length) notify(`Imported ${file.name} with warnings:\n\n${warnings.join('\n')}`);
       } catch (err) {
         console.error(err);
-        alert(`Failed to import ${file.name}:\n${err.message}`);
+        notify(`Failed to import ${file.name}:\n${err.message}`);
       }
       continue;
     }
@@ -624,7 +911,7 @@ async function importZipFiles(fileList) {
       summaries.push(fileList.length > 1 && importSummary(r) ? `${file.name}: ${importSummary(r)}` : importSummary(r));
     } catch (err) {
       console.error(err);
-      alert(`Failed to import ${file.name}:\n${err.message}`);
+      notify(`Failed to import ${file.name}:\n${err.message}`);
     }
   }
   hideOverlay();
@@ -668,12 +955,16 @@ async function downloadRemoteArchive(dl, { name = '', size = 0, signal = null, o
 }
 
 async function importFromUrl() {
-  const url = (prompt('URL of a ZIP, RAR or 7z with .dtx charts and audio (a direct link, Google Drive, OneDrive, MEGA, archive.org or GitHub):') || '').trim();
+  const url = ((await promptDialog('A direct link, Google Drive, OneDrive, MEGA, archive.org or GitHub link to a ZIP, RAR or 7z with .dtx charts and audio.', {
+    title: 'Import from URL', placeholder: 'https://…', okLabel: 'Import', type: 'url',
+  })) || '').trim();
   if (!url) return;
   const resolved = resolveDownloadUrl(url, '', { hasRelay: !!(await getRelayUrl()) });
   if (!resolved.direct) {
-    if (resolved.host === 'invalid') alert(`Can’t import from this link:\n${resolved.reason}.`);
-    else if (confirm(`This link can’t be downloaded inside the browser:\n${resolved.reason}.\n\nOpen it in a new tab instead?`)) {
+    if (resolved.host === 'invalid') notify(`Can’t import from this link:\n${resolved.reason}.`);
+    else if (await confirmDialog(`This link can’t be downloaded inside the browser:\n${resolved.reason}.`, {
+      title: 'Open in a new tab?', okLabel: 'Open link',
+    })) {
       window.open(resolved.url, '_blank', 'noopener,noreferrer');
     }
     return;
@@ -705,7 +996,7 @@ async function importFromUrl() {
         + 'the file must allow cross-origin requests. If it does not, download the ZIP '
         + 'in your browser and use "Import ZIP" instead.'
       : '';
-    alert(`Failed to import from URL:\n${err.message}${corsHint}`);
+    notify(`Failed to import from URL:\n${err.message}${corsHint}`);
   }
   hideOverlay();
   await renderSongList();
@@ -732,7 +1023,7 @@ async function importFolder(fileList) {
     return;
   } catch (err) {
     console.error(err);
-    alert(`Failed to import folder:\n${err.message}`);
+    notify(`Failed to import folder:\n${err.message}`);
   }
   hideOverlay();
   await renderSongList();
@@ -764,7 +1055,8 @@ function enterBox(id) {
   } catch { /* storage blocked */ }
   libShown = LIB_PAGE;
   paintLibrary();
-  el.songList.scrollTop = 0;
+  // The scroller is .screen-body (modern) or the main column (studio/arcade panes).
+  for (const n of el.screenSelect.querySelectorAll('.screen-body, .lib-main-col')) n.scrollTop = 0;
 }
 
 const songBox = (song) => (song.box && libBoxes.some((b) => b.id === song.box) ? song.box : null);
@@ -778,12 +1070,13 @@ async function renderSongList() {
     [songs, boxes] = await Promise.all([listSongs(), getBoxes()]);
   } catch (err) {
     console.error(err);
-    alert(`Couldn’t read the library:\n${err.message}`);
+    notify(`Couldn’t read the library:\n${err.message}`);
     return;
   }
   if (gen !== libGen) return;
   libSongs = songs;
   libBoxes = boxes;
+  pruneJackets(songs);
   const paths = new Map();
   libSearchItems = new Map(songs.map((s) => {
     const b = songBox(s);
@@ -808,6 +1101,9 @@ function libFilters() {
 }
 
 const filtersActive = (f) => f.levelMin != null || f.levelMax != null || f.bpmMin != null || f.bpmMax != null || !!f.kind;
+// Badge on the Filters toggle: level range, BPM range, kind, "this box" scope.
+const libFilterCount = (f) => (f.levelMin != null || f.levelMax != null ? 1 : 0)
+  + (f.bpmMin != null || f.bpmMax != null ? 1 : 0) + (f.kind ? 1 : 0) + ($('lib-scope').value === 'box' ? 1 : 0);
 
 function paintLibrary() {
   const box = libraryBox();
@@ -819,11 +1115,20 @@ function paintLibrary() {
   const searching = hasQuery || filtersActive(filters);
   libMatchHints = new Map();
   $('btn-clear-filters').hidden = !filtersActive(filters);
+  setFilterCount('lib-filter-count', libFilterCount(filters));
   paintCrumbs(box, searching);
   const sort = SORTS[settings.libSort] || SORTS.title;
   el.emptyHint.hidden = libSongs.length > 0 || libBoxes.length > 0;
 
-  const items = [];
+  const aesthetic = settings.aesthetic;
+  const counts = boxSongCounts();
+  const boxRec = box ? libBoxes.find((b) => b.id === box) : null;
+  const kids = searching ? [] : libBoxes.filter((b) => (b.parent ?? null) === box)
+    .sort((a, b) => SORTS.title({ title: boxTitle(a) }, { title: boxTitle(b) }));
+
+  // Songs in display order (what the wheel / track table / grid shows).
+  let shown = [];
+  let hitCount = 0;
   if (searching) {
     const scope = $('lib-scope').value === 'box' && box ? descendantIds(libBoxes, box) : null;
     let hits = libSongs.filter((s) => (!scope || scope.has(songBox(s))) && passesFilters(s, filters));
@@ -838,31 +1143,377 @@ function paintLibrary() {
         return true;
       }).sort((a, b) => scores.get(b) - scores.get(a) || sort(a, b));
     } else hits.sort(sort);
-    for (const s of hits.slice(0, libShown)) items.push(safeCard(() => songCard(s, { pathChip: true }), s));
-    if (!hits.length) items.push(libNote('lib-empty', 'No songs match.'));
-    if (hits.length > libShown) {
+    hitCount = hits.length;
+    shown = hits.slice(0, libShown);
+  } else {
+    shown = libSongs.filter((s) => songBox(s) === box).sort(sort);
+  }
+  libVisibleSongs = shown;
+  // Studio inspector / Arcade showcase always show a song: keep the
+  // selection if it is still visible, else default to the first song.
+  if (!shown.some((s) => s.id === selectedLibSongId)) {
+    selectedLibSongId = shown[0]?.id ?? null;
+    selectedLibChartPath = null;
+  }
+
+  const items = [];
+  for (const b of kids) items.push(safeCard(() => boxCard(b, counts), null));
+  for (const s of shown) items.push(safeCard(() => libSongItem(s, { pathChip: searching }), s));
+  if (searching) {
+    if (!hitCount) items.push(libNote('lib-empty', 'No songs match.'));
+    if (hitCount > libShown) {
       const more = document.createElement('li');
       more.className = 'lib-more';
       const btn = document.createElement('button');
       btn.className = 'btn';
-      btn.textContent = `Show more (${hits.length - libShown} left)`;
+      btn.textContent = `Show more (${hitCount - libShown} left)`;
       btn.onclick = () => { libShown += LIB_PAGE; paintLibrary(); };
       more.append(btn);
       items.push(more);
     }
-  } else {
-    const counts = boxSongCounts();
-    const kids = libBoxes.filter((b) => (b.parent ?? null) === box)
-      .sort((a, b) => SORTS.title({ title: boxTitle(a) }, { title: boxTitle(b) }));
-    for (const b of kids) items.push(safeCard(() => boxCard(b, counts), null));
-    const songs = libSongs.filter((s) => songBox(s) === box).sort(sort);
-    for (const s of songs) items.push(safeCard(() => songCard(s), s));
-    if (!items.length && (libSongs.length || libBoxes.length)) {
-      items.push(libNote('lib-empty', box ? 'This box is empty. Import songs while it is open, or move songs here from their ⋯ menu.' : 'Nothing here.'));
-    }
+  } else if (!items.length && (libSongs.length || libBoxes.length)) {
+    items.push(libNote('lib-empty', box ? 'This box is empty. Import songs while it is open, or move songs here from their ⋯ menu.' : 'Nothing here.'));
   }
   el.songList.replaceChildren(...items);
+
+  // Modern: "Your Boxes" in the sidebar (top-level boxes; the open box's
+  // root is highlighted) + a playlist-style hero inside a box.
+  const rootBox = boxPathOf(libBoxes, box)[0]?.id ?? null;
+  renderSidebarBoxes($('nav-boxes'), {
+    boxes: libBoxes, counts, curBox: rootBox, totalSongs: libSongs.length,
+    onSelectBox: (id) => libGoToBox(id),
+  });
+  renderBoxHero($('lib-box-hero'), {
+    box: aesthetic === 'modern' && !searching ? boxRec : null,
+    songCount: boxRec ? counts.total.get(boxRec.id) || 0 : 0,
+    subCount: kids.length,
+    onExport: (b) => exportLibrary(b.id),
+    onEdit: (b) => editBox(b),
+  });
+
+  // Studio: DAW browser tree + Smart Pools (the Kind filter).
+  if (aesthetic === 'studio') {
+    renderDawTree($('lib-daw-tree'), {
+      boxes: libBoxes, counts, curBox: box, activeKind: filters.kind, totalSongs: libSongs.length,
+      onSelectBox: (id) => libGoToBox(id),
+      onSelectKind: (kind) => { $('flt-kind').value = kind; libShown = LIB_PAGE; paintLibrary(); },
+    });
+  } else $('lib-daw-tree').replaceChildren();
+  paintLibSelection();
+  paintPreviewBar();
 }
+
+let libVisibleSongs = [];       // songs in the list, in display order
+let selectedLibSongId = null;   // Studio inspector / Arcade showcase song
+let selectedLibChartPath = null; // Arcade showcase difficulty (null = sticky tier)
+let libPickedId = null;         // song the user clicked (Modern: click again to play)
+let preferredLibTier = 'mas';    // GITADORA / DTXMania sticky difficulty tier
+
+function libGoToBox(id) {
+  clearSearch();
+  if (catalogVisible()) closeCatalog();
+  enterBox(id);
+}
+
+// ---- song jackets: the #PREIMAGE file, else a stored coverUrl (catalog banner / iTunes cover),
+// else (idle Library browsing only) one iTunes album-cover lookup per song per session ----
+const _jacketUrlCache = new Map(); // song id -> object URL of its #PREIMAGE, or an https cover URL
+const _jacketPending = new Set();  // song ids whose #PREIMAGE load / iTunes lookup has started
+const _jacketLoads = new Map();    // song id -> Promise<string|null> of its #PREIMAGE object URL
+let _jacketLookupTimer = 0;
+
+// One stored file's blob, or null (a single keyed read, not the whole song).
+async function readSongFile(songId, path) {
+  const db = await openDB();
+  return new Promise((resolve) => {
+    const r = db.transaction('files').objectStore('files').get([songId, path]);
+    r.onsuccess = () => resolve(r.result?.blob || null);
+    r.onerror = () => resolve(null);
+  });
+}
+
+function loadPreimageUrl(song) {
+  if (!_jacketLoads.has(song.id)) {
+    _jacketPending.add(song.id);
+    _jacketLoads.set(song.id, readSongFile(song.id, song.preimagePath).then((blob) => {
+      if (!blob?.size) return null;
+      const url = URL.createObjectURL(blob);
+      _jacketUrlCache.set(song.id, url);
+      return url;
+    }).catch(() => null));
+  }
+  return _jacketLoads.get(song.id);
+}
+
+// Puts a resolved jacket on every rendered card / row / showcase of that song, in place, and on
+// the now-previewing bar when it shows the song.
+function paintSongJacket(id, url) {
+  if (!url) return;
+  setSongJacket(document, id, url);
+  if (previewBarItem?.kind === 'lib' && previewBarItem.song.id === id) paintPreviewBar();
+}
+
+async function persistCoverUrl(id, url) {
+  const live = libSongs.find((x) => x.id === id);
+  if (live) live.coverUrl = url;
+  try {
+    await patchSong(id, (song) => { if (song.coverUrl === url) return false; song.coverUrl = url; });
+  } catch (err) { console.warn('Couldn’t save the song cover', err); }
+}
+
+// The jacket URL known right now (or null); starts loading the #PREIMAGE when there is one and
+// paints it once ready.
+function resolveSongJacketUrl(song) {
+  if (!song?.id) return null;
+  const cached = _jacketUrlCache.get(song.id);
+  if (cached) return cached;
+  if (song.preimagePath) {
+    loadPreimageUrl(song).then((url) => paintSongJacket(song.id, url));
+  }
+  return safeUrl(song.coverUrl);
+}
+
+// Same, awaiting the #PREIMAGE load (Player Stage).
+async function songJacketUrl(song) {
+  if (!song?.id) return null;
+  if (_jacketUrlCache.has(song.id)) return _jacketUrlCache.get(song.id);
+  if (song.preimagePath) {
+    const url = await loadPreimageUrl(song);
+    if (url) return url;
+  }
+  return safeUrl(song.coverUrl);
+}
+
+// The Arcade showcase song has no jacket at all: after it stays selected a moment on the
+// Library, look up its iTunes album cover once and keep it. Songs without an artist are
+// skipped (a title-only match is too often someone else's song).
+function scheduleJacketLookup(song) {
+  clearTimeout(_jacketLookupTimer);
+  if (!song?.id || song.preimagePath || safeUrl(song.coverUrl) || _jacketPending.has(song.id)) return;
+  if (!String(song.artist || '').trim()) return;
+  _jacketLookupTimer = setTimeout(() => {
+    if (song.id !== selectedLibSongId || el.screenSelect.hidden || _jacketPending.has(song.id)) return;
+    _jacketPending.add(song.id);
+    const query = { title: song.title, artist: song.artist, genre: song.genre, charter: song.charter, album: song.album };
+    lookupItunesArtwork(query).then(async (url) => {
+      url = safeUrl(url);
+      if (!url) return;
+      _jacketUrlCache.set(song.id, url);
+      await persistCoverUrl(song.id, url);
+      paintSongJacket(song.id, url);
+    }).catch(() => {});
+  }, 800);
+}
+
+// Drops (and revokes) jackets of songs that are gone.
+function pruneJackets(songs) {
+  const ids = new Set(songs.map((s) => s.id));
+  for (const [id, url] of _jacketUrlCache) {
+    if (ids.has(id)) continue;
+    if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    _jacketUrlCache.delete(id);
+    _jacketLoads.delete(id);
+    _jacketPending.delete(id);
+  }
+}
+
+function libSongItem(s, { pathChip = false } = {}) {
+  const hint = pathChip ? libMatchHints.get(s.id) : null;
+  return renderSongItem(s, settings.aesthetic, {
+    jacketUrl: resolveSongJacketUrl(s),
+    pathChip,
+    boxPathText: pathChip ? boxPathText(songBox(s)) : '',
+    matchHint: hint ? matchHintBadge(hint) : null,
+    // Modern has no default selection: only a song the user clicked.
+    selected: s.id === (settings.aesthetic === 'modern' ? libPickedId : selectedLibSongId),
+    previewing: s.id === libPreviewId,
+    preferredTier: settings.aesthetic === 'arcade' ? preferredLibTier : null,
+    fmtSize, fmtLevel, songInfoText,
+    onOpenChart: openChartFromLibrary,
+    onSelectSong: (song) => selectLibSong(song.id),
+    onPreviewSong: (song, opts) => toggleLibPreview(song, opts),
+    onMenu: showCardMenu,
+    onOpenBox: (song) => { clearSearch(); enterBox(songBox(song)); },
+    // Clicking the selected row / card plays the picked difficulty.
+    onPlaySelected: (song) => {
+      const d = settings.aesthetic === 'arcade' ? selectedLibChart(song) : pickedChart(song);
+      if (d) openChartFromLibrary(song, d);
+    },
+    onPickChart: pickLibChart,
+  });
+}
+
+// ---- Modern: the picked song's difficulty (pills on its card and in the bar) ----
+
+let libPick = null; // { id, path }: the exact chart picked for a song
+
+function pickedChart(song) {
+  return (libPick?.id === song.id && song.dtxs?.find((d) => d.path === libPick.path))
+    || chartForTier(song, settings.libTier)?.d || null;
+}
+
+// A level pill was clicked: a new song is also selected and previewed; on the
+// current one only the difficulty changes (its clip is left as it is).
+function pickLibChart(song, d) {
+  const isNew = libPickedId !== song.id;
+  libPick = { id: song.id, path: d.path };
+  settings.libTier = tieredCharts(song).find((c) => c.d.path === d.path)?.tier || null;
+  saveSettings();
+  selectLibSong(song.id);
+  if (isNew) toggleLibPreview(song, { toggle: false });
+}
+
+function paintPickedPills(song) {
+  const path = song ? pickedChart(song)?.path : null;
+  for (const chip of el.songList.querySelectorAll('.song-card .modern-lv-chip')) {
+    const on = !!song && chip.dataset.path === path && chip.closest('li').dataset.songId === String(song.id);
+    if ((chip.getAttribute('aria-pressed') === 'true') === on) continue;
+    chip.setAttribute('aria-pressed', String(on));
+    chip.title = chip.title.replace(/^(Select|Play) /, on ? 'Play ' : 'Select '); // what a click does now
+    chip.setAttribute('aria-label', chip.title);
+  }
+  for (const chip of $('pvb-levels').querySelectorAll('button')) {
+    const on = chip.dataset.path === path;
+    chip.setAttribute('aria-pressed', String(on));
+    if (on) { // keep it in view when the row scrolls
+      const box = chip.parentElement;
+      if (chip.offsetLeft < box.scrollLeft) box.scrollLeft = chip.offsetLeft - 4;
+      else if (chip.offsetLeft + chip.offsetWidth > box.scrollLeft + box.clientWidth) box.scrollLeft = chip.offsetLeft + chip.offsetWidth - box.clientWidth + 4;
+    }
+  }
+}
+
+// × on the bar: no song is picked any more.
+function clearLibPick() {
+  libPickedId = null;
+  for (const li of el.songList.querySelectorAll(':scope > li.song-card.is-selected')) li.classList.remove('is-selected');
+  paintSongOptions();
+}
+
+const selectedLibSong = () => libVisibleSongs.find((s) => s.id === selectedLibSongId) || null;
+
+// The difficulty the Arcade showcase has active: the explicitly picked chart,
+// else the song's chart matching the sticky preferredLibTier (or closest tier).
+function selectedLibChart(song) {
+  if (!song?.dtxs?.length) return null;
+  const picked = selectedLibChartPath && song.dtxs.find((d) => d.path === selectedLibChartPath);
+  if (picked) return picked;
+  return chartForTier(song, preferredLibTier)?.d || song.dtxs[0];
+}
+
+// Updates every visible Arcade wheel row's level badge when the sticky tier changes.
+function paintLibWheelTiers() {
+  if (settings.aesthetic !== 'arcade') return;
+  const byId = new Map(libVisibleSongs.map((s) => [s.id, s]));
+  for (const li of el.songList.querySelectorAll(':scope > li.arcade-row[data-song-id]')) {
+    const s = byId.get(li.dataset.songId);
+    if (s) updateArcadeRowTier(li, s, preferredLibTier, fmtLevel);
+  }
+}
+
+// Moves the selection without rebuilding the list (keeps scroll & focus).
+function selectLibSong(id, { chartPath = null, reveal = false } = {}) {
+  const prevTier = preferredLibTier;
+  if (id !== selectedLibSongId) selectedLibChartPath = chartPath;
+  else if (chartPath) selectedLibChartPath = chartPath;
+  selectedLibSongId = id;
+  libPickedId = id;
+  if (chartPath) {
+    const song = libVisibleSongs.find((s) => s.id === id);
+    const idx = song?.dtxs ? song.dtxs.findIndex((d) => d.path === chartPath) : -1;
+    if (idx >= 0) {
+      const d = song.dtxs[idx];
+      preferredLibTier = diffTier(d.label || d.title || '', idx);
+    }
+  }
+  for (const li of el.songList.querySelectorAll(':scope > li[data-song-id]')) {
+    const on = li.dataset.songId === id;
+    li.classList.toggle('is-selected', on);
+    if (li.hasAttribute('aria-selected')) li.setAttribute('aria-selected', String(on));
+    if (on && reveal) {
+      li.scrollIntoView({ block: 'nearest' });
+      li.focus({ preventScroll: true });
+    }
+  }
+  if (preferredLibTier !== prevTier) paintLibWheelTiers();
+  paintLibSelection();
+  paintPreviewBar();
+}
+
+// Studio inspector + Arcade showcase for the selected song.
+function paintLibSelection() {
+  const aesthetic = settings.aesthetic;
+  // The panes are rebuilt around the song options: whoever types in them keeps the focus.
+  const focused = songOpts.root.contains(document.activeElement) ? document.activeElement : null;
+  const song = aesthetic === 'modern' ? null : selectedLibSong();
+  if (aesthetic === 'studio') {
+    renderDawInspector($('lib-daw-inspector'), {
+      song, boxPath: song ? boxPathText(songBox(song)) : '', fmtSize, fmtLevel, songInfoText,
+      onPlayChart: openChartFromLibrary, onMenu: showCardMenu,
+      onImage: openChartViewerFromLibrary, onPdf: exportChartPdfFromLibrary, onExportZip: exportSongZip,
+      previewing: !!song && song.id === libPreviewId, onPreview: (s) => toggleLibPreview(s),
+    });
+  } else $('lib-daw-inspector').replaceChildren();
+  if (aesthetic === 'arcade') {
+    scheduleJacketLookup(song);
+    renderArcadeShowcase($('lib-arcade-showcase'), {
+      song, selectedChartPath: song ? selectedLibChart(song)?.path ?? null : null,
+      jacketUrl: resolveSongJacketUrl(song),
+      hasPreimageSkin: hasMenuPreimage(),
+      fmtSize, fmtLevel, songInfoText,
+      onSelectChart: (s, d) => selectLibSong(s.id, { chartPath: d.path }),
+      onPlay: openChartFromLibrary, onMenu: showCardMenu,
+      onImage: openChartViewerFromLibrary, onPdf: exportChartPdfFromLibrary,
+      previewing: !!song && song.id === libPreviewId, onPreview: (s) => toggleLibPreview(s),
+      onOptions: () => togglePopover('song-options-panel'),
+    });
+  } else $('lib-arcade-showcase').replaceChildren();
+  paintSongOptions();
+  if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
+}
+
+// GITADORA music-select keys (Arcade, on the Library): ↑/↓ move through the
+// wheel, ←/→ pick the difficulty, Enter plays it.
+function arcadeLibraryKey(e) {
+  if (settings.aesthetic !== 'arcade' || el.screenSelect.hidden) return false;
+  if (e.metaKey || e.ctrlKey || e.altKey || openMenu) return false;
+  const t = e.target;
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName) || t.isContentEditable || document.querySelector('dialog[open]')) return false;
+  const songs = libVisibleSongs;
+  if (!songs.length) return false;
+  const i = songs.findIndex((s) => s.id === selectedLibSongId);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const step = e.key === 'ArrowDown' ? 1 : -1;
+    const j = i < 0 ? 0 : Math.max(0, Math.min(songs.length - 1, i + step));
+    selectLibSong(songs[j].id, { reveal: true });
+    return true;
+  }
+  const song = songs[i];
+  if (!song) return false;
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    const list = song.dtxs || [];
+    if (list.length < 2) return true;
+    const cur = list.indexOf(selectedLibChart(song));
+    const j = (cur + (e.key === 'ArrowRight' ? 1 : -1) + list.length) % list.length;
+    selectLibSong(song.id, { chartPath: list[j].path });
+    return true;
+  }
+  if (e.key === 'Enter') {
+    // Buttons (showcase tiles, menus, box bars) keep their own Enter.
+    if (t !== document.body && t !== document.documentElement && !t.classList?.contains('arcade-row')) return false;
+    const d = selectedLibChart(song);
+    if (d) openChartFromLibrary(song, d);
+    return true;
+  }
+  return false;
+}
+// Capture phase: runs before the wheel rows' own Enter (hardest chart).
+document.addEventListener('keydown', (e) => {
+  if (arcadeLibraryKey(e)) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}, true);
 
 function matchHintBadge(hint) {
   const b = document.createElement('span');
@@ -895,18 +1546,49 @@ function safeCard(build, song) {
     title.textContent = `${song?.title || 'Unknown item'} (damaged)`;
     head.append(title);
     if (song?.id) {
-      const del = document.createElement('button');
-      del.className = 'btn small danger';
-      del.textContent = 'Delete';
-      del.onclick = () => removeSong(song);
-      head.append(del);
+      const menuBtn = cardMenuButton((btn) => showMenu(btn, `song:${song.id}`, [
+        { label: 'Delete…', icon: 'trash', danger: true, fn: () => removeSong(song) },
+      ]));
+      head.append(menuBtn);
     }
     const meta = document.createElement('div');
     meta.className = 'song-meta';
     meta.textContent = 'This entry couldn’t be shown.';
-    li.append(head, meta);
+    li.append(cardArt(song?.title || '?', 'x'), head, meta);
     return li;
   }
+}
+
+// Generated artwork tile: hue from the title, a sprite icon, optional badge.
+function cardArt(seed, iconName, badge = '') {
+  const art = document.createElement('div');
+  art.className = 'art';
+  let h = 0;
+  for (const ch of String(seed)) h = (h * 31 + ch.codePointAt(0)) % 360;
+  art.style.setProperty('--art-hue', String(h));
+  art.append(icon(iconName));
+  if (badge) {
+    const b = document.createElement('span');
+    b.className = 'art-badges';
+    const t = document.createElement('span');
+    t.className = 'badge';
+    t.textContent = badge;
+    b.append(t);
+    art.append(b);
+  }
+  return art;
+}
+
+function cardMenuButton(open) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'btn btn-ghost btn-icon btn-sm card-menu-btn';
+  b.title = 'More actions';
+  b.setAttribute('aria-label', 'More actions');
+  b.setAttribute('aria-haspopup', 'menu');
+  b.append(icon('more'));
+  b.onclick = (e) => { e.stopPropagation(); open(b); };
+  return b;
 }
 
 function paintCrumbs(box, searching) {
@@ -983,11 +1665,7 @@ function boxCard(b, counts) {
   title.className = 'song-title';
   title.textContent = boxTitle(b);
   title.title = boxTitle(b);
-  const menuBtn = document.createElement('button');
-  menuBtn.className = 'btn small card-menu-btn';
-  menuBtn.textContent = '⋯';
-  menuBtn.title = 'More actions';
-  menuBtn.onclick = (e) => { e.stopPropagation(); showBoxMenu(menuBtn, b); };
+  const menuBtn = cardMenuButton((btn) => showBoxMenu(btn, b));
   head.append(title, menuBtn);
   const meta = document.createElement('div');
   meta.className = 'song-meta';
@@ -995,7 +1673,7 @@ function boxCard(b, counts) {
   const sub = (counts.kids.get(b.id) || []).length;
   meta.textContent = [b.genre, `${n} song${n === 1 ? '' : 's'}`, sub ? `${sub} box${sub === 1 ? '' : 'es'}` : '']
     .filter(Boolean).join(' · ');
-  li.append(head, meta);
+  li.append(cardArt(boxTitle(b), 'folder'), head, meta);
   if (b.comment) {
     const c = document.createElement('div');
     c.className = 'song-meta';
@@ -1008,7 +1686,9 @@ function boxCard(b, counts) {
 }
 
 async function removeSong(song) {
-  if (!confirm(`Delete "${song.title}" from this browser?`)) return;
+  if (!(await confirmDialog(`“${song.title}” and its charts, audio and settings will be removed from this browser.`, {
+    title: 'Delete song?', okLabel: 'Delete', danger: true,
+  }))) return;
   await deleteSong(song.id);
   let pruned = false;
   for (const key of Object.keys(chartOffsets)) {
@@ -1018,83 +1698,17 @@ async function removeSong(song) {
   renderSongList();
 }
 
-function songCard(song, { pathChip = false } = {}) {
-  const li = document.createElement('li');
-  li.className = 'song-card';
-
-  const head = document.createElement('div');
-  head.className = 'song-head';
-  const title = document.createElement('span');
-  title.className = 'song-title';
-  title.textContent = song.title;
-  title.title = song.title;
-  const menuBtn = document.createElement('button');
-  menuBtn.className = 'btn small card-menu-btn';
-  menuBtn.textContent = '⋯';
-  menuBtn.title = 'More actions';
-  menuBtn.onclick = () => showCardMenu(menuBtn, song);
-  const del = document.createElement('button');
-  del.className = 'btn small danger';
-  del.textContent = 'Delete';
-  del.onclick = () => removeSong(song);
-  head.append(title, menuBtn, del);
-  li.append(head);
-
-  if (pathChip) {
-    const chip = document.createElement('button');
-    chip.className = 'path-chip';
-    chip.textContent = boxPathText(songBox(song));
-    chip.title = 'Open this box';
-    chip.onclick = () => { clearSearch(); enterBox(songBox(song)); };
-    li.append(chip);
-  }
-  const hint = pathChip ? libMatchHints.get(song.id) : null;
-  if (hint) li.append(matchHintBadge(hint));
-
-  const info = document.createElement('div');
-  info.className = 'song-info';
-  info.textContent = songInfoText(song);
-  info.title = info.textContent;
-  info.hidden = !info.textContent;
-  info.dataset.songId = song.id;
-
-  const meta = document.createElement('div');
-  meta.className = 'song-meta';
-  const kind = song.source === 'guitarpro' ? (song.sync?.audio ? 'Guitar Pro + recording · ' : 'Guitar Pro · ') : '';
-  meta.textContent = `${kind}${song.dtxs.length} chart${song.dtxs.length > 1 ? 's' : ''} · ${fmtSize(song.size)} · added ${new Date(song.addedAt).toLocaleDateString()}`;
-
-  const charts = document.createElement('div');
-  charts.className = 'charts';
-  for (const d of song.dtxs) {
-    const btn = document.createElement('button');
-    btn.className = 'chart-btn';
-    const name = document.createElement('span');
-    name.textContent = d.label || d.title || basename(d.path);
-    btn.append(name);
-    const lvl = fmtLevel(d.level);
-    if (lvl) {
-      const badge = document.createElement('span');
-      badge.className = 'lvl';
-      badge.textContent = lvl;
-      btn.append(badge);
-    }
-    btn.onclick = () => openChartFromLibrary(song, d);
-    charts.append(btn);
-  }
-
-  li.append(info, meta, charts);
-  return li;
-}
-
 // Open from a card with the record as stored now, not the card's copy (it
 // may predate an attach, alignment or other change).
 async function openChartFromLibrary(song, chartInfo) {
+  await flushSongEdits(); // a value changed just before Play counts
   const fresh = await getSong(song.id).catch(() => null);
   if (!fresh) {
-    alert('This song is no longer in the library.');
+    notify('This song is no longer in the library.');
     renderSongList();
     return;
   }
+  opening = new Promise((r) => { opened = r; });
   openChart(fresh, fresh.dtxs.find((d) => d.path === chartInfo.path) || chartInfo);
 }
 
@@ -1138,6 +1752,7 @@ async function backfillArtists(list) {
         info.title = info.textContent;
         info.hidden = !info.textContent;
       }
+      if (song.id === selectedLibSongId) paintLibSelection();
     } catch (err) {
       console.warn('artist backfill failed', song.id, err);
     }
@@ -1177,6 +1792,21 @@ $('btn-clear-filters').onclick = () => {
   $('flt-kind').value = '';
   paintLibrary();
 };
+
+// Grid / List view (persisted in settings.libView).
+function applyLibView() {
+  const list = settings.libView === 'list';
+  el.songList.dataset.view = list ? 'list' : 'grid';
+  $('lib-view-grid').setAttribute('aria-pressed', String(!list));
+  $('lib-view-list').setAttribute('aria-pressed', String(list));
+}
+for (const [id, view] of [['lib-view-grid', 'grid'], ['lib-view-list', 'list']]) {
+  $(id).onclick = () => {
+    settings.libView = view;
+    saveSettings();
+    applyLibView();
+  };
+}
 
 // ---- boxes: create, edit, move, delete ----
 
@@ -1299,7 +1929,7 @@ async function deleteBox(b, withContents) {
     ? `Delete the box “${boxTitle(b)}” and everything in it: ${inside.length} song${inside.length === 1 ? '' : 's'}`
       + ` and ${ids.size - 1} box${ids.size - 1 === 1 ? '' : 'es'}? This can’t be undone.`
     : `Delete the box “${boxTitle(b)}”? Its songs and boxes move to ${where}.`;
-  if (!confirm(msg)) return;
+  if (!(await confirmDialog(msg, { title: 'Delete box?', okLabel: 'Delete', danger: true }))) return;
   try {
     showOverlay('Deleting…');
     if (withContents) {
@@ -1322,7 +1952,7 @@ async function deleteBox(b, withContents) {
     }
   } catch (err) {
     console.error(err);
-    alert(`Failed to delete the box:\n${err.message}`);
+    notify(`Failed to delete the box:\n${err.message}`);
   }
   hideOverlay();
   if (curBox && !libBoxes.some((x) => x.id === curBox && !ids.has(x.id))) curBox = parent;
@@ -1330,36 +1960,71 @@ async function deleteBox(b, withContents) {
   await renderSongList();
 }
 
-function showBoxMenu(btn, b) {
-  const reopen = openMenu?.dataset.boxId !== b.id;
+// ⋯ menus. items: [{ label, icon?, fn, title?, danger? } | 'sep']. A second
+// click on the same ⋯ (same key) toggles the menu closed.
+function showMenu(btn, key, items) {
+  const reopen = openMenu?.dataset.key !== key;
   closeCardMenu();
   if (!reopen) return;
   const menu = document.createElement('div');
-  menu.className = 'card-menu';
-  menu.dataset.boxId = b.id;
-  const item = (text, fn, title = '') => {
-    const it = document.createElement('button');
-    it.className = 'card-menu-item';
-    it.textContent = text;
-    if (title) it.title = title;
-    it.onclick = () => { closeCardMenu(); fn(); };
-    menu.append(it);
-  };
-  item('Edit…', () => editBox(b));
-  item('Move to…', () => moveBox(b));
-  item('Export', () => exportLibrary(b.id), 'Download this box with its songs as DTXMania folders');
-  item('Delete box (keep songs)…', () => deleteBox(b, false));
-  item('Delete box and its songs…', () => deleteBox(b, true));
+  menu.className = 'popover menu card-menu';
+  menu.setAttribute('role', 'menu');
+  menu.dataset.key = key;
+  for (const it of items) {
+    if (it === 'sep') {
+      const s = document.createElement('div');
+      s.className = 'menu-sep';
+      s.setAttribute('role', 'separator');
+      menu.append(s);
+      continue;
+    }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `menu-item card-menu-item${it.danger ? ' is-danger' : ''}`;
+    b.setAttribute('role', 'menuitem');
+    if (it.icon) b.append(icon(it.icon));
+    const t = document.createElement('span');
+    t.className = 'menu-label';
+    t.textContent = it.label;
+    b.append(t);
+    if (it.title) b.title = it.title;
+    b.onclick = () => { closeCardMenu(); it.fn(); };
+    menu.append(b);
+  }
+  menu.addEventListener('keydown', (e) => {
+    const list = [...menu.querySelectorAll('[role="menuitem"]')];
+    const i = list.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      list[(i + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length]?.focus();
+    }
+  });
+  btn.setAttribute('aria-expanded', 'true');
+  menu.opener = btn;
   placeMenu(menu, btn);
+  menu.querySelector('[role="menuitem"]')?.focus({ preventScroll: true });
+}
+
+function showBoxMenu(btn, b) {
+  showMenu(btn, `box:${b.id}`, [
+    { label: 'Edit…', icon: 'sliders', fn: () => editBox(b) },
+    { label: 'Move to…', icon: 'folder', fn: () => moveBox(b) },
+    { label: 'Export', icon: 'export', fn: () => exportLibrary(b.id), title: 'Download this box with its songs as DTXMania folders' },
+    'sep',
+    { label: 'Delete box (keep songs)…', icon: 'trash', danger: true, fn: () => deleteBox(b, false) },
+    { label: 'Delete box and its songs…', icon: 'trash', danger: true, fn: () => deleteBox(b, true) },
+  ]);
 }
 
 function placeMenu(menu, btn) {
   const r = btn.getBoundingClientRect();
+  menu.style.position = 'fixed';
   document.body.append(menu);
   const h = menu.offsetHeight;
+  const w = menu.offsetWidth || 240;
   const below = r.bottom + 4 + h <= window.innerHeight;
   menu.style.top = `${below ? r.bottom + 4 : Math.max(8, r.top - 4 - h)}px`;
-  menu.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 250))}px`;
+  menu.style.left = `${Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8))}px`;
   openMenu = menu;
 }
 
@@ -1370,55 +2035,35 @@ $('btn-export-lib').onclick = () => exportLibrary(libraryBox());
 let openMenu = null;
 
 function closeCardMenu() {
+  openMenu?.opener?.setAttribute('aria-expanded', 'false');
   openMenu?.remove();
   openMenu = null;
 }
 
+// Clicking anywhere else closes an open ⋯ menu.
+document.addEventListener('pointerdown', (e) => {
+  if (openMenu && !openMenu.contains(e.target) && !openMenu.opener?.contains(e.target)) closeCardMenu();
+});
+
 function showCardMenu(btn, song) {
-  const reopen = openMenu?.dataset.songId !== song.id;
-  closeCardMenu();
-  if (!reopen) return; // second click on the same ⋯ toggles closed
-  const menu = document.createElement('div');
-  menu.className = 'card-menu';
-  menu.dataset.songId = song.id;
-  const zipItem = document.createElement('button');
-  zipItem.className = 'card-menu-item';
-  zipItem.textContent = 'Export ZIP';
-  zipItem.title = song.source === 'guitarpro'
-    ? 'Download the generated DTX charts with their sounds, recording and the original Guitar Pro file'
-    : 'Download this song as a DTX package';
-  zipItem.onclick = () => {
-    closeCardMenu();
-    exportSongZip(song);
-  };
-  const moveItem = document.createElement('button');
-  moveItem.className = 'card-menu-item';
-  moveItem.textContent = 'Move to\u2026';
-  moveItem.onclick = () => {
-    closeCardMenu();
-    moveSong(song);
-  };
-  menu.append(moveItem, zipItem);
+  const items = [
+    { label: 'Move to…', icon: 'folder', fn: () => moveSong(song) },
+    {
+      label: 'Export ZIP', icon: 'download', fn: () => exportSongZip(song),
+      title: song.source === 'guitarpro'
+        ? 'Download the generated DTX charts with their sounds, recording and the original Guitar Pro file'
+        : 'Download this song as a DTX package',
+    },
+  ];
   for (const d of song.dtxs) {
     const name = d.label || d.title || basename(d.path);
-    const view = document.createElement('button');
-    view.className = 'card-menu-item';
-    view.textContent = `Chart image — ${name}`;
-    view.onclick = () => {
-      closeCardMenu();
-      openChartViewerFromLibrary(song, d);
-    };
-    menu.append(view);
-    const item = document.createElement('button');
-    item.className = 'card-menu-item';
-    item.textContent = `Export PDF — ${name}`;
-    item.onclick = () => {
-      closeCardMenu();
-      exportChartPdfFromLibrary(song, d);
-    };
-    menu.append(item);
+    items.push(
+      { label: `Chart image — ${name}`, icon: 'image', fn: () => openChartViewerFromLibrary(song, d) },
+      { label: `Export PDF — ${name}`, icon: 'file-text', fn: () => exportChartPdfFromLibrary(song, d) },
+    );
   }
-  placeMenu(menu, btn);
+  items.push('sep', { label: 'Delete…', icon: 'trash', danger: true, fn: () => removeSong(song) });
+  showMenu(btn, `song:${song.id}`, items);
 }
 
 const safeFileName = (s, fallback) => (s || '').replace(/[\\/:*?"<>|]+/g, '_').trim().slice(0, 120) || fallback;
@@ -1452,7 +2097,7 @@ async function exportSongZip(song) {
     downloadBlob(blob, `${folder}.zip`);
   } catch (err) {
     console.error(err);
-    alert(`Failed to export ZIP:\n${err.message}`);
+    notify(`Failed to export ZIP:\n${err.message}`);
   }
   hideOverlay();
 }
@@ -1563,7 +2208,9 @@ async function exportLibrary(rootId) {
   // Chromium can write a real folder tree; elsewhere it's a ZIP.
   let folder = null;
   if (window.showDirectoryPicker) {
-    const asFolder = confirm(`Export ${what}.\n\nOK: save into a folder you choose (for DTXMania's Songs folder).\nCancel: download a ZIP instead.`);
+    const asFolder = await confirmDialog(`Save ${what} into a folder you choose (for DTXMania's Songs folder), or download it as a ZIP.`, {
+      title: 'Export', okLabel: 'Choose folder…', cancelLabel: 'Download ZIP',
+    });
     if (asFolder) {
       try {
         folder = await window.showDirectoryPicker({ mode: 'readwrite' });
@@ -1580,7 +2227,7 @@ async function exportLibrary(rootId) {
     if (folder) {
       await writeToFolder(folder, entries);
       hideOverlay();
-      alert(`Exported ${entries.length} files into “${folder.name}/${top}”.`);
+      notify(`Exported ${entries.length} files into “${folder.name}/${top}”.`);
     } else {
       const zip = await createZip(entries, {
         onProgress: (i, n) => { el.overlayText.textContent = `Building ZIP… ${i} / ${n}`; },
@@ -1589,7 +2236,7 @@ async function exportLibrary(rootId) {
     }
   } catch (err) {
     console.error(err);
-    alert(`Failed to export:\n${err.message}`);
+    notify(`Failed to export:\n${err.message}`);
   }
   hideOverlay();
 }
@@ -1608,8 +2255,20 @@ document.addEventListener('pointerdown', (e) => {
 async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = null, autoplay = true } = {}) {
   stopPreview(); // AUDIO_CONTRACT §7: no catalog preview over chart playback
   stopYouTubeBacking(); // §8: a reload or another song never keeps the old video
+  // Arcade, coming from another screen: load behind the closed shutter instead of the overlay.
+  let shutter = null; // resolves once it is closed and the song card had its moment
+  if (settings.aesthetic === 'arcade' && el.screenPlayer.hidden) {
+    shutter = closeStageShutter({
+      title: song.title,
+      sub: song.artist || '',
+      tier: [chartInfo.label, fmtLevel(chartInfo.level)].filter(Boolean).join(' '),
+      tierColor: TIER_COLORS[diffTier(chartInfo.label || '', 0)],
+      jacketUrl: resolveSongJacketUrl(song),
+    }).then(() => wait(SHUTTER_MS.enterHold));
+  }
   try {
-    showOverlay('Loading files…');
+    setLoadText('Loading files…');
+    if (!shutter) showOverlay('Loading files…');
     if (!fileMap) {
       const stored = await getSongFiles(song.id);
       fileMap = new Map(stored.map((f) => [f.path, f.blob]));
@@ -1623,8 +2282,9 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
 
     if (!player) {
       player = new Player($('chart'));
+      applyAppTheme({ aesthetic: settings.aesthetic, mode: settings.mode, player }); // canvas palette, once
       player.onFrame = onPlayerFrame;
-      player.onEnded = () => { el.btnPlay.textContent = 'Play'; };
+      player.onEnded = () => setPlayButton(false);
       // YouTube backing follows the player's clock (AUDIO_CONTRACT §8).
       player.onPlay = (info) => { if (ytBacking.active) ytBacking.syncPlay(info); };
       player.onPause = (info) => { if (ytBacking.active) ytBacking.syncPause(info); };
@@ -1638,7 +2298,7 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
         refreshSteppers('tabZoom');
       };
       player.onStretchProgress = (p) => {
-        el.overlayText.textContent = `Time-stretching audio… ${Math.round(p * 100)}%`;
+        setLoadText(`Time-stretching audio… ${Math.round(p * 100)}%`);
       };
       applySettings(player);
     }
@@ -1646,7 +2306,6 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
 
     currentChartKey = `${song.id}::${chartInfo.path}`;
     applyOffset();
-    refreshSteppers('offsetChart');
 
     const shownBpm = await gpDisplayInfo(song, chartInfo, fileMap, dtx);
     let resolve = makeResolver(fileMap, dirname(chartInfo.path));
@@ -1668,7 +2327,7 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
     if (audioAt != null) at = Math.max(0, audioAt + bgmTime(dtx));
     player.setCountIn(song.countIn || null);
     const { missing, failed } = await player.load(dtx, resolve, (done, total) => {
-      el.overlayText.textContent = `Decoding audio ${done} / ${total}…`;
+      setLoadText(`Decoding audio ${done} / ${total}…`);
     });
     await loadStemKeysounds(song, fileMap, dtx, missing, failed);
     const bgmChips = dtx.chips.filter((c) => c.ch === 0x01);
@@ -1681,12 +2340,12 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
     if (dtx.artist) sub.push(dtx.artist);
     sub.push(`BPM ${shownBpm}`);
     if (chartInfo.label) sub.push(chartInfo.label);
-    const lvl = fmtLevel(dtx.level);
+    const lvl = fmtLevel(chartInfo.level ?? dtx.level);
     if (lvl) sub.push(`Lv ${lvl}`);
     el.npSub.textContent = sub.join(' · ');
 
     currentDtx = dtx;
-    current = { song, chartInfo, fileMap };
+    current = { song, chartInfo, fileMap, missingBgm };
     player.editFeet = editingFeet && song.source === 'guitarpro';
     currentMeta = {
       title: dtx.title || song.title,
@@ -1695,6 +2354,42 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
       level: lvl,
       label: chartInfo.label,
     };
+    // Visual-only HUD metadata (AUDIO_CONTRACT: setChartMeta has no audio impact).
+    // currentMeta.level is already formatted by fmtLevel. monogram/artHue
+    // match the library's generated cover art for the stage jacket.
+    const art = artGradientFor(song.title || currentMeta.title);
+    const stageMeta = {
+      monogram: art.monogram,
+      artHue: art.hue,
+      title: currentMeta.title,
+      artist: currentMeta.artist,
+      label: currentMeta.label,
+      level: currentMeta.level,
+      tierColor: TIER_COLORS[diffTier(currentMeta.label, 0)],
+      hasStems: !!(song.stems || song.sync?.stems),
+    };
+    player.setChartMeta(stageMeta);
+    // Top-bar mini jacket: default disc now, real cover once it resolves.
+    const npArt = $('np-art');
+    if (npArt) {
+      npArt.onerror = () => {
+        if (npArt.getAttribute('src') === DEFAULT_JACKET) { npArt.onerror = null; npArt.hidden = true; return; }
+        npArt.src = DEFAULT_JACKET;
+      };
+      npArt.src = DEFAULT_JACKET;
+      npArt.hidden = false;
+    }
+    // Real cover art for the stage jacket, when it loads (else the monogram stays).
+    songJacketUrl(song).then((url) => {
+      if (!url) return;
+      if (npArt && currentDtx === dtx) { npArt.hidden = false; npArt.src = url; }
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.decoding = 'async';
+      img.onload = () => { if (currentDtx === dtx) player.setChartMeta({ ...stageMeta, coverImg: img }); };
+      img.src = url;
+    }).catch(() => {});
+    resetLcd();
 
     const problems = missing.length + failed.length;
     if (problems) {
@@ -1708,42 +2403,60 @@ async function openChart(song, chartInfo, { fileMap = null, at = 0, audioAt = nu
     }
 
     el.timeTotal.textContent = fmtTime(player.duration);
-    el.screenSelect.hidden = true;
-    el.screenPlayer.hidden = false;
+    if (catalogVisible() && $('catalog-sources-dialog').open) $('catalog-sources-dialog').close();
+    if (shutter) {
+      // Now, not after the animation: iOS wants the resume close to the tap.
+      if (autoplay) player.ctx.resume().catch(() => {});
+      await shutter;
+    }
+    showScreen('player');
+    opened();
     hideOverlay();
     if (noAudioDismissed !== song.id) noAudioDismissed = null;
     const yb = song.ytBacking;
     if (song.source !== 'guitarpro' && !dtxAudio && yb?.enabled && yb.videoId) startYouTubeBacking(yb);
     updatePlayerAudioUI();
-    if (!lanePanel.hidden) buildSyncSection();
+    buildSongOptions();
 
     if (at > 0) player.seek(at);
+    if (shutter) {
+      setPlayButton(false);
+      await openStageShutter(SHUTTER_MS.enterOpen);
+      if (autoplay) await wait(SHUTTER_MS.enterBeat);
+      // Left again, on another chart, or in a background tab: don't start.
+      if (shutterBusy || el.screenPlayer.hidden || currentDtx !== dtx || document.hidden) return;
+    }
     if (!autoplay) {
-      el.btnPlay.textContent = 'Play';
+      setPlayButton(false);
       return;
     }
     await player.play({ countIn: true });
-    el.btnPlay.textContent = 'Pause';
+    setPlayButton(true);
 
     // iOS: if decoding took long enough that the resume fell outside the
     // original tap gesture, the context may still be suspended. Show "Play"
     // and let the next tap (a real gesture) start audio.
     if (player.ctx.state !== 'running') {
       player.pause();
-      el.btnPlay.textContent = 'Play';
+      setPlayButton(false);
       const retry = () => { player?.ctx.resume().catch(() => {}); };
       document.addEventListener('pointerdown', retry, { once: true });
     }
   } catch (err) {
     console.error(err);
+    opened();
     hideOverlay();
-    alert(`Failed to load chart:\n${err.message}`);
+    if (shutter && shutterBusy) {
+      await shutter;
+      await openStageShutter(SHUTTER_MS.enterOpen);
+    }
+    notify(`Failed to load chart:\n${err.message}`);
   }
 }
 
 // Write to the DOM only when a value actually changed — unconditional writes
 // dirty layout every frame and force a reflow when the canvas reads its size.
-let lastTimeCur = '', lastTimeTotal = '', lastSeek = -1;
+let lastTimeCur = '', lastTimeTotal = '', lastSeek = -1, lastSeekFill = -1;
 function onPlayerFrame(p) {
   const cur = fmtTime(p.time);
   if (cur !== lastTimeCur) {
@@ -1760,37 +2473,118 @@ function onPlayerFrame(p) {
     if (v !== lastSeek) {
       lastSeek = v;
       el.seek.value = v;
+      const fill = Math.round(v / 10); // track fill: at most ~100 style writes per song
+      if (fill !== lastSeekFill) {
+        lastSeekFill = fill;
+        el.seek.style.setProperty('--fill', `${fill}%`);
+      }
     }
+  }
+  if (lcdOn) paintLcd(p);
+}
+
+// Studio DAW LCD (.player-top #daw-lcd). Every segment writes only when its
+// string changes; nothing here allocates unless a value actually changed.
+const lcd = {
+  bar: $('lcd-bar'), time: $('lcd-time'), bpm: $('lcd-bpm'),
+  speed: $('lcd-speed'), offset: $('lcd-offset'), loop: $('lcd-loop'),
+};
+const lcdLast = { bar: '', time: '', bpm: '', speed: '', offset: '', loop: '' };
+const lcdNum = { bar: NaN, tenths: NaN, bpm: NaN, speed: NaN, offset: NaN, loop: null, loopOn: null };
+let lcdOn = settings.aesthetic === 'studio';
+function lcdSet(key, text) {
+  if (text === lcdLast[key]) return;
+  lcdLast[key] = text;
+  if (lcd[key]) lcd[key].textContent = text;
+}
+function resetLcd() {
+  for (const k of Object.keys(lcdLast)) lcdLast[k] = '';
+  lcdNum.bar = lcdNum.tenths = lcdNum.bpm = lcdNum.speed = lcdNum.offset = NaN;
+  lcdNum.loop = lcdNum.loopOn = null;
+}
+function paintLcd(p) {
+  const t = Math.max(0, p.time);
+  const bars = p.bars;
+  if (bars?.length) {
+    let lo = 0, hi = bars.length - 1; // last bar starting at or before t
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (bars[mid].time <= t + 1e-9) lo = mid; else hi = mid - 1;
+    }
+    const n = bars[lo].num;
+    if (n !== lcdNum.bar) { lcdNum.bar = n; lcdSet('bar', String(n).padStart(3, '0')); }
+  }
+  const tenths = Math.floor(t * 10);
+  if (tenths !== lcdNum.tenths) {
+    lcdNum.tenths = tenths;
+    lcdSet('time', `${fmtTime(t)}.${tenths % 10}`);
+  }
+  const bpm = Math.round((p.currentBpm || 0) * 10) / 10;
+  if (bpm !== lcdNum.bpm) { lcdNum.bpm = bpm; lcdSet('bpm', bpm > 0 ? String(bpm) : '—'); }
+  const speed = p.playSpeed;
+  if (speed !== lcdNum.speed) { lcdNum.speed = speed; lcdSet('speed', `${speed.toFixed(2)}×`); }
+  const off = settings.offsetMs + chartOffset();
+  if (off !== lcdNum.offset) { lcdNum.offset = off; lcdSet('offset', `${off > 0 ? '+' : ''}${off} ms`); }
+  const L = p.loop;
+  const on = !!L?.enabled;
+  if (L !== lcdNum.loop || on !== lcdNum.loopOn) {
+    lcdNum.loop = L;
+    lcdNum.loopOn = on;
+    lcdSet('loop', L ? `${on ? '' : '(off) '}${L.startNum}–${L.endNum}` : 'OFF');
   }
 }
 
-function backToSelect() {
+function stopStage() {
   player?.pause();
+  setPlayButton(false);
   stopYouTubeBacking();
   missingBgm = false;
+  // No chart is open any more: the song options follow the library's pick again.
+  current = null;
+  currentChartKey = null;
   updatePlayerAudioUI();
-  el.screenPlayer.hidden = true;
-  el.screenSelect.hidden = false;
+}
+
+function backToSelect() {
+  stopStage();
+  showScreen('library');
+}
+
+// Back / Escape on the stage. Arcade: silent at once, then out through the shutter.
+async function leaveStage() {
+  if (settings.aesthetic !== 'arcade') { backToSelect(); return; }
+  if (shutterBusy) return;
+  stopStage();
+  await closeStageShutter();
+  showScreen('library');
+  await wait(SHUTTER_MS.exitHold);
+  await openStageShutter(SHUTTER_MS.exitOpen);
 }
 
 // ---- events ----
 
 $('btn-import-zip').onclick = () => el.fileZip.click();
+// First-run onboarding hero (#empty-hint).
+$('btn-empty-catalog').onclick = () => showScreen('catalog');
+$('btn-empty-import').onclick = () => $('btn-import-zip').click();
+for (const b of document.querySelectorAll('[data-onboarding-style]')) {
+  b.onclick = () => setAppearance({ aesthetic: b.dataset.onboardingStyle });
+}
 $('btn-import-url').onclick = () => importFromUrl();
 $('btn-import-folder').onclick = () => el.fileFolder.click();
 el.fileZip.onchange = () => { importZipFiles([...el.fileZip.files]); el.fileZip.value = ''; };
 el.fileFolder.onchange = () => { importFolder(el.fileFolder.files); el.fileFolder.value = ''; };
 
-$('btn-back').onclick = backToSelect;
+$('btn-back').onclick = () => leaveStage();
 
 $('btn-play').onclick = async () => {
   if (!player) return;
   if (player.playing) {
     player.pause();
-    el.btnPlay.textContent = 'Play';
+    setPlayButton(false);
   } else {
     await player.play({ countIn: true });
-    el.btnPlay.textContent = 'Pause';
+    setPlayButton(true);
   }
 };
 
@@ -1847,7 +2641,7 @@ async function exportPdf(dtx, meta) {
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   } catch (err) {
     console.error(err);
-    alert(`Failed to generate PDF:\n${err.message}`);
+    notify(`Failed to generate PDF:\n${err.message}`);
   }
   hideOverlay();
 }
@@ -1870,13 +2664,13 @@ async function exportChartPdfFromLibrary(song, chartInfo) {
       title: dtx.title || song.title,
       artist: dtx.artist,
       bpm,
-      level: fmtLevel(dtx.level),
+      level: fmtLevel(chartInfo.level ?? dtx.level),
       label: chartInfo.label,
     });
   } catch (err) {
     console.error(err);
     hideOverlay();
-    alert(`Failed to export PDF:\n${err.message}`);
+    notify(`Failed to export PDF:\n${err.message}`);
   }
 }
 
@@ -1892,12 +2686,13 @@ function chartViewerOpts() {
     groups: settings.groups,
     hiddenLanes: settings.hiddenLanes,
     background: '#000',
+    theme: canvasTheme(), // Light / HC renders ink-on-paper here and in the PNG
   };
 }
 
 async function openChartViewer(dtx, meta) {
   if (!dtx.bars.length || !dtx.chips.length) {
-    alert('This chart has no notes to display.');
+    notify('This chart has no notes to display.');
     return;
   }
   try {
@@ -1914,7 +2709,7 @@ async function openChartViewer(dtx, meta) {
     $('chart-view-wrap').scrollTop = $('chart-view').clientHeight; // start at chart bottom
   } catch (err) {
     console.error(err);
-    alert(`Failed to render chart:\n${err.message}`);
+    notify(`Failed to render chart:\n${err.message}`);
   }
   hideOverlay();
 }
@@ -1932,13 +2727,13 @@ async function openChartViewerFromLibrary(song, chartInfo) {
       title: dtx.title || song.title,
       artist: dtx.artist,
       bpm,
-      level: fmtLevel(dtx.level),
+      level: fmtLevel(chartInfo.level ?? dtx.level),
       label: chartInfo.label,
     });
   } catch (err) {
     console.error(err);
     hideOverlay();
-    alert(`Failed to open chart:\n${err.message}`);
+    notify(`Failed to open chart:\n${err.message}`);
   }
 }
 
@@ -1968,28 +2763,54 @@ $('chart-view-download').onclick = async () => {
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   } catch (err) {
     console.error(err);
-    alert(`Failed to save image:\n${err.message}`);
+    notify(`Failed to save image:\n${err.message}`);
   }
   hideOverlay();
 };
 
 // ---- tab strip & practice loop ----
 
-const TAB_CYCLE = { off: 'bottom', bottom: 'top', top: 'off' };
-const TAB_LABEL = { off: 'Tab: Off', bottom: 'Tab: Bottom', top: 'Tab: Top' };
-
-function updateViewButton() {
-  const btn = $('btn-view');
-  btn.textContent = TAB_LABEL[settings.tabPos] || 'Tab: Off';
-  btn.classList.toggle('active', settings.tabPos !== 'off');
-  $('tabzoom-wrap').hidden = settings.tabPos === 'off';
-}
-
-$('btn-view').onclick = () => {
-  settings.tabPos = TAB_CYCLE[settings.tabPos] || 'bottom';
+// Binary on/off (button, T key, Settings checkbox) plus a remembered dock side.
+function setTabEnabled(on) {
+  settings.tabPos = on ? settings.tabDock : 'off';
   saveSettings();
   player?.setTabPos(settings.tabPos);
   updateViewButton();
+}
+
+function setTabDock(dock) {
+  settings.tabDock = TAB_DOCKS.includes(dock) ? dock : 'bottom';
+  if (settings.tabPos !== 'off') {
+    settings.tabPos = settings.tabDock;
+    player?.setTabPos(settings.tabPos);
+  }
+  saveSettings();
+  updateViewButton();
+}
+
+function updateViewButton() {
+  const on = settings.tabPos !== 'off';
+  const side = TAB_DOCK_LABELS[settings.tabDock] || 'Bottom';
+  const btn = $('btn-view');
+  btn.classList.toggle('active', on);
+  btn.setAttribute('aria-pressed', String(on));
+  btn.title = on ? 'Hide drum sheet tab strip (T)' : `Show drum sheet tab strip at ${side} (T)`;
+  const pos = $('btn-tab-pos');
+  pos.hidden = !on;
+  pos.title = `Tab strip position: ${side} — click to switch (Bottom / Top / Right / Left)`;
+  $('tab-pos-label').textContent = side;
+  $('tabzoom-wrap').hidden = !on;
+  // Settings → Lanes & Display controls, when that panel is built.
+  const cb = document.getElementById('opt-tab-on');
+  if (cb) cb.checked = on;
+  const sel = document.getElementById('opt-tab-dock');
+  if (sel) sel.value = settings.tabDock;
+}
+
+$('btn-view').onclick = () => setTabEnabled(settings.tabPos === 'off');
+$('btn-tab-pos').onclick = () => {
+  const i = TAB_DOCKS.indexOf(settings.tabDock);
+  setTabDock(TAB_DOCKS[(i + 1) % TAB_DOCKS.length]);
 };
 
 function updateLoopUI(loop) {
@@ -2012,7 +2833,7 @@ $('btn-restart').onclick = () => {
   player.pause({ keepOutput: true });
   player.seek(0);
   player.play({ countIn: 'start' }); // the top, even with a loop on
-  el.btnPlay.textContent = 'Pause';
+  setPlayButton(true);
 };
 
 el.seek.addEventListener('pointerdown', () => { seeking = true; });
@@ -2025,7 +2846,7 @@ el.seek.addEventListener('change', () => {
 // ---- shared setting setters (keep the bottom bar and the panel in sync) ----
 
 const steppers = {
-  scroll: [], playSpeed: [], offsetGlobal: [], offsetChart: [], tabZoom: [], syncCoarse: [], syncFine: [], feetRun: [],
+  scroll: [], playSpeed: [], offsetGlobal: [], offsetChart: [], tabZoom: [], syncCoarse: [], syncFine: [], feetRun: [], countIn: [],
   dtxCoarse: [], dtxFine: [], ytCoarse: [], ytFine: [],
 };
 const volEls = { volMaster: [], volBgm: [], volNotes: [], volClick: [] }; // range inputs
@@ -2072,12 +2893,12 @@ function setGlobalOffset(v) {
   refreshSteppers('offsetGlobal');
 }
 
-function setChartOffset(v) {
-  if (!currentChartKey) return;
-  if (v === 0) delete chartOffsets[currentChartKey];
-  else chartOffsets[currentChartKey] = v;
+function setChartOffset(v, t) {
+  const key = chartKeyOf(t);
+  if (v === 0) delete chartOffsets[key];
+  else chartOffsets[key] = v;
   localStorage.setItem(CHART_OFFSETS_KEY, JSON.stringify(chartOffsets));
-  applyOffset();
+  if (key === currentChartKey) applyOffset();
   refreshSteppers('offsetChart');
 }
 
@@ -2100,12 +2921,28 @@ function setVolumeSetting(key, v) {
   saveSettings();
   if (player) VOL_APPLY[key](player, v);
   volEls[key] = volEls[key].filter((n) => n.isConnected);
-  for (const n of volEls[key]) n.value = v;
+  for (const n of volEls[key]) {
+    n.value = v;
+    syncRangeFill(n);
+  }
+}
+
+// Register a stepper / volume control, dropping ones whose DOM was rebuilt
+// (the Settings sheet rebuilds its sections on every open).
+function trackStepper(key, stepper) {
+  steppers[key] = steppers[key].filter((s) => s.el.isConnected);
+  steppers[key].push(stepper);
+}
+function trackVolume(key, input) {
+  volEls[key] = volEls[key].filter((n) => n.isConnected);
+  volEls[key].push(input);
+  syncRangeFill(input);
 }
 
 const fmtX = (v) => v.toFixed(2) + 'x';
 const fmtMs = (v) => (v > 0 ? '+' : '') + v + ' ms';
 
+// get / apply / enabled also receive the song options' target (songTarget()) of steppers made for one.
 const STEPPER_DEFS = {
   scroll: {
     min: 0.25, max: 10, step: 0.25, fmt: fmtX,
@@ -2121,8 +2958,12 @@ const STEPPER_DEFS = {
   },
   offsetChart: {
     min: -1000, max: 1000, step: 5, fmt: fmtMs,
-    get: chartOffset, apply: setChartOffset,
-    enabled: () => !!currentChartKey, // needs a loaded chart
+    get: (t) => chartOffsets[chartKeyOf(t)] || 0, apply: setChartOffset,
+  },
+  // Per song; values: the only ones there are.
+  countIn: {
+    min: 0, max: 4, step: 1, values: [0, 1, 2, 4], fmt: (v) => (v ? `${v} bar${v > 1 ? 's' : ''}` : 'Off'),
+    get: (t) => t.song.countIn?.bars || 0, apply: setCountInBars,
   },
   tabZoom: {
     min: 0.25, max: 4, step: 0.25, fmt: fmtX,
@@ -2131,48 +2972,52 @@ const STEPPER_DEFS = {
   // Two steps over the same value: coarse for long intros, fine for nudging.
   syncCoarse: {
     min: -60000, max: 60000, step: 100, fmt: fmtMs,
-    get: () => syncShiftValue(), apply: setSyncShift,
-    enabled: () => !!currentSync()?.audio,
+    get: syncShiftValue, apply: setSyncShift,
+    enabled: (t) => !!syncOf(t.song)?.audio,
   },
   syncFine: {
     min: -60000, max: 60000, step: 5, fmt: fmtMs,
-    get: () => syncShiftValue(), apply: setSyncShift,
-    enabled: () => !!currentSync()?.audio,
+    get: syncShiftValue, apply: setSyncShift,
+    enabled: (t) => !!syncOf(t.song)?.audio,
   },
   // Attached recording of a DTX chart: same coarse / fine pair.
   dtxCoarse: {
     min: -60000, max: 60000, step: 100, fmt: fmtMs,
-    get: () => dtxShiftValue(), apply: setDtxShift,
-    enabled: () => !!currentDtxAudio(),
+    get: dtxShiftValue, apply: setDtxShift,
+    enabled: (t) => !!dtxAudioOf(t),
   },
   dtxFine: {
     min: -60000, max: 60000, step: 5, fmt: fmtMs,
-    get: () => dtxShiftValue(), apply: setDtxShift,
-    enabled: () => !!currentDtxAudio(),
+    get: dtxShiftValue, apply: setDtxShift,
+    enabled: (t) => !!dtxAudioOf(t),
   },
   // YouTube backing: video time of chart time 0.
   ytCoarse: {
     min: -600000, max: 600000, step: 100, fmt: fmtMs,
-    get: () => ytBacking.offsetMs, apply: setYouTubeOffset,
-    enabled: () => ytBacking.active,
+    get: ytOffsetValue, apply: setYouTubeOffset,
+    enabled: ytEnabled,
   },
   ytFine: {
     min: -600000, max: 600000, step: 10, fmt: fmtMs,
-    get: () => ytBacking.offsetMs, apply: setYouTubeOffset,
-    enabled: () => ytBacking.active,
+    get: ytOffsetValue, apply: setYouTubeOffset,
+    enabled: ytEnabled,
   },
   // Kicks at most this far apart form a run that alternates feet.
   feetRun: {
     min: 60, max: 250, step: 10, fmt: (v) => `${Math.round(v)} ms`,
-    get: () => feetRunValue(), apply: setFeetRun,
-    enabled: () => !!currentSync(),
+    get: feetRunValue, apply: setFeetRun,
+    enabled: (t) => !!syncOf(t.song),
   },
 };
 
 // A −/+ stepper with press-and-hold repeat; the value is also a text box
 // that takes any number in range (not snapped to the step).
-function makeStepper(key) {
-  const { min, max, step, fmt, get, apply: applyValue, enabled } = STEPPER_DEFS[key];
+function makeStepper(key, target = null) {
+  const def = STEPPER_DEFS[key];
+  const { min, max, step, fmt, values } = def;
+  const get = () => def.get(target);
+  const applyValue = (v) => def.apply(v, target);
+  const enabled = def.enabled && (() => def.enabled(target));
   const decimals = STEPPER_DEFS[key].decimals ?? (step < 1 ? 2 : 0);
 
   const root = document.createElement('span');
@@ -2209,8 +3054,13 @@ function makeStepper(key) {
   };
   const bump = (d) => {
     if (enabled && !enabled()) return;
-    let v = Math.round((get() + d * step) / step) * step;
-    v = Math.max(min, Math.min(max, +v.toFixed(4)));
+    let v;
+    if (values) {
+      v = d > 0 ? values.find((x) => x > get()) ?? max : values.findLast((x) => x < get()) ?? min;
+    } else {
+      v = Math.round((get() + d * step) / step) * step;
+      v = Math.max(min, Math.min(max, +v.toFixed(4)));
+    }
     if (v !== get()) applyValue(v);
   };
   // Typed entry: focus shows the bare number; Enter or leaving commits,
@@ -2222,7 +3072,8 @@ function makeStepper(key) {
   const commit = () => {
     const n = parseFloat(val.value.replace(/[x×\s]|ms/gi, '').replace(',', '.'));
     if (Number.isFinite(n) && !(enabled && !enabled())) {
-      const v = Math.max(min, Math.min(max, +n.toFixed(decimals)));
+      let v = Math.max(min, Math.min(max, +n.toFixed(decimals)));
+      if (values) v = values.reduce((a, b) => (Math.abs(b - n) < Math.abs(a - n) ? b : a));
       if (v !== get()) applyValue(v);
     }
     stepper.refresh();
@@ -2257,7 +3108,7 @@ function makeStepper(key) {
   }
 
   root.append(down, val, up);
-  steppers[key].push(stepper);
+  trackStepper(key, stepper);
   stepper.refresh();
   return stepper;
 }
@@ -2266,11 +3117,11 @@ function initControlsFromSettings() {
   $('speed-stepper').append(makeStepper('scroll').el);
   $('playspeed-stepper').append(makeStepper('playSpeed').el);
   $('tabzoom-stepper').append(makeStepper('tabZoom').el);
-  for (const [key, id] of [['volMaster', 'vol'], ['volBgm', 'vol-bgm'], ['volNotes', 'vol-notes']]) {
+  for (const [key, id] of [['volMaster', 'vol'], ['volBgm', 'vol-bgm'], ['volNotes', 'vol-notes'], ['volClick', 'vol-click']]) {
     const input = $(id);
     input.value = settings[key];
     input.oninput = () => setVolumeSetting(key, parseFloat(input.value));
-    volEls[key].push(input);
+    trackVolume(key, input);
   }
 }
 
@@ -2355,6 +3206,7 @@ function buildLaneOrderList() {
     }
     ul.append(li);
   });
+  paintLanePresets();
 }
 
 function buildNoteColorList() {
@@ -2418,6 +3270,32 @@ function buildDisplayOpts() {
   };
   darkLabel.append('Dark', darkSel);
   wrap.append(darkLabel);
+
+  // Tab strip on/off + dock side (same state as the transport pill and T key).
+  const tabOnLabel = document.createElement('label');
+  tabOnLabel.className = 'display-row';
+  const tabOn = document.createElement('input');
+  tabOn.type = 'checkbox';
+  tabOn.id = 'opt-tab-on';
+  tabOn.checked = settings.tabPos !== 'off';
+  tabOn.onchange = () => setTabEnabled(tabOn.checked);
+  tabOnLabel.append(tabOn, 'Show tab strip');
+  wrap.append(tabOnLabel);
+
+  const tabDockLabel = document.createElement('label');
+  tabDockLabel.className = 'display-row';
+  const tabDockSel = document.createElement('select');
+  tabDockSel.id = 'opt-tab-dock';
+  for (const [val, txt] of [['bottom', 'Bottom'], ['top', 'Top'], ['right', 'Right (side)'], ['left', 'Left (side)']]) {
+    const opt = document.createElement('option');
+    opt.value = val;
+    opt.textContent = txt;
+    tabDockSel.append(opt);
+  }
+  tabDockSel.value = settings.tabDock;
+  tabDockSel.onchange = () => setTabDock(tabDockSel.value);
+  tabDockLabel.append('Tab position', tabDockSel);
+  wrap.append(tabDockLabel);
 
   for (const [key, text] of DISPLAY_TOGGLES) {
     const label = document.createElement('label');
@@ -2496,7 +3374,7 @@ async function buildSkinSection() {
   del.disabled = !sel.value;
   del.onclick = async () => {
     const id = sel.value;
-    if (!id || !confirm('Delete this skin?')) return;
+    if (!id || !(await confirmDialog('The skin’s images are removed from this browser.', { title: 'Delete skin?', okLabel: 'Delete', danger: true }))) return;
     await deleteSkin(id);
     if (settings.skinId === id) {
       settings.skinId = null;
@@ -2528,7 +3406,7 @@ async function importSkinZip(file) {
     await buildSkinSection();
   } catch (err) {
     console.error(err);
-    alert(`Failed to import skin:\n${err.message}`);
+    notify(`Failed to import skin:\n${err.message}`);
   }
   hideOverlay();
 }
@@ -2553,10 +3431,6 @@ function buildPlaybackSection() {
   const g = makeStepper('offsetGlobal');
   g.el.title = 'Display-audio offset: positive shifts notes later, to compensate for audio output latency (real-time ms, independent of play speed)';
   row('Display offset', g.el);
-  const c = makeStepper('offsetChart');
-  c.el.title = 'Extra offset for the currently open chart, added on top of the global display offset (song-time ms, scales with play speed)';
-  row('Chart offset', c.el);
-  buildCountInRows(row, wrap);
   for (const [key, text] of [['volClick', 'Count-in volume'], ['volNotes', 'Notes volume'], ['volBgm', 'BGM volume'], ['volMaster', 'Master volume']]) {
     const input = document.createElement('input');
     input.type = 'range';
@@ -2565,34 +3439,44 @@ function buildPlaybackSection() {
     input.step = '0.01';
     input.value = settings[key];
     input.oninput = () => setVolumeSetting(key, parseFloat(input.value));
-    volEls[key].push(input);
+    trackVolume(key, input);
     row(text, input);
   }
+}
+
+// A control like the stage bar's Scroll / Speed: small label, then the control.
+function labelledCtl(text, control, title = '') {
+  const wrap = document.createElement('span');
+  wrap.className = 'speed-ctl';
+  wrap.title = title;
+  const label = document.createElement('span');
+  label.className = 'ctl-label';
+  label.textContent = text;
+  wrap.append(label, control);
+  control.querySelector('input')?.setAttribute('aria-label', text);
+  return wrap;
 }
 
 // Per-song count-in: how many bars, and the bar you come in at. The clicks
 // play over the bars before it while the music runs; starting at or after
 // it (Play, Restart, a loop pass) counts in with silent bars instead.
-function buildCountInRows(row, wrap) {
-  if (!current || !player) {
-    const n = document.createElement('p');
-    n.className = 'panel-note';
-    n.textContent = 'Count-in: open a song to set it (each song keeps its own).';
-    wrap.append(n);
-    return;
-  }
-  const cfg = current.song.countIn || { bars: 0, entry: null };
-  const on = { start: true, resume: true, loop: true, ...cfg.on };
-  const bars = document.createElement('select');
-  for (const [v, text] of [[0, 'Off'], [1, '1 bar'], [2, '2 bars'], [4, '4 bars']]) {
-    const o = document.createElement('option');
-    o.value = String(v);
-    o.textContent = text;
-    bars.append(o);
-  }
-  bars.value = String(cfg.bars || 0);
-  bars.title = 'Clicks before the bar you come in at, for this song (all its charts)';
+const COUNT_IN_DEFAULT = { bars: 0, entry: null, on: { start: true, resume: true, loop: true } };
+const lastCountIn = new Map(); // song id -> its last settings, so stepping through Off keeps them (session only)
+function countInOf(t) {
+  const last = t.song.countIn || { ...lastCountIn.get(t.song.id), bars: 0 };
+  return { ...COUNT_IN_DEFAULT, ...last, on: { ...COUNT_IN_DEFAULT.on, ...last.on } };
+}
 
+function setCountInBars(bars, t) {
+  saveSongCountIn(t, { ...countInOf(t), bars });
+  refreshSteppers('countIn');
+  const more = songOpts.main.querySelector('.countin-more');
+  if (more) more.hidden = !bars;
+}
+
+// Where you come in and when it counts, below the main controls while the count-in is on.
+function countInDetails(t) {
+  const cfg = countInOf(t);
   const entryWrap = document.createElement('span');
   entryWrap.className = 'countin-entry';
   const entry = document.createElement('input');
@@ -2601,27 +3485,21 @@ function buildCountInRows(row, wrap) {
   entry.step = '1';
   entry.inputMode = 'numeric';
   entry.value = cfg.entry ?? '';
-  entry.placeholder = `Auto (${String(player.autoEntryNum()).padStart(3, '0')})`;
-  entry.title = 'Measure number where you come in, as the lanes show it. Empty = Auto: the first measure with drum notes.';
-  const here = document.createElement('button');
-  here.className = 'btn small';
-  here.textContent = 'Playhead';
-  here.title = 'Come in at the measure under the playhead';
-  entryWrap.append(entry, here);
+  entry.placeholder = t.live ? `Auto (${String(player.autoEntryNum()).padStart(3, '0')})` : 'Auto';
+  entryWrap.append(entry);
 
-  // When to count in.
   const when = document.createElement('span');
   when.className = 'countin-when';
   const boxes = {};
   for (const [key, text, title] of [
-    ['start', 'Start', 'Playing from the top, and Restart'],
-    ['resume', 'After pause', 'Play from anywhere else'],
-    ['loop', 'Loop passes', 'Each pass of a practice loop'],
+    ['start', 'Start', 'Count in when playing from the top, and on Restart'],
+    ['resume', 'After pause', 'Count in when playing from anywhere else'],
+    ['loop', 'Loop', 'Count in on each pass of a practice loop'],
   ]) {
     const label = document.createElement('label');
     const box = document.createElement('input');
     box.type = 'checkbox';
-    box.checked = on[key];
+    box.checked = cfg.on[key];
     label.title = title;
     label.append(box, ` ${text}`);
     when.append(label);
@@ -2630,43 +3508,113 @@ function buildCountInRows(row, wrap) {
 
   const save = () => {
     const v = entry.value.trim();
-    const next = {
-      bars: Number(bars.value),
+    saveSongCountIn(t, {
+      bars: countInOf(t).bars,
       entry: v === '' || !Number.isFinite(Number(v)) ? null : Math.max(0, Math.round(Number(v))),
       on: { start: boxes.start.checked, resume: boxes.resume.checked, loop: boxes.loop.checked },
-    };
-    saveSongCountIn(next);
+    });
   };
   for (const b of Object.values(boxes)) b.onchange = save;
-  bars.onchange = save;
   entry.onchange = save;
-  here.onclick = () => {
-    entry.value = String(player.barNumAt(player.time));
-    save();
-  };
-  row('Count-in', bars);
-  row('Enter at bar', entryWrap);
-  row('Count in on', when);
-  const extra = [entryWrap.parentElement, when.parentElement];
-  for (const r of extra) r.hidden = !cfg.bars;
-  bars.addEventListener('change', () => { for (const r of extra) r.hidden = !Number(bars.value); });
+  if (t.live) {
+    const here = document.createElement('button');
+    here.className = 'btn small';
+    here.textContent = 'Playhead';
+    here.title = 'Come in at the measure under the playhead';
+    here.onclick = () => {
+      entry.value = String(player.barNumAt(player.time));
+      save();
+    };
+    entryWrap.append(here);
+  }
+
+  const more = document.createElement('div');
+  more.className = 'song-opts-ctls countin-more';
+  more.hidden = !cfg.bars;
+  more.append(labelledCtl('Enter at', entryWrap,
+    'Measure number where you come in, as the lanes show it. Empty = Auto: the first measure with drum notes.'), when);
+  return more;
 }
 
-async function saveSongCountIn(cfg) {
-  if (!current) return;
-  const { song } = current;
+async function saveSongCountIn(t, cfg) {
+  const { id } = t.song;
   const value = cfg.bars ? cfg : null;
-  song.countIn = value;
-  player?.setCountIn(value);
+  lastCountIn.set(id, cfg);
+  // The copies in memory too, so no list reload (or lost focus) is needed.
+  for (const song of [t.song, current?.song, libSongs.find((x) => x.id === id)]) if (song?.id === id) song.countIn = value;
+  if (isLive(id)) player.setCountIn(value);
   try {
-    await patchSong(song.id, (s) => {
+    await track(patchSong(id, (s) => {
       if (value) s.countIn = value;
       else delete s.countIn;
-    });
+    }));
   } catch (err) {
     console.error(err);
-    alert(`Couldn\u2019t save the count-in:\n${err.message}`);
+    notify(`Couldn\u2019t save the count-in:\n${err.message}`);
   }
+}
+
+// ---- song options: the target of the count-in, offset, backing and feet controls ----
+
+// The chart open on the stage, else the song picked in the library; null = none.
+// live: it is on the stage, so changes also reach the player.
+function songTarget() {
+  if (!el.screenPlayer.hidden) return current && { song: current.song, chartInfo: current.chartInfo, live: true };
+  if (el.screenSelect.hidden) return null;
+  const modern = settings.aesthetic === 'modern';
+  const song = modern ? libSongs.find((x) => x.id === libPickedId) : selectedLibSong();
+  const chartInfo = song && (modern ? pickedChart(song) : selectedLibChart(song));
+  return chartInfo ? { song, chartInfo, live: false } : null;
+}
+const isLive = (id) => !el.screenPlayer.hidden && current?.song.id === id;
+const chartKeyOf = (t) => `${t.song.id}::${t.chartInfo.path}`;
+
+// The song as stored now and its files, whether or not it is open.
+const latestSong = async (id) => (isLive(id) ? current.song : getSong(id));
+async function filesOf(id) {
+  if (isLive(id)) return current.fileMap;
+  return new Map((await getSongFiles(id)).map((f) => [f.path, f.blob]));
+}
+
+// A chart being opened from the library: saves wait until it is on the stage, so they never
+// leave it with an outdated song record. And opening waits for the saves already under way.
+let opening = null;
+let opened = () => {};
+const storing = new Set();
+function track(p) {
+  storing.add(p);
+  const done = () => storing.delete(p);
+  p.then(done, done);
+  return p;
+}
+
+// Stepper values saved shortly after the last click, each held for its own song.
+const pendingEdits = new Map(); // `${key}|${songId}` -> { v, timer, run }
+function pendEdit(key, t, v, save) {
+  const k = `${key}|${t.song.id}`;
+  clearTimeout(pendingEdits.get(k)?.timer);
+  const e = { v };
+  e.run = () => {
+    clearTimeout(e.timer);
+    e.saving ||= Promise.resolve(save(v)).finally(() => { if (pendingEdits.get(k) === e) pendingEdits.delete(k); });
+  };
+  e.timer = setTimeout(e.run, 500);
+  pendingEdits.set(k, e);
+}
+const pendingValue = (key, t) => pendingEdits.get(`${key}|${t.song.id}`)?.v;
+function dropEdit(key, t) {
+  const k = `${key}|${t.song.id}`;
+  clearTimeout(pendingEdits.get(k)?.timer);
+  pendingEdits.delete(k);
+}
+async function flushSongEdits() {
+  for (const e of pendingEdits.values()) e.run();
+  await Promise.allSettled([...storing]);
+}
+
+// Work that ends after another song was picked or opened says whose it was.
+function announceDone(song, text) {
+  if (songTarget()?.song.id !== song.id) notify(`“${song.title}”: ${text}`, 'ok');
 }
 
 // ---- recording sync (Guitar Pro charts) ----
@@ -2674,9 +3622,10 @@ async function saveSongCountIn(cfg) {
 const AUDIO_ACCEPT = 'audio/*,.ogg,.mp3,.wav,.m4a,.aac,.flac,.opus,.webm,.xa';
 const modelCache = new Map(); // `${songId}::${path}` -> parsed model.json
 
-function currentSync() {
-  return current?.song.source === 'guitarpro' ? { ...NO_SYNC, ...current.song.sync } : null;
+function syncOf(song) {
+  return song?.source === 'guitarpro' ? { ...NO_SYNC, ...song.sync } : null;
 }
+const currentSync = () => syncOf(current?.song);
 
 async function loadModel(song, path, fileMap) {
   const key = `${song.id}::${path}`;
@@ -2735,65 +3684,64 @@ async function saveSongSync(song, fileMap, sync, putFiles = [], deletePaths = []
   return saved;
 }
 
-// Regenerates every chart of the open song for a new sync state, saves it,
-// and reloads the open chart at the same point of the recording.
+// Regenerates every chart of a Guitar Pro song for a new sync state and saves it. When it is
+// open, it is reloaded at the same point of the recording.
 // patch: an object, or a (sync) => object | null function that runs in
 // queue order, so it sees every earlier change (null = nothing to do).
-function applySync(patch, { putFiles = [], deletePaths = [] } = {}) {
+function applySync(t, patch, { putFiles = [], deletePaths = [] } = {}) {
+  const { id } = t.song;
+  let stored;
+  track(new Promise((r) => { stored = r; }));
   syncQueue = syncQueue.then(async () => {
-    if (!current || current.song.source !== 'guitarpro') return;
-    const { song, chartInfo, fileMap } = current;
-    if (typeof patch === 'function') {
-      try {
-        patch = await patch({ ...NO_SYNC, ...song.sync });
-      } catch (err) {
-        console.error(err);
-        alert(err.message);
-        return;
-      }
-      if (!patch) return;
-    }
-    const sync = { ...NO_SYNC, ...song.sync, ...patch };
-    showOverlay('Updating chart…');
+    await opening;
+    const busy = isLive(id) || el.screenPlayer.hidden; // no overlay over another song's stage
     try {
-      const updated = await saveSongSync(song, fileMap, sync, putFiles, deletePaths);
-
-      const wasPlaying = player?.playing;
-      const audioPos = (player?.time ?? 0) - bgmTime(currentDtx);
-      player?.pause();
-      current = { song: updated, chartInfo, fileMap };
-      const next = parseDTX(decodeText(await fileMap.get(chartInfo.path).arrayBuffer()));
-      await openChart(updated, chartInfo, {
-        fileMap, at: Math.max(0, audioPos + bgmTime(next)), autoplay: !!wasPlaying,
-      });
-      renderSongList();
+      const song = await latestSong(id);
+      if (!song) throw new Error('This song is no longer in the library.');
+      const before = syncOf(song);
+      if (!before) return;
+      if (typeof patch === 'function') patch = await patch(before);
+      if (!patch) return;
+      if (busy) showOverlay('Updating chart…');
+      const fileMap = await filesOf(id);
+      const updated = await saveSongSync(song, fileMap, { ...before, ...patch }, putFiles, deletePaths);
+      stored();
+      if (isLive(id)) {
+        const { chartInfo } = current;
+        const wasPlaying = player?.playing;
+        const audioPos = (player?.time ?? 0) - bgmTime(currentDtx);
+        player?.pause();
+        current = { song: updated, chartInfo, fileMap };
+        const next = parseDTX(decodeText(await fileMap.get(chartInfo.path).arrayBuffer()));
+        await openChart(updated, chartInfo, {
+          fileMap, at: Math.max(0, audioPos + bgmTime(next)), autoplay: !!wasPlaying,
+        });
+        renderSongList();
+      } else {
+        if (busy) hideOverlay();
+        await renderSongList();
+      }
     } catch (err) {
       console.error(err);
-      hideOverlay();
-      alert(`Could not update the chart:\n${err.message}`);
+      if (busy) hideOverlay();
+      notify(`Could not update the chart:\n${err.message}`);
+    } finally {
+      stored();
     }
-    buildSyncSection();
+    buildSongOptions();
   });
   return syncQueue;
 }
 
-let pendingShift = null;
-let shiftTimer = null;
-
-function syncShiftValue() {
-  return pendingShift ?? currentSync()?.shiftMs ?? 0;
+function syncShiftValue(t) {
+  return pendingValue('shift', t) ?? syncOf(t.song)?.shiftMs ?? 0;
 }
 
 // The value updates per click; the chart regenerates after the last one.
-function setSyncShift(v) {
-  pendingShift = v;
+function setSyncShift(v, t) {
+  pendEdit('shift', t, v, (shiftMs) => applySync(t, { shiftMs }));
   refreshSteppers('syncCoarse');
   refreshSteppers('syncFine');
-  clearTimeout(shiftTimer);
-  shiftTimer = setTimeout(() => {
-    const shiftMs = pendingShift;
-    applySync({ shiftMs }).then(() => { if (pendingShift === shiftMs) pendingShift = null; });
-  }, 500);
 }
 
 function pickFile(accept) {
@@ -2810,8 +3758,7 @@ function pickFile(accept) {
   });
 }
 
-async function attachRecording() {
-  if (!current) return;
+async function attachRecording(t) {
   const file = await pickFile(AUDIO_ACCEPT);
   if (!file) return;
   showOverlay(`Decoding ${file.name}…`);
@@ -2822,13 +3769,15 @@ async function attachRecording() {
     buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(file);
   } catch {
     hideOverlay();
-    alert(`Could not decode ${file.name}. Try an OGG, MP3, WAV, M4A or XA file.`);
+    notify(`Could not decode ${file.name}. Try an OGG, MP3, WAV, M4A or XA file.`);
     return;
   }
   const path = normPath('audio/' + basename(file.name));
-  const old = currentSync()?.audio?.path;
-  pendingShift = null;
+  const before = syncOf(await latestSong(t.song.id));
+  const old = before?.audio?.path;
+  dropEdit('shift', t);
   await applySync(
+    t,
     {
       audio: { path, name: file.name, size: file.size, duration: Math.round(buffer.duration * 1000) / 1000 },
       kit: false, // the recording already has the drums
@@ -2837,16 +3786,16 @@ async function attachRecording() {
     },
     {
       putFiles: [{ path, origPath: file.name, blob: file }],
-      deletePaths: [...(old && old !== path ? [old] : []), ...stemPaths(currentSync())],
+      deletePaths: [...(old && old !== path ? [old] : []), ...stemPaths(before)],
     },
   );
 }
 
-function removeRecording() {
-  const old = currentSync()?.audio?.path;
-  if (!old) return;
-  pendingShift = null;
-  applySync({ audio: null, kit: true, stems: null, ...NO_TIMING }, { deletePaths: [old, ...stemPaths(currentSync())] });
+async function removeRecording(t) {
+  const before = syncOf(await latestSong(t.song.id));
+  if (!before?.audio) return;
+  dropEdit('shift', t);
+  applySync(t, { audio: null, kit: true, stems: null, ...NO_TIMING }, { deletePaths: [before.audio.path, ...stemPaths(before)] });
 }
 
 // ---- backing audio for chart-only DTX songs (AUDIO_CONTRACT §8) ----
@@ -2880,6 +3829,11 @@ function currentDtxAudio() {
   return current ? attachedDtxAudio(current.song, current.fileMap) : null;
 }
 
+// The attached recording of the song options' target.
+function dtxAudioOf(t) {
+  return t.song.source !== 'guitarpro' && t.song.dtxAudio?.path ? t.song.dtxAudio : null;
+}
+
 function isDtxSong() {
   return !!current && current.song.source !== 'guitarpro';
 }
@@ -2893,8 +3847,6 @@ function startYouTubeBacking({ videoId, offsetMs = 0 }) {
 }
 
 function stopYouTubeBacking() {
-  clearTimeout(ytOffsetTimer);
-  ytOffsetTimer = null;
   ytBacking.destroy();
   ytError = null;
 }
@@ -2929,42 +3881,57 @@ function ytCandidate() {
   return s?.ytBacking?.videoId || s?.catalog?.youtube || null;
 }
 
-function promptYouTube() {
-  const v = prompt('YouTube link or video id of this song:', ytCandidate() ? `https://youtu.be/${ytCandidate()}` : '');
-  if (v != null && v.trim()) enableYouTubeBacking(v);
+async function promptYouTube() {
+  const v = await promptDialog('A YouTube link or video id of this song.', {
+    title: 'Link YouTube backing', value: ytCandidate() ? `https://youtu.be/${ytCandidate()}` : '', placeholder: 'https://youtu.be/…', okLabel: 'Link',
+  });
+  const t = songTarget();
+  if (t && v != null && v.trim()) enableYouTubeBacking(t, v);
 }
 
-// Saves a change to the open DTX song (plus file changes) and reloads the
-// chart at the same point of its backing audio. Changes run in order.
+// Saves a change to a DTX song (plus file changes). When it is open, reload: true also reloads
+// the chart at the same point of its backing audio. Changes run in order.
 let dtxQueue = Promise.resolve();
-function saveDtxSong(change, { putFiles = [], deletePaths = [], reload = true } = {}) {
+function saveDtxSong(t, change, { putFiles = [], deletePaths = [], reload = true } = {}) {
+  const { id } = t.song;
+  let stored;
+  track(new Promise((r) => { stored = r; }));
   dtxQueue = dtxQueue.then(async () => {
-    if (!isDtxSong()) return;
-    const { song, chartInfo, fileMap } = current;
-    if (reload) showOverlay('Updating chart…');
+    await opening;
+    const busy = reload && (isLive(id) || el.screenPlayer.hidden); // no overlay over another song's stage
+    if (busy) showOverlay('Updating chart…');
     try {
+      const fileMap = await filesOf(id);
       for (const f of putFiles) fileMap.set(f.path, f.blob);
       for (const p of deletePaths) fileMap.delete(p);
       const size = [...fileMap.values()].reduce((a, b) => a + b.size, 0);
-      const saved = await patchSong(song.id, (s) => { change(s); s.size = size; }, putFiles, deletePaths);
+      const saved = await patchSong(id, (s) => { change(s); s.size = size; }, putFiles, deletePaths);
+      stored();
       if (!saved) throw new Error('This song was deleted from the library.');
-      if (current?.song.id !== song.id) { if (reload) hideOverlay(); return; }
-      if (!reload) {
-        current = { ...current, song: saved };
+      if (!isLive(id)) {
+        if (busy) hideOverlay();
+        await renderSongList();
       } else {
-        const wasPlaying = player?.playing;
-        const audioAt = (player?.time ?? 0) - bgmTime(currentDtx);
-        player?.pause();
-        current = { song: saved, chartInfo, fileMap };
-        await openChart(saved, chartInfo, { fileMap, audioAt, autoplay: !!wasPlaying });
+        if (!reload) {
+          current = { ...current, song: saved };
+        } else {
+          const { chartInfo } = current;
+          const wasPlaying = player?.playing;
+          const audioAt = (player?.time ?? 0) - bgmTime(currentDtx);
+          player?.pause();
+          current = { song: saved, chartInfo, fileMap };
+          await openChart(saved, chartInfo, { fileMap, audioAt, autoplay: !!wasPlaying });
+        }
+        renderSongList();
       }
-      renderSongList();
     } catch (err) {
       console.error(err);
-      if (reload) hideOverlay();
-      alert(`Could not update the song:\n${err.message}`);
+      if (busy) hideOverlay();
+      notify(`Could not update the song:\n${err.message}`);
+    } finally {
+      stored();
     }
-    buildSyncSection();
+    buildSongOptions();
     updatePlayerAudioUI();
   });
   return dtxQueue;
@@ -2980,10 +3947,10 @@ function freeAudioPath(fileMap, name, mine) {
   }
 }
 
-async function attachDtxAudio() {
-  if (!isDtxSong()) return;
+async function attachDtxAudio(t = songTarget()) {
+  if (!t || t.song.source === 'guitarpro') return;
   const file = await pickFile(AUDIO_ACCEPT);
-  if (!file || !isDtxSong()) return;
+  if (!file) return;
   showOverlay(`Decoding ${file.name}…`);
   let buffer;
   try {
@@ -2992,14 +3959,15 @@ async function attachDtxAudio() {
     buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(file);
   } catch {
     hideOverlay();
-    alert(`Could not decode ${file.name}. Try an OGG, MP3, WAV, M4A or XA file.`);
+    notify(`Could not decode ${file.name}. Try an OGG, MP3, WAV, M4A or XA file.`);
     return;
   }
-  stopYouTubeBacking(); // never alongside a local recording
-  const old = current.song.dtxAudio?.path || null;
-  const path = freeAudioPath(current.fileMap, file.name, old);
-  pendingDtxShift = null;
-  await saveDtxSong((s) => {
+  if (isLive(t.song.id)) stopYouTubeBacking(); // never alongside a local recording
+  const old = (await latestSong(t.song.id))?.dtxAudio?.path || null;
+  const path = freeAudioPath(await filesOf(t.song.id), file.name, old);
+  dropEdit('dtxShift', t);
+  dropEdit('yt', t);
+  await saveDtxSong(t, (s) => {
     s.dtxAudio = {
       path, name: file.name, size: file.size,
       duration: Math.round(buffer.duration * 1000) / 1000,
@@ -3012,26 +3980,27 @@ async function attachDtxAudio() {
   });
 }
 
-function removeDtxAudio() {
-  const old = current?.song.dtxAudio?.path;
-  if (!isDtxSong() || !current.song.dtxAudio) return;
-  pendingDtxShift = null;
-  saveDtxSong((s) => { delete s.dtxAudio; }, { deletePaths: old ? [old] : [] });
+async function removeDtxAudio(t) {
+  const old = (await latestSong(t.song.id))?.dtxAudio?.path;
+  if (!old) return;
+  dropEdit('dtxShift', t);
+  saveDtxSong(t, (s) => { delete s.dtxAudio; }, { deletePaths: [old] });
 }
 
-function resetDtxTiming() {
-  pendingDtxShift = null;
-  saveDtxSong((s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs: 0, barTimes: null, align: null }; });
+function resetDtxTiming(t) {
+  dropEdit('dtxShift', t);
+  saveDtxSong(t, (s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs: 0, barTimes: null, align: null }; });
 }
 
-async function autoAlignDtx() {
-  const audio = currentDtxAudio();
+async function autoAlignDtx(t) {
+  const audio = dtxAudioOf(t);
   if (!audio || aligning) return;
-  const { song, chartInfo, fileMap } = current;
+  const { song, chartInfo } = t;
   const controller = new AbortController();
   aligning = { controller, progress: 0, songId: song.id };
-  buildSyncSection();
+  buildSongOptions();
   try {
+    const fileMap = await filesOf(song.id);
     const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     const buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(fileMap.get(audio.path));
     // The chart as written: alignment maps its own measures to the recording.
@@ -3042,11 +4011,10 @@ async function autoAlignDtx() {
       onProgress: (p) => { if (aligning) { aligning.progress = p; updateAlignStatus(); } },
     });
     aligning = null;
-    if (current?.song.id !== song.id) return; // another song was opened meanwhile
     const uncertain = res.confidence.map((c, b) => (c !== null && c < 0.35 ? b : -1)).filter((b) => b >= 0);
-    pendingDtxShift = null;
-    await saveDtxSong((s) => {
-      if (!s.dtxAudio) return;
+    dropEdit('dtxShift', t);
+    await saveDtxSong(t, (s) => {
+      if (s.dtxAudio?.path !== audio.path) return; // replaced or removed meanwhile
       s.dtxAudio = {
         ...s.dtxAudio,
         barTimes: res.barTimes,
@@ -3054,78 +4022,76 @@ async function autoAlignDtx() {
         align: { overall: res.overall, method: res.method, uncertain, at: Date.now() },
       };
     });
+    announceDone(song, 'aligned to its recording.');
   } catch (err) {
     aligning = null;
     if (err.name !== 'AbortError') {
       console.error(err);
-      alert(`Auto-align failed:\n${err.message}`);
+      notify(`Auto-align failed:\n${err.message}`);
     }
-    buildSyncSection();
+    buildSongOptions();
   }
 }
 
-let pendingDtxShift = null;
-let dtxShiftTimer = null;
-
-function dtxShiftValue() {
-  return pendingDtxShift ?? currentDtxAudio()?.shiftMs ?? 0;
+function dtxShiftValue(t) {
+  return pendingValue('dtxShift', t) ?? dtxAudioOf(t)?.shiftMs ?? 0;
 }
 
 // The value updates per click; the chart reloads after the last one.
-function setDtxShift(v) {
-  pendingDtxShift = v;
+function setDtxShift(v, t) {
+  pendEdit('dtxShift', t, v, (shiftMs) => saveDtxSong(t, (s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs }; }));
   refreshSteppers('dtxCoarse');
   refreshSteppers('dtxFine');
-  clearTimeout(dtxShiftTimer);
-  dtxShiftTimer = setTimeout(() => {
-    const shiftMs = pendingDtxShift;
-    saveDtxSong((s) => { if (s.dtxAudio) s.dtxAudio = { ...s.dtxAudio, shiftMs }; })
-      .then(() => { if (pendingDtxShift === shiftMs) pendingDtxShift = null; });
-  }, 500);
 }
 
-async function enableYouTubeBacking(videoIdOrUrl) {
-  if (!isDtxSong()) return;
+// On the stage the running video counts; elsewhere what is stored.
+function ytEnabled(t) {
+  return t.live ? ytBacking.active : !!t.song.ytBacking?.enabled && !dtxAudioOf(t);
+}
+function ytOffsetValue(t) {
+  return pendingValue('yt', t) ?? (t.live && ytBacking.active ? ytBacking.offsetMs : t.song.ytBacking?.offsetMs || 0);
+}
+
+async function enableYouTubeBacking(t, videoIdOrUrl) {
+  if (t.song.source === 'guitarpro') return;
   const videoId = parseYouTubeId(videoIdOrUrl);
   if (!videoId) {
-    alert('That doesn’t look like a YouTube link or video id.');
+    notify('That doesn’t look like a YouTube link or video id.');
     return;
   }
-  if (currentDtxAudio()) {
-    alert('This song has an attached audio file, which plays instead of YouTube. Remove it first to use YouTube backing.');
+  if (dtxAudioOf(t)) {
+    notify('This song has an attached audio file, which plays instead of YouTube. Remove it first to use YouTube backing.');
     return;
   }
-  const prev = current.song.ytBacking;
-  const ytb = { videoId, offsetMs: prev?.videoId === videoId ? prev.offsetMs || 0 : 0, enabled: true };
-  startYouTubeBacking(ytb);
-  updatePlayerAudioUI();
-  await saveDtxSong((s) => { s.ytBacking = ytb; }, { reload: false });
+  const offsetMs = t.song.ytBacking?.videoId === videoId ? ytOffsetValue(t) : 0;
+  const ytb = { videoId, offsetMs, enabled: true };
+  dropEdit('yt', t);
+  if (isLive(t.song.id)) {
+    startYouTubeBacking(ytb);
+    updatePlayerAudioUI();
+  }
+  await saveDtxSong(t, (s) => { s.ytBacking = ytb; }, { reload: false });
 }
 
-async function disableYouTubeBacking() {
-  if (!isDtxSong()) return;
-  const offsetMs = ytBacking.active ? ytBacking.offsetMs : current.song.ytBacking?.offsetMs || 0;
-  stopYouTubeBacking();
-  updatePlayerAudioUI();
-  if (!current.song.ytBacking) return;
-  await saveDtxSong((s) => { if (s.ytBacking) s.ytBacking = { ...s.ytBacking, offsetMs, enabled: false }; }, { reload: false });
+async function disableYouTubeBacking(t) {
+  const offsetMs = ytOffsetValue(t);
+  dropEdit('yt', t);
+  if (isLive(t.song.id)) {
+    stopYouTubeBacking();
+    updatePlayerAudioUI();
+  }
+  await saveDtxSong(t, (s) => { if (s.ytBacking) s.ytBacking = { ...s.ytBacking, offsetMs, enabled: false }; }, { reload: false });
 }
 
-// Applies at once; saved shortly after the last change.
-let ytOffsetTimer = null;
-function setYouTubeOffset(ms) {
-  if (!ytBacking.active || !isDtxSong()) return;
+// On the stage it applies at once; saved shortly after the last change.
+function setYouTubeOffset(ms, t = songTarget()) {
+  if (!t || !ytEnabled(t)) return;
   const offsetMs = Math.max(-600000, Math.min(600000, Math.round(ms)));
-  ytBacking.setOffsetMs(offsetMs);
+  if (isLive(t.song.id)) ytBacking.setOffsetMs(offsetMs);
+  pendEdit('yt', t, offsetMs, () => saveDtxSong(t, (s) => { if (s.ytBacking) s.ytBacking = { ...s.ytBacking, offsetMs }; }, { reload: false }));
   refreshSteppers('ytCoarse');
   refreshSteppers('ytFine');
   updatePlayerAudioUI();
-  const videoId = ytBacking.videoId;
-  clearTimeout(ytOffsetTimer);
-  ytOffsetTimer = setTimeout(() => {
-    ytOffsetTimer = null;
-    saveDtxSong((s) => { s.ytBacking = { ...(s.ytBacking || {}), videoId, offsetMs, enabled: true }; }, { reload: false });
-  }, 500);
 }
 
 // Locks the video's current time onto the chart's playhead: pause both at
@@ -3133,14 +4099,14 @@ function setYouTubeOffset(ms) {
 function syncYouTubeBeat1() {
   const ytTime = ytBacking.getCurrentTime();
   if (!player || ytTime == null) {
-    alert('The YouTube video isn’t ready yet.');
+    notify('The YouTube video isn’t ready yet.');
     return;
   }
   if (player.countingIn) return;
   setYouTubeOffset((ytTime - player.time) * 1000);
 }
 
-$('noaudio-yt').onclick = () => { const id = ytCandidate(); if (id) enableYouTubeBacking(id); else promptYouTube(); };
+$('noaudio-yt').onclick = () => { const id = ytCandidate(); if (id) enableYouTubeBacking(songTarget(), id); else promptYouTube(); };
 $('noaudio-attach').onclick = () => attachDtxAudio();
 $('noaudio-close').onclick = () => { noAudioDismissed = current?.song.id ?? null; updatePlayerAudioUI(); };
 $('yt-sync').onclick = () => syncYouTubeBeat1();
@@ -3165,7 +4131,7 @@ async function loadStemKeysounds(song, fileMap, dtx, missing, failed) {
     player.setStemKeysounds(null);
     return;
   }
-  el.overlayText.textContent = 'Decoding drum stems…';
+  setLoadText('Decoding drum stems…');
   const buffers = {};
   for (const [name, path] of Object.entries(sync.stems.files)) {
     if (name === 'nodrums') continue;
@@ -3187,17 +4153,18 @@ function modelsReady() {
 async function refreshModels() {
   modelState = await listModels().catch(() => ({ drums: null, drumsep: null }));
   buildModelsSection();
-  buildSyncSection();
+  buildSongOptions();
 }
 
-async function separateDrums() {
-  const sync = currentSync();
+async function separateDrums(t) {
+  const { song } = t;
+  const sync = syncOf(song);
   if (!sync?.audio || separating) return;
-  const { song, fileMap } = current;
   const controller = new AbortController();
   separating = { controller, progress: 0, phase: 'Starting', songId: song.id, t0: performance.now() };
-  buildSyncSection();
+  buildSongOptions();
   try {
+    const fileMap = await filesOf(song.id);
     const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     const buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(fileMap.get(sync.audio.path));
     const { separateRecording, STEM_DIR } = await import('./separate.js');
@@ -3228,36 +4195,28 @@ async function separateDrums() {
       at: Date.now(),
       use: true,
     };
-    if (current?.song.id === song.id) {
-      const old = stemPaths(currentSync()).filter((p) => !Object.values(files).includes(p));
-      await applySync({ stems, kit: false }, { putFiles, deletePaths: old });
-    } else {
-      // Another song was opened meanwhile: store the result with its own song.
-      const latest = (await listSongs()).find((s) => s.id === song.id);
-      if (!latest) return;
-      const synced = { ...NO_SYNC, ...latest.sync, stems, kit: false };
-      const old = stemPaths(latest.sync).filter((p) => !Object.values(files).includes(p));
-      await saveSongSync(latest, fileMap, synced, putFiles, old);
-      renderSongList();
-    }
+    // Stored with its own song, whichever is picked or open by now.
+    const old = stemPaths(syncOf(await latestSong(song.id))).filter((p) => !Object.values(files).includes(p));
+    await applySync(t, (now) => (now.audio?.path === sync.audio.path ? { stems, kit: false } : null), { putFiles, deletePaths: old });
+    announceDone(song, 'drums separated.');
   } catch (err) {
     separating = null;
     if (err.name !== 'AbortError') {
       console.error(err);
-      alert(`Drum separation failed:\n${err.message}`);
+      notify(`Drum separation failed:\n${err.message}`);
     }
-    buildSyncSection();
+    buildSongOptions();
   }
 }
 
-function removeStems() {
-  const paths = stemPaths(currentSync());
+async function removeStems(t) {
+  const paths = stemPaths(syncOf(await latestSong(t.song.id)));
   if (!paths.length) return;
-  applySync({ stems: null }, { deletePaths: paths });
+  applySync(t, { stems: null }, { deletePaths: paths });
 }
 
-function separateStatusText(sync) {
-  if (separating && separating.songId === current?.song.id) {
+function separateStatusText(sync, t) {
+  if (separating && separating.songId === t.song.id) {
     const { progress, phase, t0, stats } = separating;
     let text = `${phase}… ${Math.round(progress * 100)}%`;
     const elapsed = (performance.now() - t0) / 1000;
@@ -3275,7 +4234,7 @@ function separateStatusText(sync) {
     return text;
   }
   if (!modelState) return '';
-  if (!modelsReady()) return 'Splits the recording into a drumless backing track and one keysound per drum note. Install the two separation models first (Separation models, below).';
+  if (!modelsReady()) return 'Splits the recording into a drumless backing track and one keysound per drum note. Install the two separation models first (Settings → Drum separation).';
   let text = 'Splits the recording into a drumless backing track and one keysound per drum note. Takes a few minutes.';
   if (!navigator.gpu) text += ' This browser has no WebGPU, so it runs on the CPU and is much slower.';
   return text;
@@ -3283,8 +4242,9 @@ function separateStatusText(sync) {
 
 function updateSeparateStatus() {
   const node = document.getElementById('sync-sep-status');
-  const sync = currentSync();
-  if (node && sync) node.textContent = separateStatusText(sync);
+  const t = songTarget();
+  const sync = syncOf(t?.song);
+  if (node && sync) node.textContent = separateStatusText(sync, t);
 }
 
 function pickFiles(accept) {
@@ -3309,7 +4269,9 @@ async function installModels(kind) {
     if (!files.length) return;
     run = (opts) => installFromFiles(files, opts);
   } else {
-    const url = prompt('URL of a model’s .json manifest (its .onnx must sit next to it, and the server must allow CORS):');
+    const url = await promptDialog('URL of a model’s .json manifest (its .onnx must sit next to it, and the server must allow CORS).', {
+      title: 'Install model from URL', placeholder: 'https://…/model.json', okLabel: 'Install', type: 'url',
+    });
     if (!url?.trim()) return;
     run = (opts) => installFromUrl(url.trim(), opts);
   }
@@ -3329,7 +4291,7 @@ async function installModels(kind) {
   } catch (err) {
     if (err.name !== 'AbortError') {
       console.error(err);
-      alert(`Model install failed:\n${err.message}`);
+      notify(`Model install failed:\n${err.message}`);
     }
   }
   modelTask = null;
@@ -3375,7 +4337,7 @@ function buildModelsSection() {
     const actions = document.createElement('span');
     if (m && !modelTask) {
       actions.append(button('Remove', async () => {
-        if (!confirm(`Remove the ${label.toLowerCase()} (${m.manifest.name})?`)) return;
+        if (!(await confirmDialog(`Remove the ${label.toLowerCase()} (${m.manifest.name})?`, { title: 'Remove model?', okLabel: 'Remove', danger: true }))) return;
         await removeModel(role);
         await refreshModels();
       }));
@@ -3415,14 +4377,16 @@ async function songAlignModel(song, fileMap) {
   return { ...models[0], bars };
 }
 
-async function autoAlign(pins = currentSync()?.pins || []) {
-  const sync = currentSync();
+async function autoAlign(t, pins = null) {
+  const { song } = t;
+  const sync = syncOf(song);
   if (!sync?.audio || aligning) return;
-  const { song, fileMap } = current;
+  pins ??= sync.pins || [];
   const controller = new AbortController();
   aligning = { controller, progress: 0, songId: song.id };
-  buildSyncSection();
+  buildSongOptions();
   try {
+    const fileMap = await filesOf(song.id);
     const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     const buffer = await new SoundBank(player?.ctx || new OAC(1, 1, 44100)).decode(fileMap.get(sync.audio.path));
     const model = await songAlignModel(song, fileMap);
@@ -3433,22 +4397,23 @@ async function autoAlign(pins = currentSync()?.pins || []) {
       onProgress: (p) => { if (aligning) { aligning.progress = p; updateAlignStatus(); } },
     });
     aligning = null;
-    if (current?.song.id !== song.id) return; // another song was opened meanwhile
     const uncertain = res.confidence.map((c, b) => (c !== null && c < 0.35 ? b : -1)).filter((b) => b >= 0);
-    pendingShift = null;
-    await applySync({
+    dropEdit('shift', t);
+    // Nothing to do when the recording was replaced or removed meanwhile.
+    await applySync(t, (now) => (now.audio?.path === sync.audio.path ? {
       barTimes: res.barTimes,
       shiftMs: 0,
       pins,
       align: { overall: res.overall, method: res.method, uncertain, at: Date.now() },
-    });
+    } : null));
+    announceDone(song, 'aligned to its recording.');
   } catch (err) {
     aligning = null;
     if (err.name !== 'AbortError') {
       console.error(err);
-      alert(`Auto-align failed:\n${err.message}`);
+      notify(`Auto-align failed:\n${err.message}`);
     }
-    buildSyncSection();
+    buildSongOptions();
   }
 }
 
@@ -3468,19 +4433,20 @@ async function pinAtPlayhead() {
   const pins = (sync.pins || []).filter((p) => p.bar !== bar && (p.bar < bar ? p.time < now : p.time > now));
   pins.push({ bar, time: now });
   pins.sort((a, b) => a.bar - b.bar);
-  autoAlign(pins);
+  autoAlign({ song, chartInfo, live: true }, pins);
 }
 
-function leadBarsNow() {
-  const sync = currentSync();
-  const model = current && modelCache.get(`${current.song.id}::${current.chartInfo.model}`);
-  if (!sync?.audio || !model) return 0;
+// Lead-in measures of a song's charts; null when its score isn't loaded (off the stage).
+function leadBarsOf(t) {
+  const sync = syncOf(t.song);
+  if (!sync?.audio) return 0;
+  const model = modelCache.get(`${t.song.id}::${t.chartInfo.model}`);
+  if (!model) return null;
   try { return buildTimedChart(model, barTimesForSync(model, sync)).leadBars; } catch { return 0; }
 }
 
 // Measure numbers as the player shows them (lead-in measures included).
-function measureList(bars) {
-  const lead = leadBarsNow();
+function measureList(bars, lead) {
   const nums = bars.map((b) => b + lead);
   const parts = [];
   for (let i = 0; i < nums.length; i++) {
@@ -3493,45 +4459,120 @@ function measureList(bars) {
   return parts.length > 6 ? parts.slice(0, 6).join(', ') + ', …' : parts.join(', ');
 }
 
-function alignStatusText(sync) {
-  if (aligning && aligning.songId === current?.song.id) return `Aligning… ${Math.round(aligning.progress * 100)}%`;
+function alignStatusText(sync, t) {
+  if (aligning && aligning.songId === t.song.id) return `Aligning… ${Math.round(aligning.progress * 100)}%`;
   const a = sync.align;
   if (!a) return 'Not aligned yet. Auto-align times every measure to the recording.';
   const pct = Math.round(a.overall * 100);
   let text = `${a.method === 'constant' ? 'Steady tempo' : 'Follows the recording’s tempo'} · ${pct}% confident.`;
   if (a.overall < 0.5) {
-    text += currentSync()
+    text += syncOf(t.song)
       ? ' This may be wrong: while it plays, press P at a few downbeats to pin them, which re-aligns.'
       : ' This may be wrong: check it while it plays, and Reset if it drifts.';
   }
-  else if (a.uncertain?.length) text += ` Uncertain: measure${a.uncertain.length > 1 ? 's' : ''} ${measureList(a.uncertain)}.`;
+  else if (a.uncertain?.length) {
+    const lead = leadBarsOf(t);
+    const many = a.uncertain.length > 1 ? 's' : '';
+    text += lead == null ? ` Uncertain in ${a.uncertain.length} measure${many}.` : ` Uncertain: measure${many} ${measureList(a.uncertain, lead)}.`;
+  }
   if (sync.pins?.length) text += ` ${sync.pins.length} pinned.`;
   return text;
 }
 
 function updateAlignStatus() {
   const node = document.getElementById('sync-align-status');
-  const sync = currentSync() || currentDtxAudio();
-  if (node && sync) node.textContent = alignStatusText(sync);
+  const t = songTarget();
+  const sync = t && (syncOf(t.song) || dtxAudioOf(t));
+  if (node && sync) node.textContent = alignStatusText(sync, t);
 }
 
-function buildSyncSection() {
-  buildFeetSection();
-  const wrap = $('sync-opts');
-  if (!wrap) return;
-  wrap.replaceChildren();
-  const sync = currentSync();
-  if (!sync && isDtxSong()) {
-    buildDtxAudioSection(wrap);
+// One element, moved to wherever the options show now (so open sections and ids are kept):
+// the Arcade info pane, the panel over Modern's bar, or Settings → This song on the stage.
+const songOpts = (() => {
+  const root = document.createElement('div');
+  root.className = 'song-opts';
+  const main = document.createElement('div');
+  main.className = 'song-opts-main';
+  const box = document.createElement('details');
+  box.className = 'song-opts-sec';
+  const head = document.createElement('summary');
+  const title = document.createElement('span');
+  const state = document.createElement('span');
+  state.className = 'song-opts-state';
+  head.append(icon('chevron-right', 'icon icon-sm'), title, state);
+  const rows = document.createElement('div');
+  rows.className = 'opts-list';
+  box.append(head, rows);
+  root.append(main, box);
+  return { root, main, title, state, rows };
+})();
+const SONG_OPTS_WIDE = matchMedia('(min-width: 820px)'); // Arcade: narrower, the pane sits over the wheel
+let songOptsFor = null; // the target they were built for
+
+function songOptsHost(t) {
+  if (t.live) return $('song-opts');
+  if (settings.aesthetic === 'arcade' && SONG_OPTS_WIDE.matches) return $('lib-arcade-showcase').querySelector('.arc-options');
+  if (settings.aesthetic === 'studio') return $('lib-daw-inspector').querySelector('.daw-options');
+  return $('song-options-body');
+}
+
+// Puts the options where they belong and rebuilds them when they are for another song or chart.
+function paintSongOptions() {
+  const t = songTarget();
+  const host = t && songOptsHost(t);
+  if (!host) {
+    songOpts.root.remove();
+    songOptsFor = null;
+    togglePopover('song-options-panel', false);
     return;
   }
-  if (!sync) {
-    const p = document.createElement('p');
-    p.className = 'panel-note';
-    p.textContent = 'Open a chart to attach a recording of the song, or play it along with a YouTube video.';
-    wrap.append(p);
-    return;
-  }
+  if (songOpts.root.parentNode !== host) host.replaceChildren(songOpts.root);
+  if (host.id !== 'song-options-body') togglePopover('song-options-panel', false);
+  if (songOptsFor?.song !== t.song || songOptsFor.chartInfo.path !== t.chartInfo.path || songOptsFor.live !== t.live) buildSongOptions();
+}
+
+function buildSongOptions() {
+  const t = songTarget();
+  if (!t) { paintSongOptions(); return; }
+  songOptsFor = t;
+  $('song-options-title').textContent = t.song.title || 'Untitled';
+  $('song-opts-name').textContent = t.song.title || 'Untitled';
+  const { main, title, state, rows } = songOpts;
+
+  const ctls = document.createElement('div');
+  ctls.className = 'song-opts-ctls';
+  const chart = t.chartInfo.label || t.chartInfo.title || basename(t.chartInfo.path);
+  ctls.append(
+    labelledCtl('Count-in', makeStepper('countIn', t).el, 'Clicks before the bar you come in at, for this song (all its charts)'),
+    labelledCtl('Offset', makeStepper('offsetChart', t).el,
+      `Extra offset for this chart (${chart}), added on top of the global display offset (song-time ms, scales with play speed)`),
+  );
+  main.replaceChildren(ctls, countInDetails(t));
+
+  const heading = (text) => {
+    const h = document.createElement('span');
+    h.className = 'sync-subhead';
+    h.textContent = text;
+    rows.append(h);
+  };
+  const sync = syncOf(t.song);
+  title.textContent = sync ? 'Backing audio & feet' : 'Backing audio';
+  state.textContent = (sync ? sync.audio : dtxAudioOf(t))?.name
+    || (sync ? 'Drum sounds only' : ytEnabled(t) ? 'YouTube' : 'From the chart');
+  rows.replaceChildren();
+  if (sync) {
+    heading('Recording');
+    buildSyncSection(rows, t, sync);
+    heading('Guitar Pro feet');
+    buildFeetSection(rows, t, sync);
+  } else buildDtxAudioSection(rows, t);
+  // Freshly made controls register themselves; put the block in place last.
+  paintSongOptions();
+}
+SONG_OPTS_WIDE.addEventListener('change', () => paintSongOptions());
+
+// Recording, timing and stems of a Guitar Pro song.
+function buildSyncSection(wrap, t, sync) {
   const row = (text, ...nodes) => {
     const r = document.createElement('span');
     r.className = 'display-row';
@@ -3553,54 +4594,53 @@ function buildSyncSection() {
   name.textContent = sync.audio ? `${sync.audio.name} (${fmtTime(sync.audio.duration)})` : 'None';
   name.title = sync.audio?.name || '';
   const actions = document.createElement('span');
-  actions.append(button(sync.audio ? 'Replace…' : 'Attach…', attachRecording, 'Pick an audio file of this song (OGG, MP3, WAV, M4A…). It is stored with the song in this browser.'));
-  if (sync.audio) actions.append(button('Remove', removeRecording));
+  actions.append(button(sync.audio ? 'Replace…' : 'Attach…', () => attachRecording(t), 'Pick an audio file of this song (OGG, MP3, WAV, M4A…). It is stored with the song in this browser.'));
+  if (sync.audio) actions.append(button('Remove', () => removeRecording(t)));
   row(name, actions).classList.add('sync-recording');
 
   const kit = document.createElement('input');
   kit.type = 'checkbox';
   kit.checked = sync.kit !== false;
-  kit.onchange = () => applySync({ kit: kit.checked });
+  kit.onchange = () => applySync(t, { kit: kit.checked });
   const kitLabel = document.createElement('label');
   kitLabel.append(kit, ' Play drum kit');
   kitLabel.title = 'Play the built-in drum sounds for the chart’s notes. Off by default with a recording, since it already has the drums.';
   row('Drum sounds', kitLabel);
 
   if (sync.audio) {
-    const coarse = makeStepper('syncCoarse');
+    const coarse = makeStepper('syncCoarse', t);
     coarse.el.title = 'Move the chart against the recording: positive = notes later. 100 ms steps.';
     row('Shift chart', coarse.el);
-    const fine = makeStepper('syncFine');
+    const fine = makeStepper('syncFine', t);
     fine.el.title = 'Fine shift, 5 ms steps.';
     row('Fine shift', fine.el);
 
-    const running = aligning && aligning.songId === current.song.id;
+    const running = aligning && aligning.songId === t.song.id;
     const alignActions = document.createElement('span');
     if (running) {
       alignActions.append(button('Cancel', () => aligning?.controller.abort()));
     } else {
-      alignActions.append(button(sync.align ? 'Re-align' : 'Auto-align', () => autoAlign(),
-        'Find where every measure falls in the recording, following its tempo changes.'));
+      alignActions.append(alignButton(sync.align, () => autoAlign(t)));
       if (sync.barTimes || sync.pins?.length) {
-        alignActions.append(button('Reset', () => applySync({ ...NO_TIMING }), 'Back to the score’s own tempo (clears the alignment, pins and shift).'));
+        alignActions.append(button('Reset', () => applySync(t, { ...NO_TIMING }), 'Back to the score’s own tempo (clears the alignment, pins and shift).'));
       }
     }
     row('Timing', alignActions).classList.add('sync-recording');
     const status = document.createElement('span');
     status.id = 'sync-align-status';
     status.className = 'sync-status';
-    status.textContent = alignStatusText(sync);
+    status.textContent = alignStatusText(sync, t);
     wrap.append(status);
 
-    if (!running) {
+    if (!running && t.live) {
       const pinActions = document.createElement('span');
       pinActions.append(button('Pin (P)', pinAtPlayhead,
         'While the recording plays, press at a downbeat: the nearest measure is pinned there and the chart re-aligns. Shortcut: P.'));
-      if (sync.pins?.length) pinActions.append(button('Clear', () => applySync({ pins: [] }), 'Forget the pinned measures (keeps the current timing).'));
+      if (sync.pins?.length) pinActions.append(button('Clear', () => applySync(t, { pins: [] }), 'Forget the pinned measures (keeps the current timing).'));
       row('Pins', pinActions).classList.add('sync-recording');
     }
 
-    const sepRunning = separating && separating.songId === current.song.id;
+    const sepRunning = separating && separating.songId === t.song.id;
     const sepActions = document.createElement('span');
     if (sepRunning) {
       sepActions.append(button('Cancel', () => separating?.controller.abort()));
@@ -3610,14 +4650,14 @@ function buildSyncSection() {
       use.checked = !!sync.stems.use;
       use.onchange = () => {
         const on = use.checked;
-        applySync((s) => (s.stems ? { stems: { ...s.stems, use: on }, kit: on ? false : s.kit } : null));
+        applySync(t, (s) => (s.stems ? { stems: { ...s.stems, use: on }, kit: on ? false : s.kit } : null));
       };
       const useLabel = document.createElement('label');
       useLabel.append(use, ' Use');
       useLabel.title = 'Play the drumless backing track, with every drum note playing its own hit from the recording.';
-      sepActions.append(useLabel, button('Remove', removeStems, 'Delete the separated stems of this song.'));
+      sepActions.append(useLabel, button('Remove', () => removeStems(t), 'Delete the separated stems of this song.'));
     } else {
-      const b = button('Separate drums', separateDrums,
+      const b = button('Separate drums', () => separateDrums(t),
         'Split the recording into a drumless backing track and drum keysounds, in this browser.');
       b.disabled = !modelsReady() || !!separating;
       sepActions.append(b);
@@ -3626,16 +4666,27 @@ function buildSyncSection() {
     const sepStatus = document.createElement('span');
     sepStatus.id = 'sync-sep-status';
     sepStatus.className = 'sync-status';
-    sepStatus.textContent = separateStatusText(sync);
+    sepStatus.textContent = separateStatusText(sync, t);
     wrap.append(sepStatus);
     if (!modelState) refreshModels();
   }
 }
 
+const alignButton = (again, onclick) => {
+  const b = document.createElement('button');
+  b.className = 'btn small';
+  b.textContent = again ? 'Re-align' : 'Auto-align';
+  b.disabled = !!aligning; // one at a time
+  b.title = aligning ? 'Another song is being aligned.' : 'Find where every measure falls in the recording, following its tempo changes.';
+  b.onclick = onclick;
+  return b;
+};
+
 // Audio & backing track of a chart-only DTX song: an attached recording
 // (timed by shift / Auto-align) or a synced YouTube video.
-function buildDtxAudioSection(wrap) {
-  const audio = currentDtxAudio();
+function buildDtxAudioSection(wrap, t) {
+  const audio = dtxAudioOf(t);
+  const ytOn = ytEnabled(t);
   const row = (text, ...nodes) => {
     const r = document.createElement('span');
     r.className = 'display-row';
@@ -3670,71 +4721,72 @@ function buildDtxAudioSection(wrap) {
   name.textContent = audio ? `${audio.name} (${fmtTime(audio.duration)})` : 'None';
   name.title = audio?.name || '';
   const actions = document.createElement('span');
-  actions.append(button(audio ? 'Replace…' : 'Attach…', attachDtxAudio,
+  actions.append(button(audio ? 'Replace…' : 'Attach…', () => attachDtxAudio(t),
     'Pick an audio file of this song (OGG, MP3, WAV, M4A…). It plays as the backing track, stored with the song in this browser; the chart file is left as it is.'));
-  if (audio) actions.append(button('Remove', removeDtxAudio));
+  if (audio) actions.append(button('Remove', () => removeDtxAudio(t)));
   row(name, actions).classList.add('sync-recording');
 
   if (audio) {
-    const coarse = makeStepper('dtxCoarse');
+    const coarse = makeStepper('dtxCoarse', t);
     coarse.el.title = 'Move the chart against the recording: positive = notes later. 100 ms steps.';
     row('Shift chart', coarse.el);
-    const fine = makeStepper('dtxFine');
+    const fine = makeStepper('dtxFine', t);
     fine.el.title = 'Fine shift, 5 ms steps.';
     row('Fine shift', fine.el);
 
-    const running = aligning && aligning.songId === current.song.id;
+    const running = aligning && aligning.songId === t.song.id;
     const alignActions = document.createElement('span');
     if (running) {
       alignActions.append(button('Cancel', () => aligning?.controller.abort()));
     } else {
-      alignActions.append(button(audio.align ? 'Re-align' : 'Auto-align', () => autoAlignDtx(),
-        'Find where every measure falls in the recording, following its tempo changes.'));
+      alignActions.append(alignButton(audio.align, () => autoAlignDtx(t)));
       if (audio.barTimes || audio.shiftMs) {
-        alignActions.append(button('Reset', resetDtxTiming, 'Back to the chart’s own tempo (clears the alignment and shift).'));
+        alignActions.append(button('Reset', () => resetDtxTiming(t), 'Back to the chart’s own tempo (clears the alignment and shift).'));
       }
     }
     row('Timing', alignActions).classList.add('sync-recording');
     const status = document.createElement('span');
     status.id = 'sync-align-status';
     status.className = 'sync-status';
-    status.textContent = alignStatusText(audio);
+    status.textContent = alignStatusText(audio, t);
     wrap.append(status);
   }
 
   heading('YouTube backing');
-  const yb = current.song.ytBacking;
+  const yb = t.song.ytBacking;
   const input = document.createElement('input');
   input.type = 'text';
   input.className = 'sync-yt-input';
   input.placeholder = 'YouTube link or video id';
   input.autocomplete = 'off';
   input.spellcheck = false;
-  input.value = yb?.videoId || current.song.catalog?.youtube || '';
-  input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); enableYouTubeBacking(input.value); } };
+  input.value = yb?.videoId || t.song.catalog?.youtube || '';
+  input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); enableYouTubeBacking(t, input.value); } };
   const ytActions = document.createElement('span');
-  if (ytBacking.active) {
-    ytActions.append(button('Disable', disableYouTubeBacking, 'Stop and close the YouTube video.'));
+  if (ytOn) {
+    ytActions.append(button('Disable', () => disableYouTubeBacking(t), 'Don’t play the YouTube video with this song.'));
   } else {
-    const b = button('Enable', () => enableYouTubeBacking(input.value), 'Play this video in sync with the chart.');
+    const b = button('Enable', () => enableYouTubeBacking(t, input.value), 'Play this video in sync with the chart.');
     b.disabled = !!audio;
     if (audio) b.title = 'The attached audio file plays instead. Remove it to use YouTube.';
     ytActions.append(b);
   }
   row(input, ytActions).classList.add('sync-recording');
 
-  if (ytBacking.active) {
-    const coarse = makeStepper('ytCoarse');
+  if (ytOn) {
+    const coarse = makeStepper('ytCoarse', t);
     coarse.el.title = 'Video time of the chart’s start: positive = the video runs ahead. 100 ms steps.';
-    row('Offset', coarse.el);
-    const fine = makeStepper('ytFine');
+    row('Video offset', coarse.el);
+    const fine = makeStepper('ytFine', t);
     fine.el.title = 'Fine offset, 10 ms steps.';
-    row('Fine offset', fine.el);
-    const syncActions = document.createElement('span');
-    syncActions.append(button('Sync here', syncYouTubeBeat1,
-      'Lock the video’s current time onto the chart’s playhead: pause both at the same beat (e.g. the first downbeat), then press.'));
-    row('Align', syncActions).classList.add('sync-recording');
-    if (ytError) note(`⚠ ${ytError.message}`);
+    row('Fine video offset', fine.el);
+    if (t.live) {
+      const syncActions = document.createElement('span');
+      syncActions.append(button('Sync here', syncYouTubeBeat1,
+        'Lock the video’s current time onto the chart’s playhead: pause both at the same beat (e.g. the first downbeat), then press.'));
+      row('Align', syncActions).classList.add('sync-recording');
+    }
+    if (t.live && ytError) note(`⚠ ${ytError.message}`);
   }
   note('YouTube needs a connection and only offers 0.25x steps of play speed. A local audio file plays offline, follows any play speed exactly (pitch kept), and can be auto-aligned.');
 }
@@ -3754,7 +4806,7 @@ function setEditingFeet(on) {
 function editFoot(chip) {
   if (chip.m == null || !current) return;
   const path = current.chartInfo.path;
-  applySync((sync) => (current.chartInfo.path === path ? footEditPatch(chip, sync) : null));
+  applySync(songTarget(), (sync) => (current?.chartInfo.path === path ? footEditPatch(chip, sync) : null));
 }
 
 async function footEditPatch(chip, sync) {
@@ -3786,43 +4838,22 @@ async function footEditPatch(chip, sync) {
   return { feet: { ...feet, edits: all } };
 }
 
-function editCount(sync) {
-  return Object.keys(feetOf(sync).edits[current?.chartInfo.path] || {}).length;
+function editCount(sync, t) {
+  return Object.keys(feetOf(sync).edits[t.chartInfo.path] || {}).length;
 }
 
 // Run-limit clicks update the value at once; the chart regenerates after
 // the last one, like the sync shift.
-let pendingRun = null;
-let runTimer = null;
-
-function feetRunValue() {
-  return pendingRun ?? feetOf(currentSync()).runMs;
+function feetRunValue(t) {
+  return pendingValue('run', t) ?? feetOf(syncOf(t.song)).runMs;
 }
 
-function setFeetRun(v) {
-  pendingRun = v;
+function setFeetRun(v, t) {
+  pendEdit('run', t, v, (runMs) => applySync(t, (s) => ({ feet: { ...feetOf(s), runMs } })));
   refreshSteppers('feetRun');
-  clearTimeout(runTimer);
-  runTimer = setTimeout(() => {
-    const runMs = pendingRun;
-    applySync((s) => ({ feet: { ...feetOf(s), runMs } })).then(() => {
-      if (pendingRun === runMs) pendingRun = null;
-    });
-  }, 500);
 }
 
-function buildFeetSection() {
-  const wrap = $('feet-opts');
-  if (!wrap) return;
-  wrap.replaceChildren();
-  const sync = currentSync();
-  if (!sync) {
-    const p = document.createElement('p');
-    p.className = 'panel-note';
-    p.textContent = 'For charts imported from Guitar Pro files: split fast kick runs between both feet and add hi-hat pedal closes.';
-    wrap.append(p);
-    return;
-  }
+function buildFeetSection(wrap, t, sync) {
   const row = (text, ...nodes) => {
     const r = document.createElement('span');
     r.className = 'display-row';
@@ -3845,7 +4876,7 @@ function buildFeetSection() {
     input.checked = !!feet[key];
     input.onchange = () => {
       const on = input.checked;
-      applySync((s) => ({ feet: { ...feetOf(s), [key]: on } }));
+      applySync(t, (s) => ({ feet: { ...feetOf(s), [key]: on } }));
     };
     const label = document.createElement('label');
     label.append(input, ' ', text);
@@ -3854,7 +4885,7 @@ function buildFeetSection() {
   };
   row('Kicks', check('Split fast runs between both feet', 'kickSplit',
     'Kicks closer together than the run limit alternate right and left foot, by their place in the beat.'));
-  row('Run limit', makeStepper('feetRun').el).title = 'Kicks at most this far apart count as one run.';
+  row('Run limit', makeStepper('feetRun', t).el).title = 'Kicks at most this far apart count as one run.';
   row('Hi-hat', check('Close with the pedal', 'hhClose',
     'Adds a hi-hat pedal note where a closed hit follows an open hi-hat.'));
 
@@ -3866,18 +4897,18 @@ function buildFeetSection() {
   editLabel.append(edit, ' Edit in the tab strip');
   editLabel.title = 'While paused, tap a kick in the tab strip to switch feet, or a hi-hat note to add or remove the pedal. Needs the tab strip on.';
   const actions = document.createElement('span');
-  actions.append(editLabel);
-  const n = editCount(sync);
+  if (t.live) actions.append(editLabel); // needs the tab strip
+  const n = editCount(sync, t);
   if (n) {
-    const path = current.chartInfo.path;
-    actions.append(button(`Reset ${n} edit${n > 1 ? 's' : ''}`, () => applySync((s) => {
+    const path = t.chartInfo.path;
+    actions.append(button(`Reset ${n} edit${n > 1 ? 's' : ''}`, () => applySync(t, (s) => {
       const f = feetOf(s);
       const edits = { ...f.edits };
       delete edits[path];
       return { feet: { ...f, edits } };
     }), 'Forget the note edits on this chart.'));
   }
-  row('Edits', actions).classList.add('sync-recording');
+  if (actions.childNodes.length) row('Edits', actions).classList.add('sync-recording');
 }
 
 // ---- storage ----
@@ -3941,8 +4972,8 @@ async function buildStorageSection() {
   btn.title = 'Delete the stored video files from every song. Charts and audio are kept.';
   btn.disabled = storageBusy;
   btn.onclick = async () => {
-    if (!confirm(`Remove ${vids.length} video file${vids.length > 1 ? 's' : ''} (${fmtSize(vidBytes)}) from the library? `
-      + 'Charts and audio stay; the videos aren\u2019t played anyway.')) return;
+    if (!(await confirmDialog(`Remove ${vids.length} video file${vids.length > 1 ? 's' : ''} (${fmtSize(vidBytes)}) from the library? `
+      + 'Charts and audio stay; the videos aren\u2019t played anyway.', { title: 'Remove videos?', okLabel: 'Remove', danger: true }))) return;
     storageBusy = true;
     btn.disabled = true;
     try {
@@ -3957,10 +4988,10 @@ async function buildStorageSection() {
         const freed = files.reduce((a, f) => a + f.size, 0);
         await patchSong(songId, (song) => { song.size = Math.max(0, (song.size || 0) - freed); }, [], files.map((f) => f.path));
       }
-      alert(`Removed ${vids.length} video file${vids.length > 1 ? 's' : ''}, freeing ${fmtSize(vidBytes)}.`);
+      notify(`Removed ${vids.length} video file${vids.length > 1 ? 's' : ''}, freeing ${fmtSize(vidBytes)}.`);
     } catch (err) {
       console.error(err);
-      alert(`Failed to remove videos:\n${err.message}`);
+      notify(`Failed to remove videos:\n${err.message}`);
     }
     storageBusy = false;
     await renderSongList();
@@ -3969,24 +5000,76 @@ async function buildStorageSection() {
   videos.append(btn);
 }
 
-function openSettingsPanel() {
+// Settings sheet (<dialog>): sections are rebuilt on each open so they show
+// the current song; `tab` picks the section (default: the last one used).
+function openSettingsPanel(tab) {
   buildPlaybackSection();
-  buildSyncSection();
+  buildSongOptions();
   buildModelsSection();
   buildLaneOrderList();
   buildNoteColorList();
   buildDisplayOpts();
   buildSkinSection();
   buildStorageSection();
-  lanePanel.hidden = false;
+  paintAppearanceControls();
+  paintLanePresets();
+  // This song: only for the chart on the stage.
+  const live = !!songTarget()?.live;
+  $('stab-song').hidden = !live;
+  if (!live && $('stab-song').getAttribute('aria-selected') === 'true') selectTab($('settings-tabs'), $('stab-appearance'));
+  if (typeof tab === 'string') selectTab($('settings-tabs'), $(`stab-${tab}`));
+  closeCardMenu();
+  closeTransient();
+  if (!lanePanel.open) lanePanel.showModal();
+  refreshRangeFills(lanePanel);
 }
 
-$('btn-lanes').onclick = openSettingsPanel;
-$('btn-settings').onclick = openSettingsPanel;
-$('lane-panel-close').onclick = () => { lanePanel.hidden = true; };
+function closeSettingsPanel() {
+  if (lanePanel.open) lanePanel.close();
+}
+
+initTablist($('settings-tabs'));
+$('btn-player-settings').onclick = () => openSettingsPanel();
+$('lane-panel-close').onclick = closeSettingsPanel;
 lanePanel.addEventListener('click', (e) => {
-  if (e.target === lanePanel) lanePanel.hidden = true;
+  if (e.target === lanePanel) closeSettingsPanel(); // backdrop
 });
+$('btn-settings-export').onclick = () => { closeSettingsPanel(); exportLibrary(null); };
+
+// Appearance: interface style cards, Dark vs Light / HC (also the nav quick toggle).
+for (const r of document.querySelectorAll('input[name="aesthetic"]')) {
+  r.addEventListener('change', () => { if (r.checked) setAppearance({ aesthetic: r.value }); });
+}
+for (const r of document.querySelectorAll('input[name="mode"]')) {
+  r.addEventListener('change', () => { if (r.checked) setAppearance({ mode: r.value }); });
+}
+$('btn-theme-mode').onclick =() => setAppearance({ mode: settings.mode === 'light' ? 'dark' : 'light' });
+
+// Lanes & Display quick presets: every lane (NX) or the merged 6-lane layout.
+const ALL_GROUPS_OFF = { lc: false, lp: false, ft: false, rd: false };
+const ALL_GROUPS_ON = { lc: true, lp: true, ft: true, rd: true };
+function lanePresetNow() {
+  const order = settings.laneOrder.join() === LANE_IDS.join() && !settings.hiddenLanes.length;
+  const g = Object.keys(ALL_GROUPS_OFF).map((k) => !!settings.groups[k]);
+  if (order && g.every((v) => !v)) return 'nx';
+  if (order && g.every(Boolean)) return 'classic';
+  return null;
+}
+function paintLanePresets() {
+  const p = lanePresetNow();
+  $('preset-nx').setAttribute('aria-pressed', String(p === 'nx'));
+  $('preset-classic').setAttribute('aria-pressed', String(p === 'classic'));
+}
+function applyLanePreset(groups) {
+  settings.laneOrder = [...LANE_IDS];
+  settings.groups = { ...groups };
+  settings.hiddenLanes = [];
+  saveSettings();
+  applyLaneSettings();
+  buildLaneOrderList();
+}
+$('preset-nx').onclick = () => applyLanePreset(ALL_GROUPS_OFF);
+$('preset-classic').onclick = () => applyLanePreset(ALL_GROUPS_ON);
 
 $('lane-reset').onclick = () => {
   settings.laneOrder = [...LANE_IDS];
@@ -3999,25 +5082,31 @@ $('lane-reset').onclick = () => {
   buildLaneOrderList();
   buildNoteColorList();
   buildDisplayOpts();
+  refreshRangeFills(lanePanel);
 };
 
+// Escape priority: card menu → Import menu / Mixer → open dialog (closes
+// itself) → Stage Focus → leave the player → leave the catalog.
 document.addEventListener('keydown', (e) => {
   if (e.code === 'Escape') {
     if (openMenu) closeCardMenu();
-    else if (!lanePanel.hidden) lanePanel.hidden = true;
-    else if (!el.screenPlayer.hidden) backToSelect();
-    else if (catalogVisible() && !document.querySelector('dialog[open]') && e.target.id !== 'cat-search') closeCatalog();
+    else if (closeTransient()) { /* closed a popover */ }
+    else if (document.querySelector('dialog[open]')) { /* native cancel closes it */ }
+    else if (!el.screenPlayer.hidden && isZen()) setZen(false);
+    else if (!el.screenPlayer.hidden) leaveStage();
+    else if (catalogVisible() && e.target.id !== 'cat-search') closeCatalog();
     return;
   }
   if (el.screenPlayer.hidden) {
-    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) || document.querySelector('dialog[open]') || !lanePanel.hidden;
+    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) || document.querySelector('dialog[open]');
     if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       $(catalogVisible() ? 'cat-search' : 'lib-search').focus();
     }
     return;
   }
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+  if (document.querySelector('dialog[open]')) return; // Space activates buttons inside Settings
   if (e.code === 'Space') {
     // preventDefault also cancels space-activation of a focused button,
     // so this always means play/pause and never re-clicks a toggle.
@@ -4026,6 +5115,9 @@ document.addEventListener('keydown', (e) => {
   } else if (e.code === 'KeyP' && !e.metaKey && !e.ctrlKey && !e.altKey && currentSync()?.audio) {
     e.preventDefault();
     pinAtPlayhead();
+  } else if (e.code === 'KeyT' && !e.metaKey && !e.ctrlKey && !e.altKey && !$('lane-panel').open) {
+    e.preventDefault();
+    setTabEnabled(settings.tabPos === 'off');
   }
 });
 
@@ -4119,7 +5211,8 @@ let catFiltered = [];
 let catFilteredDl = 0;         // direct, not installed, not queued among catFiltered
 let catShown = CAT_PAGE;
 const catSel = new Set();      // selected uids
-const catCards = new Map();    // uid -> { entry, li, cb, acts, prog, sig } of rendered cards
+const catCards = new Map();    // uid -> { entry, li, cb, rail, acts, prog, sig } of rendered cards
+let catSelMode = false;        // Arcade explicit batch-selection mode (Select / Done)
 let catPacks = new Map();      // buildPacks(catEntries): multi-song packs by packKeyOf() id
 let catPackFilter = null;      // a pack id: list only that pack (session only)
 let catGroups = [];            // groupCatalogEntries(catFiltered) while grouped
@@ -4305,6 +5398,9 @@ function fmtAgo(t) {
   return `${Math.floor(s / 86400)} d ago`;
 }
 
+let catWasSyncing = false;
+let catStatusFlashTimer = 0;
+
 function paintCatStatus() {
   const active = catActive();
   const loading = active.filter((s) => catLoading.has(s.id));
@@ -4318,6 +5414,25 @@ function paintCatStatus() {
   st.textContent = bits.join(' · ');
   st.title = failed.map((s) => `${s.name}: ${catData.get(s.id).error}`).join('\n');
   $('cat-refresh').disabled = loading.length > 0;
+  // Floating popover under Refresh: visible while syncing, then flashes the
+  // fresh result briefly before fading (hover/focus also reveal it).
+  const wrap = $('cat-refresh-wrap');
+  const syncing = loading.length > 0;
+  wrap.classList.toggle('is-syncing', syncing);
+  wrap.classList.toggle('has-error', failed.length > 0);
+  if (syncing && catStatusFlashTimer) {
+    clearTimeout(catStatusFlashTimer);
+    catStatusFlashTimer = 0;
+    wrap.classList.remove('is-status-flash');
+  } else if (catWasSyncing && !syncing) {
+    clearTimeout(catStatusFlashTimer);
+    wrap.classList.add('is-status-flash');
+    catStatusFlashTimer = setTimeout(() => {
+      catStatusFlashTimer = 0;
+      wrap.classList.remove('is-status-flash');
+    }, 2600);
+  }
+  catWasSyncing = syncing;
 }
 
 function catOpts() {
@@ -4361,8 +5476,16 @@ function catEmptyText() {
 
 let catMatchHints = new Map(); // uid -> why a search hit matched (hidden field)
 
+// Badge on the catalog Filters toggle (the drawer's non-default fields).
+function catFilterCount() {
+  const o = catOpts();
+  return (o.sourceId ? 1 : 0) + (o.charter ? 1 : 0) + (o.levelMin || o.levelMax ? 1 : 0)
+    + (o.status ? 1 : 0) + (o.directOnly ? 0 : 1) + (o.minRating ? 1 : 0);
+}
+
 function paintCatalog() {
   if (catPackFilter && !catPacks.has(catPackFilter)) catPackFilter = null; // gone after a refresh
+  setFilterCount('cat-filter-count', catFilterCount());
   catMatchHints = new Map();
   catFiltered = filterCatalog(catEntries, { ...catOpts(), hints: catMatchHints }, catMatcher, searchEngine);
   catCards.clear();
@@ -4376,6 +5499,9 @@ function paintCatalog() {
   if (by) appendCatGroups(0);
   else appendCatPage(0);
   recountCatFiltered();
+  catShowcaseSig = null; // new list: re-render the monitor
+  paintCatalogArcadeShowcase();
+  paintPreviewBar();
 }
 
 // Back to the first page (flat and grouped) before a repaint.
@@ -4545,13 +5671,15 @@ const CAT_DEST_TEXT = { current: 'the current box', charter: 'a box per charter'
 
 // Queue a batch (filtered list, a pack, a group): one archive each (songs packed in one ZIP
 // download once), one at a time (AUDIO_CONTRACT §7), confirmed above 5 archives.
-function downloadCatList(list, what = '') {
+async function downloadCatList(list, what = '') {
   if (!list.length) return;
   const archives = dedupeDownloadList(list);
   const where = CAT_DEST_TEXT[$('cat-dest').value] || 'the current box';
   const n = archives.length;
   const count = n === list.length ? `${n} songs` : `${n} archive${n === 1 ? '' : 's'} (${list.length} songs)`;
-  if (n > 5 && !confirm(`Download ${count}${what ? ` from ${what}` : ''} into ${where}?\n\nThey download one at a time in the background; you can keep playing meanwhile.`)) return;
+  if (n > 5 && !(await confirmDialog(`Download ${count}${what ? ` from ${what}` : ''} into ${where}?\n\nThey download one at a time in the background; you can keep playing meanwhile.`, {
+    title: 'Download songs?', okLabel: 'Download',
+  }))) return;
   enqueueCatalog(archives);
 }
 
@@ -4575,6 +5703,7 @@ function paintCatViewTabs() {
 function setCatView(view) {
   catView = view === 'packs' ? 'packs' : 'songs';
   const packs = catView === 'packs';
+  if (packs && catSelMode) { catSelMode = false; paintCatBatch(); }
   $('screen-catalog').classList.toggle('view-packs', packs);
   $('cat-packs-bar').hidden = !packs;
   $('cat-packs-list').hidden = !packs;
@@ -4582,6 +5711,7 @@ function setCatView(view) {
   paintCatViewTabs();
   if (packs) catPacksRepaint();
   else { catPackCards.clear(); $('cat-packs-list').replaceChildren(); }
+  paintCatalogArcadeShowcase();
 }
 
 function paintPacks() {
@@ -4597,7 +5727,7 @@ function paintPacks() {
   appendPackPage(0);
 }
 
-const catPacksRepaint = () => { catPacksShown = CAT_PACKS_PAGE; paintPacks(); $('cat-packs-list').scrollTop = 0; };
+const catPacksRepaint = () => { catPacksShown = CAT_PACKS_PAGE; paintPacks(); el.screenCatalog.scrollTop = 0; };
 
 function appendPackPage(from) {
   const list = $('cat-packs-list');
@@ -4708,11 +5838,37 @@ function recountCatFiltered() {
 
 function paintCatBatch() {
   const n = catSel.size;
-  $('cat-sel-clear').disabled = !n;
-  $('cat-dl-sel').disabled = !n;
-  $('cat-dl-sel').textContent = n ? `Download selected (${n})` : 'Download selected';
+  const arcade = settings.aesthetic === 'arcade';
+  const selecting = catSelMode || n > 0;
+  $('screen-catalog').classList.toggle('is-selecting', selecting);
+  const modeBtn = $('cat-sel-mode');
+  // With a selection, Clear exits selection, so the bar stays single-line.
+  modeBtn.hidden = n > 0;
+  modeBtn.textContent = catSelMode ? 'Done' : 'Select';
+  modeBtn.setAttribute('aria-pressed', String(catSelMode));
+  $('cat-sel-vis').hidden = arcade && !catSelMode && n === 0;
+  const clr = $('cat-sel-clear');
+  const dlSel = $('cat-dl-sel');
+  clr.hidden = !n;
+  clr.disabled = !n;
+  dlSel.hidden = !n;
+  dlSel.disabled = !n;
+  dlSel.textContent = n ? `Download selected (${n})` : 'Download selected';
+  $('cat-dl-filtered').hidden = n > 0 || (arcade && catSelMode);
   $('cat-dl-filtered').disabled = !catFilteredDl;
   $('cat-dl-filtered').textContent = catFilteredDl ? `Download filtered (${catFilteredDl})` : 'Download filtered';
+}
+
+// Toggles one card's batch selection (Arcade long-press / Cmd/Ctrl+click).
+function toggleCatSelection(uid) {
+  const c = catCards.get(uid);
+  if (!c || c.cb.hidden) return false;
+  const on = !catSel.has(uid);
+  if (on) catSel.add(uid); else catSel.delete(uid);
+  c.cb.checked = on;
+  c.li.classList.toggle('selected', on);
+  paintCatBatch();
+  return true;
 }
 
 // http(s) or same-origin relative links only (sheets and JSON are untrusted).
@@ -4737,6 +5893,19 @@ function linkBtn(text, href, title) {
   return a;
 }
 
+// Compact icon-only YouTube link; a CSS data-tip tooltip (no native title).
+function ytIconBtn(id) {
+  const a = document.createElement('a');
+  a.className = 'btn btn-icon btn-sm cat-yt-btn';
+  a.href = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.setAttribute('aria-label', 'Watch on YouTube');
+  a.dataset.tip = 'Watch on YouTube';
+  a.append(icon('youtube'));
+  return a;
+}
+
 function smallBtn(text, onclick, { title = '', cls = '' } = {}) {
   const b = document.createElement('button');
   b.className = `btn small ${cls}`.trim();
@@ -4746,7 +5915,14 @@ function smallBtn(text, onclick, { title = '', cls = '' } = {}) {
   return b;
 }
 
-const LEVEL_CHIPS = [['bsc', 'BSC'], ['adv', 'ADV'], ['ext', 'EXT'], ['mas', 'MAS'], ['real', 'REAL'], ['lv', 'LV']];
+const LEVEL_CHIPS = [['bsc', 'BSC'], ['adv', 'ADV'], ['ext', 'EXT'], ['mas', 'MAS'], ['real', 'DTX'], ['lv', 'LV']];
+const LEVEL_NAMES = { bsc: 'Basic', adv: 'Advanced', ext: 'Extreme', mas: 'Master', real: 'Real', lv: 'Level' };
+// Cap level chips at 4: drop the easiest chart(s), keep the given (BSC → … → DTX) order.
+function capLevels(all, lvOf) {
+  const omitted = all.length > 4 ? [...all].sort((a, b) => lvOf(a) - lvOf(b)).slice(0, all.length - 4) : [];
+  return { chips: all.filter((c) => !omitted.includes(c)), omitted };
+}
+const CAT_DEFAULT_JACKET = 'assets/default-jacket.webp';
 
 function safeCatCard(e) {
   try {
@@ -4778,32 +5954,97 @@ function qualityBadge(q) {
 function catCard(e) {
   const li = document.createElement('li');
   li.className = 'cat-card';
+  li.dataset.uid = e.uid;
+  if (settings.aesthetic === 'arcade' && e.uid === selectedCatUid) li.classList.add('is-active');
+  // Click anywhere on the card (outside buttons/links/checkboxes or a text
+  // drag) to immediately toggle its audio preview; Arcade also focuses the
+  // card in the left showcase monitor.
+  // Arcade: touch long-press or Cmd/Ctrl+click toggles batch selection.
+  const INTERACTIVE = 'button, a, input, label, select, textarea';
+  let lpTimer = 0, lpX = 0, lpY = 0, suppressClick = false;
+  const cancelLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = 0; } };
+  li.addEventListener('pointerdown', (ev) => {
+    if (settings.aesthetic !== 'arcade' || ev.pointerType === 'mouse' || ev.target.closest(INTERACTIVE) || cb.hidden) return;
+    cancelLp();
+    lpX = ev.clientX;
+    lpY = ev.clientY;
+    lpTimer = setTimeout(() => {
+      lpTimer = 0;
+      suppressClick = true;
+      catSelMode = true;
+      toggleCatSelection(e.uid);
+      navigator.vibrate?.(12);
+    }, 420);
+  });
+  li.addEventListener('pointermove', (ev) => {
+    if (lpTimer && Math.hypot(ev.clientX - lpX, ev.clientY - lpY) > 10) cancelLp();
+  });
+  li.addEventListener('pointerup', cancelLp);
+  li.addEventListener('pointercancel', cancelLp);
+  li.addEventListener('click', (ev) => {
+    if (suppressClick) { suppressClick = false; ev.preventDefault(); return; }
+    if (catView === 'packs') return;
+    if (settings.aesthetic === 'arcade' && (ev.metaKey || ev.ctrlKey) && !ev.target.closest(INTERACTIVE) && !cb.hidden) {
+      ev.preventDefault();
+      toggleCatSelection(e.uid);
+      return;
+    }
+    if (ev.target.closest(INTERACTIVE)) return;
+    if (window.getSelection?.().toString()) return;
+    if (settings.aesthetic === 'arcade') selectCatEntry(e.uid);
+    toggleCatPreview(e);
+  });
   const side = document.createElement('div');
   side.className = 'cat-side';
+  // Semantic selection rail: a label around the native checkbox. Modern/Studio
+  // render the plain checkbox; Arcade turns the label into a left-edge rail.
+  const rail = document.createElement('label');
+  rail.className = 'cat-sel-rail';
+  rail.title = 'Select for batch download';
   const cb = document.createElement('input');
   cb.type = 'checkbox';
-  cb.title = 'Select for batch download';
+  cb.className = 'cat-sel-input';
   cb.setAttribute('aria-label', `Select ${e.title}`);
   cb.onchange = () => {
     if (cb.checked) catSel.add(e.uid); else catSel.delete(e.uid);
     li.classList.toggle('selected', cb.checked);
     paintCatBatch();
   };
-  side.append(cb);
+  const grip = document.createElement('span');
+  grip.className = 'cat-sel-grip';
+  grip.setAttribute('aria-hidden', 'true');
+  rail.append(cb, grip, icon('check', 'icon cat-sel-check'));
+  side.append(rail);
+  // Always-present cover: the banner, else (or on load failure) the default
+  // jacket; .cat-cover-fx overlays ▶ on hover and an equalizer while previewing.
+  const cover = document.createElement('div');
+  cover.className = 'cat-cover';
+  const img = document.createElement('img');
+  img.className = 'cat-banner';
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.alt = '';
   const banner = safeUrl(e.bannerUrl);
   if (banner) {
-    const img = document.createElement('img');
-    img.className = 'cat-banner';
-    img.loading = 'lazy';
-    img.decoding = 'async';
-    img.alt = '';
     img.onerror = () => {
-      img.remove();
-      li.classList.toggle('no-side', cb.hidden);
+      img.onerror = null;
+      img.classList.add('is-default');
+      img.src = CAT_DEFAULT_JACKET;
     };
     img.src = banner;
-    side.append(img);
+  } else {
+    img.classList.add('is-default');
+    img.src = CAT_DEFAULT_JACKET;
   }
+  const fx = document.createElement('span');
+  fx.className = 'cat-cover-fx';
+  fx.setAttribute('aria-hidden', 'true');
+  const eq = document.createElement('span');
+  eq.className = 'cat-eq';
+  eq.append(document.createElement('i'), document.createElement('i'), document.createElement('i'));
+  fx.append(icon('play', 'icon cat-fx-play'), eq);
+  cover.append(img, fx);
+  side.append(cover);
 
   const main = document.createElement('div');
   main.className = 'cat-main';
@@ -4862,23 +6103,38 @@ function catCard(e) {
     meta.title = metaText;
     main.append(meta);
   }
-  const chips = LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null);
+  const foot = document.createElement('div');
+  foot.className = 'cat-foot';
+  const { chips, omitted } = capLevels(LEVEL_CHIPS.filter(([k]) => e.levels?.[k] != null), ([k]) => normLevel(Number(e.levels[k])));
   if (chips.length) {
     const lv = document.createElement('div');
     lv.className = 'cat-levels';
+    if (omitted.length) {
+      const also = omitted.map(([k, label]) => `${label} ${normLevel(Number(e.levels[k])).toFixed(2)}`).join(', ');
+      lv.title = `Also has ${also} — select song to see all ${chips.length + omitted.length} charts`;
+    }
     for (const [k, label] of chips) {
+      const val = normLevel(Number(e.levels[k])).toFixed(2);
       const chip = document.createElement('span');
       chip.className = `cat-lv ${k}`;
-      chip.textContent = `${label} ${normLevel(Number(e.levels[k])).toFixed(2)}`;
+      chip.title = `${LEVEL_NAMES[k] || label} ${val}`;
+      const tier = document.createElement('span');
+      tier.className = 'cat-lv-tier';
+      tier.textContent = `${label} `;
+      const num = document.createElement('span');
+      num.className = 'cat-lv-num';
+      num.textContent = val;
+      chip.append(tier, num);
       lv.append(chip);
     }
-    main.append(lv);
+    foot.append(lv);
   }
 
   const acts = document.createElement('div');
   acts.className = 'cat-actions';
-  li.append(side, main, acts);
-  const card = { entry: e, li, cb, acts, prog: null, sig: null };
+  foot.append(acts);
+  li.append(side, main, foot);
+  const card = { entry: e, li, cb, rail, acts, prog: null, sig: null };
   catCards.set(e.uid, card);
   paintCardActs(card);
   return li;
@@ -4892,51 +6148,40 @@ function setCharterFilter(name) {
   catRepaint();
 }
 
-// The action row of a card. Rebuilt only when its state changes, so a
-// button is never swapped out mid-click by progress updates.
-function paintCardActs(c) {
-  const e = c.entry;
+// Where an entry's download stands: shared by its card, the preview bar and the YouTube dock.
+function catActionState(e) {
   const it = catQueueByUid.get(e.uid);
   const st = it?.status || null;
-  const installed = isEntryInstalled(e, catMatcher);
-  const inLib = installed || st === 'done' || st === 'skipped';
+  const inLib = isEntryInstalled(e, catMatcher) || st === 'done' || st === 'skipped';
   const archBusy = !inLib && !st && catBusyEntry(e); // a sibling's download covers this song's archive
-  const sig = [inLib, st, archBusy, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
-  if (sig === c.sig) {
-    if (c.prog && st === 'running') c.prog.textContent = dlProgressText(it.phase ? it : null);
-    return;
-  }
-  c.sig = sig;
-  const selectable = e.direct && !!e.downloadUrl && !inLib && !archBusy && st !== 'queued' && st !== 'running';
-  c.cb.hidden = !selectable;
-  if (!selectable) catSel.delete(e.uid);
-  c.cb.checked = catSel.has(e.uid);
-  c.li.classList.toggle('selected', c.cb.checked);
-  c.li.classList.toggle('installed', inLib);
-  c.li.classList.toggle('no-side', c.cb.hidden && !c.li.querySelector('.cat-banner'));
-  c.prog = null;
+  return { it, st, inLib, archBusy };
+}
 
-  const nodes = [];
-  nodes.push(previewButton(e));
-  if (e.youtube) nodes.push(linkBtn('YouTube ↗', `https://www.youtube.com/watch?v=${encodeURIComponent(e.youtube)}`, 'Watch on YouTube'));
+// The download / cancel / open-link control for that state, and its progress button if running.
+function catActionNode(e, { it, st, inLib, archBusy }) {
+  let prog = null;
   const push = document.createElement('span');
   push.className = 'cat-push';
   if (st === 'queued' || st === 'running') {
-    const prog = document.createElement('span');
-    prog.className = 'cat-prog';
-    prog.textContent = st === 'queued' ? 'Queued' : dlProgressText(it.phase ? it : null);
-    if (st === 'running') c.prog = prog;
-    push.append(prog, smallBtn('Cancel', () => catQueue.cancelItem(e.uid)));
+    const b = smallBtn(st === 'queued' ? 'Queued' : 'Cancel', () => catQueue.cancelItem(e.uid), {
+      cls: 'cat-act-main cat-cancel-btn' + (st === 'running' ? ' is-running' : ''),
+      title: st === 'queued' ? 'Queued — click to cancel' : `${dlProgressText(it.phase ? it : null)} — click to cancel`,
+    });
+    if (st === 'running') {
+      b.style.setProperty('--pct', `${itemPercent(it)}%`);
+      prog = b;
+    }
+    push.append(b);
   } else if (archBusy) {
-    const prog = document.createElement('span');
-    prog.className = 'cat-prog';
-    prog.textContent = 'Queued';
-    prog.title = 'Its packed ZIP is already being downloaded for another song';
-    push.append(prog);
+    const q = document.createElement('span');
+    q.className = 'btn small cat-act-main cat-state-btn is-queued';
+    q.textContent = 'Queued';
+    q.title = 'Its packed ZIP is already being downloaded for another song';
+    push.append(q);
   } else if (inLib) {
     const badge = document.createElement('span');
-    badge.className = 'cat-badge';
-    badge.textContent = 'In library ✓';
+    badge.className = 'btn small cat-act-main cat-badge cat-in-lib';
+    badge.textContent = '✓ In library';
     push.append(badge);
   } else if (st === 'error') {
     const err = document.createElement('span');
@@ -4957,15 +6202,180 @@ function paintCardActs(c) {
       push.append(none);
     }
   } else {
-    push.append(smallBtn('Download', () => enqueueCatalog([e]), { cls: 'primary', title: e.downloadUrl }));
+    push.append(smallBtn('Download', () => enqueueCatalog([e]), { cls: 'primary cat-act-main', title: e.downloadUrl }));
   }
+  return { push, prog };
+}
+
+function paintCatProgress(prog, it) {
+  prog.style.setProperty('--pct', `${itemPercent(it)}%`);
+  prog.title = `${dlProgressText(it.phase ? it : null)} — click to cancel`;
+}
+
+// The action row of a card. Rebuilt only when its state changes, so a
+// button is never swapped out mid-click by progress updates.
+function paintCardActs(c) {
+  const e = c.entry;
+  const state = catActionState(e);
+  const { it, st, inLib, archBusy } = state;
+  const sig = [inLib, st, archBusy, previewUid === e.uid ? previewMode : '', previewFailed.has(e.uid)].join('|');
+  if (sig === c.sig) {
+    if (c.prog && st === 'running') paintCatProgress(c.prog, it);
+    return;
+  }
+  c.sig = sig;
+  const selectable = e.direct && !!e.downloadUrl && !inLib && !archBusy && st !== 'queued' && st !== 'running';
+  c.cb.hidden = !selectable;
+  c.rail.hidden = !selectable;
+  if (!selectable) catSel.delete(e.uid);
+  c.cb.checked = catSel.has(e.uid);
+  c.li.classList.toggle('selected', c.cb.checked);
+  c.li.classList.toggle('is-previewing', previewUid === e.uid);
+  c.li.classList.toggle('installed', inLib);
+  c.li.classList.toggle('is-preview-finding', previewUid === e.uid && previewMode === 'finding');
+  c.li.classList.toggle('is-preview-failed', previewFailed.has(e.uid));
+  c.li.classList.toggle('no-side', c.cb.hidden && !c.li.querySelector('.cat-cover, .cat-banner'));
+
+  const nodes = [];
+  nodes.push(previewButton(e));
+  if (e.youtube) nodes.push(ytIconBtn(e.youtube));
+  const { push, prog } = catActionNode(e, state);
+  c.prog = prog;
   c.acts.replaceChildren(...nodes.filter(Boolean), push);
 }
 
 function repaintCard(uid) {
   const c = uid != null && catCards.get(uid);
   if (c) paintCardActs(c);
+  if (uid != null && uid === selectedCatUid) paintCatalogArcadeShowcase();
+  paintPreviewBar();
 }
+
+// ---- catalog: Arcade split-screen monitor (#cat-arcade-showcase) ----
+
+let selectedCatUid = null;     // song in the Arcade monitor (≠ catSel batch checkboxes)
+let catShowcaseSig = null;     // last rendered monitor state (skips per-frame rebuilds)
+let selectedCatTier = null;    // difficulty shown in the monitor's GRAPH (null = hardest)
+let catFilteredSetSrc = null;
+let catFilteredSet = new Set();
+const catArcadeOn = () => settings.aesthetic === 'arcade' && catView !== 'packs';
+
+function catInFiltered(uid) {
+  if (catFilteredSetSrc !== catFiltered) {
+    catFilteredSetSrc = catFiltered;
+    catFilteredSet = new Set(catFiltered.map((e) => e.uid));
+  }
+  return catFilteredSet.has(uid);
+}
+
+function paintCatalogArcadeShowcase() {
+  const box = $('cat-arcade-showcase');
+  if (!catArcadeOn()) {
+    if (box.childElementCount) box.replaceChildren();
+    delete box.dataset.tier;
+    catShowcaseSig = null;
+    for (const c of catCards.values()) c.li.classList.remove('is-active');
+    return;
+  }
+  const entry = (selectedCatUid != null && catInFiltered(selectedCatUid) && catByUid.get(selectedCatUid))
+    || catFiltered[0] || null;
+  selectedCatUid = entry?.uid ?? null;
+  for (const [uid, c] of catCards) c.li.classList.toggle('is-active', uid === selectedCatUid);
+
+  const it = entry && catQueueByUid.get(entry.uid);
+  const st = it?.status || null;
+  const installed = !!entry && (isEntryInstalled(entry, catMatcher) || st === 'done' || st === 'skipped');
+  const running = st === 'running';
+  const busy = !!entry && !installed && (st === 'queued' || running || catBusyEntry(entry));
+  const busyText = !busy ? '' : running ? (it.phase ? dlProgressText(it) : 'CONNECTING…') : 'QUEUED';
+  const previewing = !!entry && previewUid === entry.uid;
+  const sig = entry ? [entry.uid, installed, busy, st, previewing, previewMode, previewFailed.has(entry.uid),
+    hasMenuPreimage(), catPackFilter, selectedCatTier].join('|') : '';
+  if (sig === catShowcaseSig && box.childElementCount) {
+    // Only the download progress moved: update the label in place.
+    const lbl = busy && box.querySelector('.arcade-cat-download.is-busy .btn-label');
+    if (lbl && lbl.textContent !== busyText) lbl.textContent = busyText;
+    return;
+  }
+  catShowcaseSig = sig;
+  const pk = entry && packKeyOf(entry);
+  const pack = pk && catPacks.get(pk.id);
+  renderCatalogArcadeShowcase(box, {
+    entry: entry && { ...entry, pack: pack ? { id: pk.id, label: pack.label, totalCount: pack.totalCount } : null },
+    installed, busy, busyText, failed: st === 'error', previewing,
+    canDownload: !!entry && catCanDownload(entry),
+    canPreview: entry && previewFailed.has(entry.uid) ? false : undefined,
+    hasPreimageSkin: hasMenuPreimage(),
+    fmtSize, safeUrl,
+    selectedTier: selectedCatTier,
+    onSelectTier: (k) => { selectedCatTier = k; paintCatalogArcadeShowcase(); },
+    // Callbacks act on the real entry (the monitor gets an enriched copy).
+    onPreview: () => toggleCatPreview(entry),
+    onDownload: () => enqueueCatalog([entry]),
+    onFilterCharter: setCharterFilter,
+    onFilterPack: setPackFilter,
+  });
+}
+
+function toggleCatPreview(e) {
+  if (!e) return;
+  if (previewUid === e.uid) stopOrPausePreview();
+  else if (!previewFailed.has(e.uid)) startPreview(e);
+}
+
+// Moves the monitor selection without rebuilding the list.
+function selectCatEntry(uid, { reveal = false } = {}) {
+  selectedCatUid = uid;
+  paintCatalogArcadeShowcase();
+  if (reveal) catCards.get(uid)?.li.scrollIntoView({ block: 'nearest' });
+}
+
+// GITADORA music-select keys on the Catalog (Arcade): ↑/↓ browse the
+// rendered bars, Enter toggles the preview.
+function arcadeCatalogKey(e) {
+  if (!catArcadeOn() || !catalogVisible()) return false;
+  if (e.metaKey || e.ctrlKey || e.altKey || openMenu) return false;
+  const t = e.target;
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName) || t.isContentEditable || document.querySelector('dialog[open]')) return false;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const uids = [...$('cat-list').querySelectorAll('.cat-card[data-uid]')].map((li) => li.dataset.uid);
+    if (!uids.length) return false;
+    const i = uids.indexOf(selectedCatUid);
+    const step = e.key === 'ArrowDown' ? 1 : -1;
+    const j = i < 0 ? 0 : Math.max(0, Math.min(uids.length - 1, i + step));
+    selectCatEntry(uids[j], { reveal: true });
+    return true;
+  }
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    // Step through the monitor's difficulties (hardest-first, as in .arc-deck).
+    const box = $('cat-arcade-showcase');
+    const tiers = [...box.querySelectorAll('.arc-deck .arc-tile[data-tier]')].map((n) => n.dataset.tier);
+    if (!tiers.length) return false;
+    const i = tiers.indexOf(box.dataset.tier);
+    const step = e.key === 'ArrowRight' ? 1 : -1;
+    const j = i < 0 ? 0 : Math.max(0, Math.min(tiers.length - 1, i + step));
+    if (tiers[j] !== box.dataset.tier) {
+      selectedCatTier = tiers[j];
+      paintCatalogArcadeShowcase();
+    }
+    return true;
+  }
+  if (e.key === 'Enter') {
+    // Buttons / links keep their own Enter.
+    if (t.closest?.('button, a, [role="button"]')) return false;
+    const entry = selectedCatUid != null && catByUid.get(selectedCatUid);
+    if (!entry) return false;
+    toggleCatPreview(entry);
+    return true;
+  }
+  return false;
+}
+document.addEventListener('keydown', (e) => {
+  if (arcadeCatalogKey(e)) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}, true);
 
 // ---- catalog: previews (standalone of SoundBank / player.js, AUDIO_CONTRACT §7) ----
 // Tier 1: entry.previewUrl in one <audio> (.ogg only where the browser plays it);
@@ -4992,6 +6402,7 @@ function previewButton(e) {
   if (previewFailed.has(e.uid)) {
     // A disabled button shows no tooltip in some browsers: put it on a wrapper.
     const wrap = document.createElement('span');
+    wrap.className = 'cat-preview-btn';
     wrap.title = 'No playable preview: no audio clip, YouTube video or iTunes match';
     const b = smallBtn('No preview found', null);
     b.disabled = true;
@@ -4999,12 +6410,12 @@ function previewButton(e) {
     return wrap;
   }
   if (previewUid === e.uid && previewMode === 'finding') {
-    const b = smallBtn('Finding…', null, { title: 'Looking for an iTunes preview' });
+    const b = smallBtn('Finding…', null, { title: 'Looking for an iTunes preview', cls: 'cat-preview-btn' });
     b.disabled = true;
     return b;
   }
   const on = previewUid === e.uid;
-  return smallBtn(on ? 'Preview ⏹' : 'Preview ▶', () => (on ? stopPreview() : startPreview(e)), { title: on ? 'Stop the preview' : 'Play a preview' });
+  return smallBtn(on ? 'Preview ⏹' : 'Preview ▶', () => (on ? stopPreview() : startPreview(e)), { title: on ? 'Stop the preview' : 'Play a preview', cls: 'cat-preview-btn' });
 }
 
 function directPreviewUrl(e) {
@@ -5018,6 +6429,7 @@ function startPreview(e) {
   stopPreview();
   previewUid = e.uid;
   previewEntry = e;
+  previewBarItem = { kind: 'cat', entry: e };
   const url = directPreviewUrl(e);
   // A previewUrl backfilled from the search index is the iTunes clip itself: tier 2.
   if (url) playPreviewAudio(e, url, url === safeUrl(e.itunesPreviewUrl) ? 'itunes' : 'direct');
@@ -5075,6 +6487,7 @@ function youtubePreviewOrFail(e) {
 function playPreviewAudio(e, url, tier) {
   previewMode = 'audio';
   previewTier = tier;
+  previewPaused = false;
   previewAudio.src = url;
   previewAudio.play().catch((err) => {
     if (previewUid !== e.uid || previewMode !== 'audio' || err?.name === 'AbortError') return;
@@ -5137,6 +6550,247 @@ function teardownYouTubePreview() {
   $('cat-yt-dock').hidden = true;
 }
 
+// ---- library: click-to-preview (AUDIO_CONTRACT §7) ----
+// Isolated from player.js's AudioContext. Prefers local #PREVIEW / BGM / GP
+// recording via standalone previewAudio (with a lazy isolated AudioContext +
+// SoundBank.decode fallback for Safari .ogg / BandJAM .xa blobs), else iTunes.
+
+let libPreviewId = null;
+let libPreviewGen = 0;
+let libPreviewBlobUrl = null;
+let libPreviewCtx = null;
+let libPreviewSource = null;
+let libPreviewStopTimer = 0;
+const LIB_PREVIEW_AUDIO_RE = /\.(mp3|m4a|aac|ogg|oga|wav|flac|xa)$/i;
+const isXaPath = (p) => /\.xa$/i.test(String(p || ''));
+const AUDIO_MIME_BY_EXT = {
+  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.opus': 'audio/ogg',
+  '.wav': 'audio/wav', '.flac': 'audio/flac', '.webm': 'audio/webm',
+};
+function typedAudioBlob(blob, path) {
+  if (blob?.type) return blob;
+  const m = String(path || '').toLowerCase().match(/\.[a-z0-9]+$/);
+  const type = m ? AUDIO_MIME_BY_EXT[m[0]] : '';
+  return type ? new Blob([blob], { type }) : blob;
+}
+
+function paintLibPreviewState() {
+  for (const li of el.songList.querySelectorAll(':scope > li[data-song-id]')) {
+    li.classList.toggle('is-previewing', libPreviewId != null && li.dataset.songId === String(libPreviewId));
+  }
+  // Jackets outside the list: Arcade showcase, Studio inspector.
+  for (const box of document.querySelectorAll('[data-preview-for]')) {
+    box.classList.toggle('is-previewing', libPreviewId != null && box.dataset.previewFor === String(libPreviewId));
+  }
+}
+
+async function resolveLibPreviewBlob(song) {
+  const stored = await getSongFiles(song.id);
+  if (!stored.length) return null;
+  const fileMap = new Map(stored.map((f) => [f.path, f.blob]));
+  // pathMap maps path -> { path, blob } so makeResolver returns both path and blob!
+  const pathMap = new Map(stored.map((f) => [f.path, f]));
+  // 1. Guitar Pro synced recording
+  if (song.sync?.audioPath && fileMap.has(song.sync.audioPath)) {
+    return { blob: fileMap.get(song.sync.audioPath), path: song.sync.audioPath, fullTrack: true };
+  }
+  // 2. Attached DTX backing recording
+  const attached = attachedDtxAudio(song, fileMap);
+  if (attached) {
+    return { blob: fileMap.get(attached.path), path: attached.path, fullTrack: true };
+  }
+  // 3. Explicit #PREVIEW or BGM channel (0x01) WAV from the first DTX chart
+  const firstChart = song.dtxs?.[0];
+  if (firstChart?.path && fileMap.has(firstChart.path)) {
+    try {
+      const resolve = makeResolver(pathMap, dirname(firstChart.path));
+      const dtx = parseDTX(await readText(fileMap.get(firstChart.path)));
+      if (dtx.preview) {
+        const hit = resolve(dtx.preview);
+        if (hit?.blob) return { blob: hit.blob, path: hit.path, fullTrack: false };
+      }
+      // First BGM chip (channel 0x01) is the song's backing track
+      for (const c of dtx.chips) {
+        if (c.ch !== 0x01) continue;
+        const def = dtx.wavs.get(c.wav);
+        if (!def?.file) continue;
+        const hit = resolve(def.file);
+        if (hit?.blob) return { blob: hit.blob, path: hit.path, fullTrack: true };
+      }
+    } catch { /* fall through to audio file scan */ }
+  }
+  // 4. Preview-named clip, BGM-named file, or largest non-drum-stem audio (>= 24 KB)
+  let namedPre = null;
+  let namedBgm = null;
+  let largest = null;
+  for (const f of stored) {
+    if (!LIB_PREVIEW_AUDIO_RE.test(f.path)) continue;
+    const base = basename(f.path);
+    if (/(^|[^a-z])(pre|preview)([^a-z]|$)/i.test(base) && (!namedPre || f.blob.size > namedPre.blob.size)) {
+      namedPre = { blob: f.blob, path: f.path, fullTrack: false };
+    } else if (/(^|[^a-z])(bgm|song|music|full|backing)([^a-z]|$)/i.test(base) && (!namedBgm || f.blob.size > namedBgm.blob.size)) {
+      namedBgm = { blob: f.blob, path: f.path, fullTrack: true };
+    }
+    const isDrumStem = /(^|\/)_?stems\/drums\./i.test(f.path);
+    if (!isDrumStem && f.blob.size >= 24 * 1024 && (!largest || f.blob.size > largest.blob.size)) {
+      largest = { blob: f.blob, path: f.path, fullTrack: true };
+    }
+  }
+  return namedPre || namedBgm || largest;
+}
+
+async function playLibPreviewDecoded(blob, fullTrack, gen) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return false;
+  if (!libPreviewCtx || libPreviewCtx.state === 'closed') libPreviewCtx = new AC();
+  if (libPreviewCtx.state === 'suspended') await libPreviewCtx.resume();
+  const bank = new SoundBank(libPreviewCtx);
+  const buf = await bank.decode(blob);
+  if (gen !== libPreviewGen) return false;
+  const dur = buf.duration || 0;
+  if (dur <= 0.05) return false;
+  const offset = fullTrack && dur > 45 ? Math.min(dur * 0.22, Math.max(0, dur - 30)) : 0;
+  const playDur = fullTrack ? Math.min(30, Math.max(0.1, dur - offset)) : Math.max(0.1, dur);
+  const src = libPreviewCtx.createBufferSource();
+  const gain = libPreviewCtx.createGain();
+  src.buffer = buf;
+  gain.gain.setValueAtTime(1, libPreviewCtx.currentTime);
+  if (playDur > 1.2) {
+    gain.gain.setValueAtTime(1, libPreviewCtx.currentTime + playDur - 0.6);
+    gain.gain.linearRampToValueAtTime(0, libPreviewCtx.currentTime + playDur);
+  }
+  src.connect(gain);
+  gain.connect(libPreviewCtx.destination);
+  libPreviewSource = src;
+  src.onended = () => { if (gen === libPreviewGen) stopPreview(); };
+  src.start(0, offset, playDur);
+  return true;
+}
+
+function toggleLibPreview(song, { toggle = true } = {}) {
+  if (!song?.id) return;
+  if (toggle && libPreviewId === song.id) { stopOrPausePreview(); return; }
+  if (!toggle && libPreviewId === song.id) return;
+  startLibPreview(song);
+}
+
+async function startLibPreview(song) {
+  stopPreview();
+  const gen = ++libPreviewGen;
+  libPreviewId = song.id;
+  previewBarItem = { kind: 'lib', song };
+  paintLibPreviewState();
+  paintPreviewBar();
+  // Unlock standalone preview AudioContext synchronously inside the click
+  // gesture so Safari/iPadOS .ogg / .xa decoding never stalls after await.
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (AC) {
+    try {
+      if (!libPreviewCtx || libPreviewCtx.state === 'closed') libPreviewCtx = new AC();
+      if (libPreviewCtx.state === 'suspended') libPreviewCtx.resume().catch(() => {});
+    } catch { /* ignore */ }
+  }
+  try {
+    const local = await resolveLibPreviewBlob(song);
+    if (gen !== libPreviewGen) return;
+    if (local) {
+      const canNative = !isXaPath(local.path) && (!isOggUrl(local.path) || !!previewAudio.canPlayType('audio/ogg'));
+      if (canNative) {
+        const url = URL.createObjectURL(typedAudioBlob(local.blob, local.path));
+        libPreviewBlobUrl = url;
+        previewAudio.src = url;
+        if (local.fullTrack) {
+          const seekOnce = () => {
+            if (gen !== libPreviewGen) return;
+            const dur = previewAudio.duration;
+            if (Number.isFinite(dur) && dur > 45) {
+              try { previewAudio.currentTime = Math.min(dur * 0.22, Math.max(0, dur - 30)); } catch { /* ignore */ }
+            }
+          };
+          previewAudio.addEventListener('loadedmetadata', seekOnce, { once: true });
+          armLibStop(30000);
+        }
+        try {
+          await previewAudio.play();
+          return;
+        } catch (err) {
+          if (gen !== libPreviewGen || err?.name === 'AbortError') return;
+          clearTimeout(libPreviewStopTimer);
+          libPreviewStopTimer = 0;
+          releasePreviewAudio();
+          if (libPreviewBlobUrl) { URL.revokeObjectURL(libPreviewBlobUrl); libPreviewBlobUrl = null; }
+        }
+      }
+      if (await playLibPreviewDecoded(local.blob, local.fullTrack, gen)) return;
+    }
+    // Fallback for chart-only / keysound-only songs: stored preview URL or iTunes lookup
+    const fallbackUrl = safeUrl(song.previewUrl) || safeUrl(song.itunesPreviewUrl);
+    if (fallbackUrl) {
+      previewAudio.src = fallbackUrl;
+      await previewAudio.play();
+      return;
+    }
+    if (String(song.artist || '').trim()) {
+      const ac = new AbortController();
+      previewAbort = ac;
+      const url = await lookupItunesPreview({ title: song.title, artist: song.artist }, { signal: ac.signal });
+      previewAbort = null;
+      if (gen !== libPreviewGen) return;
+      if (url) {
+        previewAudio.src = url;
+        await previewAudio.play();
+        return;
+      }
+    }
+  } catch (err) {
+    if (err?.name !== 'AbortError') console.warn('library preview failed', err);
+    else if (previewPaused) return; // paused before it could start: the resume plays it
+  }
+  if (gen === libPreviewGen) stopPreview();
+}
+
+// ---- previews: pause / resume (Modern covers; Arcade's play / stop) ----
+
+let previewPaused = false;
+let libStopAt = 0;   // when the 30 s cap of a full track runs out
+let libStopLeft = 0; // what was left of it when paused
+
+function armLibStop(ms) {
+  const gen = libPreviewGen;
+  clearTimeout(libPreviewStopTimer);
+  libStopAt = performance.now() + ms;
+  libPreviewStopTimer = setTimeout(() => { if (gen === libPreviewGen) stopPreview(); }, ms);
+}
+
+function stopOrPausePreview() {
+  if (settings.aesthetic === 'arcade' || previewMode === 'yt') stopPreview();
+  else togglePreviewPause();
+}
+
+function togglePreviewPause() {
+  const ctx = libPreviewSource ? libPreviewCtx : null; // decoded .ogg / .xa clip, else <audio>
+  if (!ctx && !previewAudio.getAttribute('src')) return; // still looking for a clip
+  previewPaused = !previewPaused;
+  if (previewPaused) {
+    if (ctx) ctx.suspend().catch(() => {});
+    else previewAudio.pause();
+    if (libPreviewStopTimer) {
+      libStopLeft = Math.max(1, libStopAt - performance.now());
+      clearTimeout(libPreviewStopTimer);
+      libPreviewStopTimer = 0;
+    }
+  } else {
+    const item = previewBarItem;
+    (ctx ? ctx.resume() : previewAudio.play()).catch((err) => {
+      if (err?.name !== 'AbortError' && previewBarItem === item) stopPreview();
+    });
+    if (libStopLeft) armLibStop(libStopLeft);
+    libStopLeft = 0;
+  }
+  paintPreviewBar();
+}
+
 // Stop every tier at once (AUDIO_CONTRACT §7: on another preview, the stop
 // button, closing the catalog, opening the player or the editor).
 function stopPreview() {
@@ -5145,10 +6799,23 @@ function stopPreview() {
   previewEntry = null;
   previewMode = null;
   previewTier = null;
+  const hadLib = libPreviewId != null;
+  libPreviewId = null;
+  libPreviewGen++;
+  previewPaused = false;
+  libStopLeft = 0;
+  clearTimeout(libPreviewStopTimer);
+  libPreviewStopTimer = 0;
+  if (libPreviewSource) {
+    try { libPreviewSource.onended = null; libPreviewSource.stop(); libPreviewSource.disconnect(); } catch { /* ignore */ }
+    libPreviewSource = null;
+  }
   if (previewAbort) { previewAbort.abort(); previewAbort = null; }
   releasePreviewAudio();
+  if (libPreviewBlobUrl) { URL.revokeObjectURL(libPreviewBlobUrl); libPreviewBlobUrl = null; }
   teardownYouTubePreview();
   repaintCard(uid);
+  if (hadLib) paintLibPreviewState();
 }
 
 previewAudio.addEventListener('ended', () => stopPreview());
@@ -5158,9 +6825,172 @@ previewAudio.addEventListener('error', () => {
 });
 $('cat-yt-close').addEventListener('click', () => stopPreview());
 
+// ---- now-previewing bar (Modern / Studio; Arcade has its monitor) ----
+// Library: shown while a song is picked — it's where a song is played from.
+// Catalog: shown while a preview plays; once it stops, only while the song's card is off
+// screen, so the song can still be replayed or downloaded.
+
+const pvbSlot = { node: $('pvb-act'), sig: null, prog: null };
+const ytSlot = { node: $('cat-yt-act'), sig: null, prog: null };
+let previewBarLi = null; // card watched while the preview is stopped
+const previewBarIO = new IntersectionObserver((recs) => {
+  const r = recs[recs.length - 1];
+  if (r.target === previewBarLi && r.intersectionRatio >= 0.5) dismissPreviewBar();
+}, { threshold: 0.5 });
+
+function watchPreviewCard(li) {
+  if (li === previewBarLi) return;
+  previewBarIO.disconnect();
+  previewBarLi = li;
+  if (li) previewBarIO.observe(li);
+}
+
+function dismissPreviewBar() {
+  previewBarItem = null;
+  stopPreview(); // repaints the bar
+}
+
+// Rebuilt only when the state changes, so a button is never swapped out mid-click.
+function paintCatActSlot(slot, e) {
+  const state = catActionState(e);
+  const sig = [e.uid, state.st, state.inLib, state.archBusy].join('|');
+  if (sig === slot.sig) {
+    if (slot.prog && state.st === 'running') paintCatProgress(slot.prog, state.it);
+    return;
+  }
+  const { push, prog } = catActionNode(e, state);
+  slot.sig = sig;
+  slot.prog = prog;
+  slot.node.replaceChildren(push);
+}
+
+// Level pills like the cards': buttons that pick that chart (library), read-outs (catalog).
+let pvbLevelsSig = null;
+function paintPreviewLevels(rec, lib) {
+  const label = (k) => LEVEL_CHIPS.find((c) => c[0] === k)?.[1] || k;
+  const all = lib
+    ? tieredCharts(rec).map(({ d, tier }) => ({ tier, d, lv: d.level == null ? -1 : normLevel(d.level), name: d.label || label(tier) }))
+    : LEVEL_CHIPS.filter(([k]) => rec.levels?.[k] != null)
+      .map(([k]) => ({ tier: k, lv: normLevel(Number(rec.levels[k])), name: LEVEL_NAMES[k] }));
+  const sig = JSON.stringify([lib, lib ? rec.id : rec.uid, all.map((c) => [c.tier, c.lv, c.d?.path])]);
+  if (sig === pvbLevelsSig) return;
+  pvbLevelsSig = sig;
+  const { chips, omitted } = lib ? { chips: all, omitted: [] } : capLevels(all, (c) => c.lv);
+  const text = (c) => (c.lv >= 0 ? c.lv.toFixed(2) : label(c.tier));
+  const box = $('pvb-levels');
+  box.title = omitted.length ? `Also has ${omitted.map((c) => `${c.name} ${text(c)}`).join(', ')}` : '';
+  box.replaceChildren(...chips.map((c) => {
+    const chip = document.createElement(lib ? 'button' : 'span');
+    chip.className = 'modern-lv-chip';
+    chip.dataset.diff = c.tier;
+    const dot = document.createElement('span');
+    dot.className = 'modern-lv-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    chip.append(dot, text(c));
+    chip.title = `${lib ? 'Select ' : ''}${c.name} ${text(c)}`;
+    chip.setAttribute('aria-label', chip.title);
+    if (lib) {
+      chip.type = 'button';
+      chip.dataset.path = c.d.path;
+      chip.onclick = () => pickLibChart(rec, c.d);
+    }
+    return chip;
+  }));
+}
+
+function paintPreviewBar() {
+  // The Modern library's bar follows the picked song, playing or not.
+  const libHome = settings.aesthetic === 'modern' && !el.screenSelect.hidden;
+  if (libHome && libPickedId && previewBarItem?.song?.id !== libPickedId) {
+    const s = libSongs.find((x) => x.id === libPickedId);
+    if (s) previewBarItem = { kind: 'lib', song: s };
+    else libPickedId = null; // deleted
+  }
+  const it = previewBarItem;
+  const lib = it?.kind === 'lib';
+  const song = lib ? libSongs.find((s) => s.id === it.song.id) : null;
+  if (lib && !song) { // deleted
+    if (libPickedId === it.song.id) libPickedId = null;
+    dismissPreviewBar();
+    return;
+  }
+  const on = !!it && (lib ? libPreviewId === it.song.id : previewUid === it.entry.uid);
+  const yt = on && !lib && previewMode === 'yt'; // the YouTube dock stands in for the bar
+  if (yt) paintCatActSlot(ytSlot, it.entry);
+  const arcade = settings.aesthetic === 'arcade';
+  const show = !!it && !yt && !arcade;
+  $('preview-bar').hidden = !show;
+  document.body.classList.toggle('has-preview-bar', show);
+  document.body.classList.toggle('preview-paused', previewPaused);
+  if (!show) {
+    watchPreviewCard(null);
+    if (!on) previewBarItem = null;
+    paintPickedPills(null);
+    return;
+  }
+  const rec = lib ? song : it.entry;
+  const failed = !lib && previewFailed.has(rec.uid);
+  $('pvb-title').textContent = $('pvb-title').title = rec.title || 'Untitled';
+  $('pvb-sub').textContent = on && previewMode === 'finding' ? 'Finding preview…'
+    : failed ? 'No preview found' : rec.artist || '';
+  const src = (lib ? resolveSongJacketUrl(rec) : safeUrl(rec.bannerUrl)) || DEFAULT_JACKET;
+  const img = $('pvb-img');
+  if (img.dataset.src !== src) { img.dataset.src = src; img.src = src; }
+  const cover = $('pvb-cover');
+  const playing = on && !previewPaused;
+  cover.classList.toggle('is-previewing', playing);
+  cover.title = playing ? 'Pause the preview' : on ? 'Resume the preview' : 'Play the preview again';
+  cover.setAttribute('aria-label', cover.title);
+  cover.disabled = failed;
+  paintPreviewLevels(rec, lib);
+  $('btn-song-options').hidden = !lib;
+  if (!lib) paintCatActSlot(pvbSlot, rec);
+  else {
+    paintPickedPills(rec);
+    const d = pickedChart(rec);
+    const sig = `lib|${rec.id}|${d?.path}`;
+    if (pvbSlot.sig !== sig) {
+      const name = d ? [d.label || d.title, fmtLevel(d.level)].filter(Boolean).join(' ') : '';
+      const play = smallBtn('Play', () => openChartFromLibrary(rec, d), { cls: 'primary', title: `Play ${name}`.trim() });
+      play.disabled = !d;
+      pvbSlot.sig = sig;
+      pvbSlot.prog = null;
+      pvbSlot.node.replaceChildren(play);
+    }
+  }
+  watchPreviewCard((!on && !lib && catCards.get(rec.uid)?.li) || null);
+}
+
+$('pvb-img').addEventListener('error', (ev) => {
+  if (ev.target.getAttribute('src') !== DEFAULT_JACKET) ev.target.src = DEFAULT_JACKET;
+});
+$('pvb-cover').addEventListener('click', () => {
+  if (previewBarItem?.kind === 'lib') toggleLibPreview(previewBarItem.song);
+  else if (previewBarItem) toggleCatPreview(previewBarItem.entry);
+});
+$('song-options-close').addEventListener('click', () => togglePopover('song-options-panel', false));
+$('pvb-close').addEventListener('click', () => {
+  if (previewBarItem?.kind === 'lib') clearLibPick();
+  dismissPreviewBar();
+});
+// The centered bar rises above the bottom-right download queue only where they'd overlap.
+function placePreviewBar() {
+  const bar = $('preview-bar');
+  const q = $('cat-queue').getBoundingClientRect();
+  const left = bar.offsetLeft; // unaffected by the pop-in animation
+  const overlaps = !bar.hidden && q.height > 0 && left < q.right + 12 && left + bar.offsetWidth + 12 > q.left;
+  const lift = overlaps ? q.height + 12 : 0;
+  const root = document.documentElement.style;
+  root.setProperty('--pvb-lift', `${lift}px`);
+  root.setProperty('--pvb-clear', bar.hidden ? '0px' : `${lift + bar.offsetHeight + 12}px`);
+}
+const previewBarRO = new ResizeObserver(placePreviewBar);
+for (const n of [$('cat-queue'), $('preview-bar'), document.querySelector('.app-main')]) previewBarRO.observe(n);
+
 // ---- catalog: download queue ----
 
 let catQueueState = { items: [], counts: {}, active: false, running: null };
+let catQueueMin = false; // queue collapsed to its floating FAB
 let catQueueByUid = new Map();
 let catBusyArchives = new Set(); // archiveKey of every queued / running / done queue item
 let catQueueRaf = 0;
@@ -5197,6 +7027,25 @@ async function ensureAutoBox(title, parentId = null) {
   return id;
 }
 
+// Jackets for songs a catalog download just imported, unless they carry a #PREIMAGE: the entry's
+// banner, else (in the background, never awaited) its iTunes album cover.
+function assignCatalogJackets(entry, songs) {
+  const need = (songs || []).filter((s) => !s.preimagePath);
+  if (!need.length) return;
+  const apply = async (url) => {
+    for (const s of need) {
+      await persistCoverUrl(s.id, url);
+      paintSongJacket(s.id, url);
+    }
+  };
+  const banner = safeUrl(entry.bannerUrl);
+  if (banner) { apply(banner).catch(() => {}); return; }
+  for (const s of need) _jacketPending.add(s.id);
+  lookupItunesArtwork(entry, { aliases: previewAliases(entry), artistAliases: previewArtistAliases(entry) })
+    .then((url) => { url = safeUrl(url); return url ? apply(url) : null; })
+    .catch(() => {});
+}
+
 let libRefreshTimer = 0;
 function scheduleLibraryRefresh() {
   clearTimeout(libRefreshTimer);
@@ -5224,6 +7073,7 @@ async function runCatalogDownload(entry, { signal, onProgress }) {
     targetBoxId: box, catalogUid: entry.uid, catalogUrl: entry.url, youtube: entry.youtube || null, charter: entry.charter || null, album: entry.album || '', silent: true,
   });
   if (r.imported || r.boxes) scheduleLibraryRefresh();
+  assignCatalogJackets(entry, r.songs);
   if (r.stopped || (!r.imported && !r.duplicates)) {
     throw new Error(r.failed[r.failed.length - 1]?.error || 'Nothing could be imported');
   }
@@ -5255,11 +7105,25 @@ function paintQueue() {
   const pending = queued + (running ? 1 : 0);
   const finished = items.length - pending;
 
+  const pct = running ? itemPercent(running) : pending ? 0 : 100;
+  if (!items.length) catQueueMin = false; // the next batch starts expanded
   $('cat-queue').hidden = !items.length;
+  $('cat-queue').classList.toggle('is-min', catQueueMin);
+  $('catq-fab').hidden = !catQueueMin;
+  $('catq-panel').hidden = catQueueMin;
+  const ring = $('catq-ring-fg');
+  const circ = 2 * Math.PI * 17;
+  ring.style.strokeDasharray = `${circ}`;
+  ring.style.strokeDashoffset = `${circ * (1 - pct / 100)}`;
+  const badge = $('catq-fab-badge');
+  badge.textContent = String(pending || failed);
+  badge.hidden = !pending && !failed;
+  badge.classList.toggle('has-error', !pending && failed > 0);
+  $('catq-fab').title = pending ? `Show downloads · ${pct}%` : 'Show downloads';
   $('catq-title').textContent = running ? running.entry.title : pending ? 'Starting…' : 'Downloads finished';
   $('catq-phase').textContent = running ? (running.phase ? dlProgressText(running) : 'Connecting…')
     : failed ? `${failed} failed — Retry failed to try again` : '';
-  $('catq-fill').style.width = `${running ? itemPercent(running) : pending ? 0 : 100}%`;
+  $('catq-fill').style.width = `${pct}%`;
   $('catq-counts').textContent = `${queued} queued · ${done} done · ${failed} failed`;
   $('catq-cancel-all').disabled = !pending;
   $('catq-retry').disabled = !failed;
@@ -5273,9 +7137,18 @@ function paintQueue() {
   pill.textContent = pending
     ? `⬇ ${Math.min(total, done + failed + 1)} / ${total} · ${itemPercent(running)}%${failed ? ` · ${failed} failed` : ''}`
     : `⚠ ${failed} download${failed === 1 ? '' : 's'} failed`;
+  // Sidebar quick indicator mirrors the pill.
+  const navDl = $('nav-dl');
+  navDl.hidden = pill.hidden;
+  navDl.classList.toggle('has-errors', !pending && failed > 0);
+  navDl.title = `${pill.textContent} — open the catalog`;
+  $('nav-dl-count').textContent = String(pending || failed);
+  $('nav-dl-label').textContent = pending ? `${itemPercent(running)}%` : 'Failed';
 
   // Cards: actions follow the queue; counts only when the set of states changes.
   for (const c of catCards.values()) paintCardActs(c);
+  paintPreviewBar();
+  if (catalogVisible()) paintCatalogArcadeShowcase();
   const sig = items.map((i) => i.uid + ':' + i.status).join(',');
   if (sig !== catQueueSig) {
     catQueueSig = sig;
@@ -5331,15 +7204,18 @@ function catalogLibraryChanged() {
   else {
     for (const c of catCards.values()) paintCardActs(c);
     recountCatFiltered();
+    paintCatalogArcadeShowcase();
+    paintPreviewBar();
   }
 }
 
 // ---- catalog: screen ----
 
 async function openCatalog() {
+  stopPreview();
   if (openMenu) closeCardMenu();
-  el.screenSelect.hidden = true;
-  $('screen-catalog').hidden = false;
+  if (!el.screenPlayer.hidden) backToSelect(); // pauses; leaving the stage drops YouTube backing (§8)
+  showScreen('catalog');
   resetCatPaging();
   catMatcher = buildInstalledMatcher(libSongs);
   paintCatalog();
@@ -5356,17 +7232,28 @@ async function openCatalog() {
 
 function closeCatalog() {
   stopPreview();
+  if (catSelMode) { catSelMode = false; paintCatBatch(); }
   if ($('catalog-sources-dialog').open) $('catalog-sources-dialog').close();
-  $('screen-catalog').hidden = true;
-  el.screenSelect.hidden = false;
+  showScreen('library');
+}
+
+// ---- shell navigation (sidebar / rail / tab bar) ----
+
+function navigate(dest) {
+  if (dest === 'settings') { openSettingsPanel(); return; }
+  if (dest === 'catalog') { if (!catalogVisible()) openCatalog(); return; }
+  // library
+  if (!el.screenPlayer.hidden) backToSelect();
+  else if (catalogVisible()) closeCatalog();
 }
 
 $('btn-catalog').onclick = () => openCatalog();
 $('lib-dl-pill').onclick = () => openCatalog();
+$('nav-dl').onclick = () => { if (!catalogVisible()) openCatalog(); };
 $('cat-back').onclick = closeCatalog;
 $('cat-refresh').onclick = () => autoRefreshCatalog(true);
 
-const catRepaint = () => { resetCatPaging(); paintCatalog(); $('cat-list').scrollTop = 0; };
+const catRepaint = () => { resetCatPaging(); paintCatalog(); el.screenCatalog.scrollTop = 0; };
 let catSearchTimer = null;
 $('cat-search').addEventListener('input', () => {
   clearTimeout(catSearchTimer);
@@ -5444,14 +7331,20 @@ $('cat-sel-vis').onclick = () => {
   }
   paintCatBatch();
 };
+$('cat-sel-mode').onclick = () => {
+  catSelMode = !catSelMode;
+  paintCatBatch();
+};
 $('cat-sel-clear').onclick = () => {
   catSel.clear();
+  catSelMode = false;
   for (const c of catCards.values()) { c.cb.checked = false; c.li.classList.remove('selected'); }
   paintCatBatch();
 };
 $('cat-dl-sel').onclick = () => {
   enqueueCatalog([...catSel].map((uid) => catByUid.get(uid)).filter(Boolean));
   catSel.clear();
+  catSelMode = false;
   for (const c of catCards.values()) { c.cb.checked = false; c.li.classList.remove('selected'); }
   paintCatBatch();
 };
@@ -5460,7 +7353,7 @@ $('cat-dl-filtered').onclick = () => downloadCatList(catFiltered.filter(catCanDo
 $('catq-toggle').onclick = () => {
   const ul = $('catq-list');
   ul.hidden = !ul.hidden;
-  $('catq-toggle').textContent = ul.hidden ? '▸' : '▾';
+  $('catq-toggle').querySelector('use').setAttribute('href', `icons/sprite.svg#i-chevron-${ul.hidden ? 'right' : 'down'}`);
   $('catq-toggle').setAttribute('aria-expanded', String(!ul.hidden));
   catqListSig = '';
   if (!ul.hidden) paintQueueList();
@@ -5468,6 +7361,8 @@ $('catq-toggle').onclick = () => {
 $('catq-cancel-all').onclick = () => catQueue.cancelAll();
 $('catq-retry').onclick = () => catQueue.retryFailed();
 $('catq-clear').onclick = () => catQueue.clearFinished();
+$('catq-min').onclick = () => { catQueueMin = true; paintQueue(); };
+$('catq-fab').onclick = () => { catQueueMin = false; paintQueue(); };
 
 window.addEventListener('beforeunload', (e) => {
   if (!catQueueState.active) return;
@@ -5616,7 +7511,9 @@ function paintSourcesList() {
     li.append(cb, info, refresh);
     if (!s.builtin) {
       li.append(smallBtn('Remove', async () => {
-        if (!confirm(`Remove the source “${s.name || s.id}”? Songs already downloaded stay in the library.`)) return;
+        if (!(await confirmDialog(`Remove the source “${s.name || s.id}”? Songs already downloaded stay in the library.`, {
+          title: 'Remove source?', okLabel: 'Remove', danger: true,
+        }))) return;
         catPrefs.custom = catPrefs.custom.filter((x) => x.id !== s.id);
         delete catPrefs.enabled[s.id];
         saveCatPrefs();
@@ -5743,6 +7640,15 @@ navigator.storage?.persist?.().catch(() => {});
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
+// initShell also runs initConsoleToggle(): the Studio console docks open by
+// default on ≥960px (refreshConsole), and follows later aesthetic switches.
+initShell({ onNavigate: navigate });
 initControlsFromSettings();
+// Arcade menus use the skin's song-select art from the start.
+if (settings.aesthetic === 'arcade' && settings.skinId) applySkin();
 updateViewButton();
+setPlayButton(false);
+paintAppearanceControls();
+applyLibView();
+refreshRangeFills();
 renderSongList();

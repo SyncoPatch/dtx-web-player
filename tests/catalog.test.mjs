@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   BUILTIN_SOURCES, COMMUNITY_DIRECTORY, resolveDownloadUrl, parseSourceInput, gvizUrl, parseGvizResponse,
   parseJsonCatalog, parseArchiveOrgMetadata, fetchCatalogSource, distinctCharters, buildInstalledMatcher,
-  isEntryInstalled, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
+  isEntryInstalled, isOtherCatalogChart, filterCatalog, createDownloadQueue, resolveOneDriveDownloadUrl, resetOneDriveAuthCache,
   resolveGoogleDriveDownloadUrl, applyRelayAvailability, resolveRelayDownloadUrl,
   downloadOneDriveFolder, downloadGoogleDriveFolder, applySearchIndex, applyQualityIndex, lookupItunesPreview,
   packKeyOf, buildPacks, groupCatalogEntries, difficultyTier, difficultyHalfStep, defaultSortDir, CATALOG_SORT_KEYS, CATALOG_GROUPS,
@@ -423,7 +423,7 @@ test('parseGvizResponse: Furukon L1..L5 schema, asset URLs, newest first', () =>
   assert.equal(n.charter, 'Furukon');
   assert.equal(n.artist, 'Band B');
   assert.equal(n.bpm, 150);
-  assert.deepEqual(n.levels, { bsc: 30, adv: 50, ext: 72, mas: 85 });
+  assert.deepEqual(n.levels, { bsc: 3, adv: 5, ext: 7.2, mas: 8.5 });
   assert.equal(n.level, 8.5);
   assert.equal(n.bannerUrl, 'https://dtx.furukon.com/uploads/New%20Song%2FDir/b%201.png');
   assert.equal(n.previewUrl, 'https://dtx.furukon.com/uploads/New%20Song%2FDir/p.mp3');
@@ -463,7 +463,7 @@ test('parseGvizResponse: live Furukon schema (L1Label/L1Dlevel slots, Directory,
   ]);
   const [oe, d, old] = parseGvizResponse(text, furukon); // reverseOrder: newest (last row) first
   assert.deepEqual([oe.title, d.title, old.title], ['Only Extreme', 'Daybreak', 'Older']);
-  assert.deepEqual(d.levels, { bsc: 25, adv: 48, ext: 71, mas: 89, real: 15 });
+  assert.deepEqual(d.levels, { bsc: 2.5, adv: 4.8, ext: 7.1, mas: 8.9, real: 1.5 });
   assert.equal(d.level, 8.9);
   assert.equal(d.artist, 'Yohei Kimura');
   assert.equal(d.folder, '600 - Yohei Kimura - Daybreak');
@@ -472,15 +472,15 @@ test('parseGvizResponse: live Furukon schema (L1Label/L1Dlevel slots, Directory,
   assert.equal(d.youtube, 'DAYBREAK001');
   assert.equal(d.downloadUrl, 'https://drive.usercontent.google.com/download?id=DAYBREAKID&export=download&confirm=t');
   assert.equal(d.direct, true);
-  assert.deepEqual(oe.levels, { ext: 77 });
+  assert.deepEqual(oe.levels, { ext: 7.7 });
   assert.equal(oe.level, 7.7);
   assert.equal(oe.folder, '601 - X - Only Extreme');
-  assert.deepEqual(old.levels, { bsc: 30 });
+  assert.deepEqual(old.levels, { bsc: 3 });
 
   // L1Level..L5Level headers work the same way.
   const t2 = gviz(['Title', 'Directory', 'L1Label', 'L1Level', 'L2Label', 'L2Level'], [['S', 'Dir S', 'Extreme', 65, 'Master', '80']]);
   const [s] = parseGvizResponse(t2, furukon);
-  assert.deepEqual(s.levels, { ext: 65, mas: 80 });
+  assert.deepEqual(s.levels, { ext: 6.5, mas: 8 });
   assert.equal(s.folder, 'Dir S');
 });
 
@@ -568,7 +568,7 @@ test('parseJsonCatalog: a bare array of songs', () => {
   const [a, b] = r.entries;
   assert.equal(a.charter, 'Me');
   assert.equal(a.downloadUrl, 'https://raw.githubusercontent.com/u/r/main/a.zip');
-  assert.deepEqual(a.levels, { bsc: 30, ext: 75 });
+  assert.deepEqual(a.levels, { bsc: 3, ext: 7.5 });
   assert.equal(a.level, 7.5);
   assert.equal(a.bpm, 128);
   assert.equal(a.addedAt, Date.UTC(2025, 2, 1));
@@ -879,6 +879,18 @@ test('buildInstalledMatcher: catalog uid, download link, title + artist', () => 
   const m2 = buildInstalledMatcher([{ title: 'Beta', artist: 'Someone' }]);
   assert.ok(!isEntryInstalled(b, m2));
   assert.ok(isEntryInstalled({ title: 'beta', artist: '' }, m2));
+});
+
+test('two charts of one song: downloading one leaves the other available', () => {
+  const a = { uid: 's:1', url: 'https://example.com/a.zip', title: 'Aerials', artist: 'System of a Down' };
+  const b = { ...a, uid: 's:2', url: 'https://example.com/b.zip' };
+  const m = buildInstalledMatcher([{ title: a.title, artist: a.artist, catalog: { uid: a.uid, url: a.url } }]);
+  assert.ok(isEntryInstalled(a, m));
+  assert.ok(!isEntryInstalled(b, m));
+  assert.ok(isOtherCatalogChart(a, b));
+  assert.ok(!isOtherCatalogChart(a, { ...a }));
+  assert.ok(!isOtherCatalogChart(a, { uid: 's:3', url: a.url })); // one archive listed twice
+  assert.ok(!isOtherCatalogChart(undefined, b));                  // a file import
 });
 
 // ---- download queue ----

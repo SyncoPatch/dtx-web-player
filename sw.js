@@ -1,7 +1,7 @@
 // App-shell service worker: cache-first for the static shell so the app
 // loads offline (songs already live in IndexedDB). Bump VERSION on deploys
 // that change any shell file.
-const VERSION = 'dtx-shell-v42';
+const VERSION = 'dtx-shell-v72';
 // onnxruntime's 25 MB wasm is cached on first use instead of with the shell,
 // in its own cache that survives shell updates (named by the vendored version).
 const ORT_CACHE = 'dtx-ort-1.29.0';
@@ -16,7 +16,26 @@ const SEARCH_DATA_ASSET = /\/js\/data\/cjk-readings\.json$/;
 const SHELL = [
   './',
   './index.html',
-  './css/style.css',
+  './css/tokens.css',
+  './css/themes/aesthetics.css',
+  './css/themes/modes.css',
+  './css/base.css',
+  './css/components.css',
+  './css/screens/library.css',
+  './css/screens/catalog.css',
+  './css/screens/player.css',
+  './css/screens/settings.css',
+  './icons/sprite.svg',
+  './assets/arcade-dark-bg.webp',
+  './assets/arcade-light-bg.webp',
+  './assets/default-jacket.webp',
+  './fonts/barlow-condensed-600.woff2',
+  './fonts/barlow-condensed-700.woff2',
+  './js/ui/theme.js',
+  './js/ui/icons.js',
+  './js/ui/dialogs.js',
+  './js/ui/shell.js',
+  './js/ui/library-views.js',
   './js/main.js',
   './js/player.js',
   './js/ytback.js',
@@ -69,7 +88,9 @@ const SHELL = [
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
-    caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()),
+    caches.open(VERSION)
+      .then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' }))))
+      .then(() => self.skipWaiting()),
   );
 });
 

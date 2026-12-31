@@ -51,7 +51,42 @@ function measureAt(measures, t) {
   return res;
 }
 
+// Static-image appearance. Without a theme this is the classic dark look
+// (identical to before themes existed); with a canvas theme palette
+// (js/ui/theme.js canvasThemeFor / player.js defaultCanvasTheme shape) the
+// chart follows it, so Light / High-Contrast PNG exports stay crisp.
+function chartStyle(theme, background) {
+  if (!theme) {
+    return {
+      bg: background,
+      laneFill: 'rgba(255,255,255,0.05)', laneFillAlpha: 1,
+      laneBorder: 'rgba(255,255,255,0.10)',
+      beatLine: 'rgba(255,255,255,0.10)',
+      barLine: 'rgba(255,255,255,0.32)',
+      measureText: 'rgba(255,255,255,0.5)',
+      bpmText: 'rgba(120,200,255,0.85)',
+      labelColor: null,
+      noteHighlight: 'rgba(255,255,255,0.4)',
+      noteOutline: null,
+    };
+  }
+  return {
+    bg: theme.tabBg || theme.bg || background,
+    laneFill: theme.laneFill ?? '#ffffff',
+    laneFillAlpha: theme.laneFillAlpha ?? 0.05,
+    laneBorder: theme.laneBorder ?? 'rgba(255,255,255,0.10)',
+    beatLine: theme.beatLine ?? 'rgba(255,255,255,0.10)',
+    barLine: theme.barLine ?? 'rgba(255,255,255,0.32)',
+    measureText: theme.measureText ?? 'rgba(255,255,255,0.5)',
+    bpmText: theme.hudAccent ?? 'rgba(120,200,255,0.85)',
+    labelColor: theme.labelColor ?? null,
+    noteHighlight: theme.noteHighlight ?? 'rgba(255,255,255,0.4)',
+    noteOutline: theme.noteOutline ?? null,
+  };
+}
+
 // Pure geometry. Returns a layout object consumed by drawChartView.
+// opts.theme (optional) is a canvas theme palette; see chartStyle().
 export function layoutChart(dtx, opts = {}) {
   const o = { ...DEFAULTS, ...opts };
   const colors = o.colors || defaultColors();
@@ -153,30 +188,34 @@ export function layoutChart(dtx, opts = {}) {
   const height = contentBottom + o.marginPx;
 
   return {
-    opts: o, colors, lanes, chToLane, laneOffset, laneWidth, laneArea,
+    opts: o, style: chartStyle(o.theme, o.background), colors, lanes, chToLane, laneOffset, laneWidth, laneArea,
     columns, measures, contentTop, contentBottom, width, height,
     chips: dtx.chips || [], beats: dtx.beats || [],
   };
 }
 
 // Draw a computed layout into a 2D context already transformed to css units.
-export function drawChartView(ctx, layout) {
+// `theme` (optional) overrides the palette given to layoutChart.
+export function drawChartView(ctx, layout, theme) {
   const o = layout.opts;
   const g = ctx;
   const { colors, lanes, chToLane, laneOffset, laneWidth, laneArea, columns } = layout;
+  const st = theme ? chartStyle(theme, o.background) : (layout.style || chartStyle(o.theme, o.background));
 
-  g.fillStyle = o.background;
+  g.fillStyle = st.bg;
   g.fillRect(0, 0, layout.width, layout.height);
 
   // Lane bands + separators, per column.
   for (const c of columns) {
     const areaX = c.xLeft + o.gutterPx;
     const top = layout.contentBottom - c.height;
-    g.fillStyle = 'rgba(255,255,255,0.05)';
+    g.fillStyle = st.laneFill;
+    g.globalAlpha = st.laneFillAlpha;
     for (let i = 0; i < lanes.length; i++) {
       g.fillRect(areaX + laneOffset[i] + 1, top, laneWidth[i] - 2, c.height);
     }
-    g.strokeStyle = 'rgba(255,255,255,0.10)';
+    g.globalAlpha = 1;
+    g.strokeStyle = st.laneBorder;
     g.lineWidth = 1;
     g.beginPath();
     let x = areaX;
@@ -194,7 +233,7 @@ export function drawChartView(ctx, layout) {
       g.textBaseline = 'alphabetic';
       const ly = o.marginPx + o.labelBandPx - 7;
       for (let i = 0; i < lanes.length; i++) {
-        g.fillStyle = colors[lanes[i].id] || '#ccc';
+        g.fillStyle = st.labelColor || colors[lanes[i].id] || '#ccc';
         g.fillText(lanes[i].id, areaX + laneOffset[i] + laneWidth[i] / 2, ly);
       }
     }
@@ -205,7 +244,7 @@ export function drawChartView(ctx, layout) {
 
   // Beat lines (dim).
   if (o.showBeatLines) {
-    g.strokeStyle = 'rgba(255,255,255,0.10)';
+    g.strokeStyle = st.beatLine;
     g.lineWidth = 1;
     g.beginPath();
     for (const b of layout.beats) {
@@ -226,7 +265,7 @@ export function drawChartView(ctx, layout) {
   for (const m of layout.measures) {
     const ax = areaXof(m);
     if (o.showBarLines) {
-      g.strokeStyle = 'rgba(255,255,255,0.32)';
+      g.strokeStyle = st.barLine;
       g.lineWidth = 1;
       g.beginPath();
       g.moveTo(ax, Math.round(m.yBottom) + 0.5);
@@ -239,12 +278,12 @@ export function drawChartView(ctx, layout) {
       g.stroke();
     }
     if (o.showMeasureNumbers) {
-      g.fillStyle = 'rgba(255,255,255,0.5)';
+      g.fillStyle = st.measureText;
       g.textAlign = 'right';
       g.fillText(String(m.num).padStart(3, '0'), ax - 6, m.yBottom - 3);
     }
     if (o.showBpm && m.bpmChanged) {
-      g.fillStyle = 'rgba(120,200,255,0.85)';
+      g.fillStyle = st.bpmText;
       g.textAlign = 'right';
       g.font = '10px sans-serif';
       g.fillText('♩' + Math.round(m.bpm * 100) / 100, ax - 6, m.yBottom - 15);
@@ -279,8 +318,13 @@ export function drawChartView(ctx, layout) {
     } else {
       g.fillStyle = color;
       g.fillRect(cx, y - noteH, cw, noteH);
-      g.fillStyle = 'rgba(255,255,255,0.4)';
+      g.fillStyle = st.noteHighlight;
       g.fillRect(cx, y - noteH, cw, 1);
+      if (st.noteOutline) {
+        g.strokeStyle = st.noteOutline;
+        g.lineWidth = 1;
+        g.strokeRect(cx + 0.5, y - noteH + 0.5, cw - 1, noteH - 1);
+      }
     }
   }
 }

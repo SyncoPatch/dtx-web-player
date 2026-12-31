@@ -16,7 +16,7 @@
 //   packKind ('game' | 'album' | 'folder' | 'pack', or null)
 // }
 
-import { normalizeForSearch, normLevel } from './library.js';
+import { normalizeForSearch, normLevel, toXGLevels } from './library.js';
 import { parseMegaUrl } from './mega.js';
 import { createSearchEngine } from './search.js';
 import { damerauDistance, foldText } from './phonetics.js';
@@ -674,6 +674,13 @@ const LEVEL_WORDS = {
 const LX = { 1: 'bsc', 2: 'adv', 3: 'ext', 4: 'mas', 5: 'real' };
 export const PACK_KINDS = ['game', 'album', 'folder', 'pack'];
 
+// Converts an entry's { key: level } map to the XG scale in place.
+function xgLevelMap(levels) {
+  const keys = Object.keys(levels);
+  toXGLevels(keys.map((k) => levels[k])).forEach((v, i) => { levels[keys[i]] = v; });
+  return levels;
+}
+
 function makeEntry(f, source, order, { hasRelay = false } = {}) {
   const url = f.url ? String(f.url).trim() : '';
   const dl = url ? resolveDownloadUrl(url, f.filename || '', { hasRelay }) : { url: null, direct: false, host: null, reason: 'No download link listed' };
@@ -682,6 +689,7 @@ function makeEntry(f, source, order, { hasRelay = false } = {}) {
     const n = parseLevel(f.levels?.[k]);
     if (n != null) levels[k] = n;
   }
+  xgLevelMap(levels);
   const norm = Object.values(levels).map(normLevel);
   const key = dl.fileId ? 'gd:' + dl.fileId : url || `${f.title}|${f.artist || ''}`;
   const size = parseNumber(f.size);
@@ -1168,14 +1176,25 @@ function linkKey(url) {
   return r.fileId ? 'gd:' + r.fileId : String(url).trim().replace(/\/+$/, '');
 }
 
+// Two songs' catalog records ({ uid, url }) name different catalog charts: both
+// say where they came from, and neither the uid nor the link agrees.
+export function isOtherCatalogChart(a, b) {
+  if (!(a?.uid || a?.url) || !(b?.uid || b?.url)) return false;
+  if (a.uid && a.uid === b.uid) return false;
+  return !a.url || linkKey(a.url) !== linkKey(b.url);
+}
+
 // Index the library's songs for isEntryInstalled. Songs imported from the
-// catalog may carry catalog: { uid, url }; others match on title + artist.
+// catalog carry catalog: { uid, url } and match only on those; others (file
+// imports) match on title + artist. Two charters' charts of one song are
+// different downloads.
 export function buildInstalledMatcher(songs) {
   const m = { uids: new Set(), links: new Set(), pairs: new Set(), titles: new Set(), titlesNoArtist: new Set() };
   for (const s of songs || []) {
     const c = s.catalog || {};
     if (c.uid) m.uids.add(c.uid);
     for (const u of [c.url, c.downloadUrl]) { const k = linkKey(u); if (k) m.links.add(k); }
+    if (c.uid || c.url || c.downloadUrl) continue;
     const artist = songKey(s.artist);
     for (const t of [s.title, ...(s.dtxs || []).map((d) => d.title)]) {
       const k = songKey(t);
@@ -1556,7 +1575,7 @@ export function applyQualityIndex(entries, qualityIndex) {
         if (n != null) levels[k] = n;
       }
       if (Object.keys(levels).length) {
-        e.levels = levels;
+        e.levels = xgLevelMap(levels);
         e.level = Math.max(...Object.values(levels).map(normLevel));
       }
     }
@@ -1690,7 +1709,16 @@ function nameScore(want, got) {
 // match it (or one of artistAliases): an exact title by someone else is a cover. Karaoke / piano /
 // music-box / cover … versions are skipped unless the entry asks for them; live / acoustic /
 // remix ones rank after the studio original.
-function pickItunesResult(entry, results, { artistAliases = [] } = {}) {
+// extract(r) -> the value a usable result gives (default: its https previewUrl), or null to skip it.
+const itunesPreviewOf = (r) => (typeof r?.previewUrl === 'string' && /^https:\/\//i.test(r.previewUrl) ? r.previewUrl : null);
+
+// An iTunes result's album artwork, scaled up to 600x600 (the CDN serves any NNNxNNNbb size).
+const itunesArtworkOf = (r) => {
+  const src = [r?.artworkUrl100, r?.artworkUrl60].find((u) => typeof u === 'string' && /^https:\/\//i.test(u));
+  return src ? src.replace(/\d+x\d+bb/i, '600x600bb') : null;
+};
+
+function pickItunesResult(entry, results, { artistAliases = [], extract = itunesPreviewOf } = {}) {
   const artist = String(entry?.artist ?? '').trim();
   const hasArtist = artist && !isGenericArtist(artist);
   const entryText = variantText([entry?.title, entry?.artist, entry?.comment, entry?.album]);
@@ -1701,8 +1729,8 @@ function pickItunesResult(entry, results, { artistAliases = [] } = {}) {
     : [];
   let best = null, bestScore = -Infinity;
   for (const r of results || []) {
-    const pv = r?.previewUrl;
-    if (typeof pv !== 'string' || !/^https:\/\//i.test(pv)) continue;
+    const pv = extract(r);
+    if (!pv) continue;
     const t = nameScore(entry.title, r.trackName || '');
     if (!t) continue;
     let a = 0;
@@ -1746,7 +1774,23 @@ async function searchItunes(term, wants, fetchFn, signal, pickOpts = {}) {
 // with aliases (alternate titles: romaji, English, search-index aliases …), once more with the
 // first alias that differs from the title and artist; then, with artistAliases (other names of
 // the listed artist: "ZUTOMAYO" for ずっと真夜中でいいのに。), once with the first distinct one.
-export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = null, aliases = null, artistAliases = null } = {}) {
+export async function lookupItunesPreview(entry, opts = {}) {
+  return lookupItunes(entry, opts, itunesPreviewOf);
+}
+
+/** entry -> a 600x600 iTunes album cover URL, or null. Same safe matching as lookupItunesPreview
+ *  (the listed artist must match; no title-only guess for game originals), but never throws:
+ *  network / JSON errors and aborts all give null. */
+export async function lookupItunesArtwork(entry, opts = {}) {
+  if (opts?.signal?.aborted) return null;
+  try {
+    return await lookupItunes(entry, opts, itunesArtworkOf);
+  } catch {
+    return null;
+  }
+}
+
+async function lookupItunes(entry, { fetchFn = fetch, signal = null, aliases = null, artistAliases = null } = {}, extract = itunesPreviewOf) {
   const title = String(entry?.title || '').trim();
   if (!title) return null;
   const artist = String(entry?.artist || '').trim();
@@ -1754,7 +1798,7 @@ export async function lookupItunesPreview(entry, { fetchFn = fetch, signal = nul
   if (!hasArtist && isRhythmGameEntry(entry)) return null; // no title-only guess for game originals
   const base = { title, artist, comment: entry?.comment, album: entry?.album };
   const artAl = (Array.isArray(artistAliases) ? artistAliases : []).map((a) => String(a ?? '').trim()).filter(Boolean);
-  const pickOpts = { artistAliases: artAl };
+  const pickOpts = { artistAliases: artAl, extract };
   const cTitle = cleanItunesTitle(title), cArtist = artist ? cleanItunesArtist(artist) : '';
   const term = (a, t) => (a ? `${a} ${t}` : t);
   let pv = await searchItunes(term(cArtist, cTitle), [base], fetchFn, signal, pickOpts);

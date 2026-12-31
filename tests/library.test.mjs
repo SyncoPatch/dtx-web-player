@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   scanTree, parseBoxDef, writeBoxDef, parseSetDefSongs, normalizeForSearch, searchTerms,
-  matchTerms, songHaystack, boxPathOf, descendantIds, passesFilters, SORTS, makeResolver,
+  matchTerms, songHaystack, boxPathOf, descendantIds, passesFilters, SORTS, makeResolver, normLevel, toXGLevels,
 } from '../js/library.js';
 
 const readText = (b) => b.text();
@@ -148,4 +148,15 @@ test('encodeShiftJIS round-trips through the decoder', async () => {
   const bytes = encodeShiftJIS(text);
   assert.equal(new TextDecoder('shift_jis').decode(bytes), text);
   assert.equal(new TextDecoder('shift_jis').decode(encodeShiftJIS('😀')), '?');
+});
+
+test('normLevel: classic levels convert to the XG scale', () => {
+  assert.deepEqual([65, 66.3, 66.2, 98.7, 99.9, 10].map(normLevel), [6.5, 6.65, 6.6, 9.87, 9.99, 1]);
+  assert.deepEqual([8.75, 9.99, 5.5, null].map(normLevel), [8.75, 9.99, 5.5, null]);
+});
+
+test('toXGLevels: whole numbers below 10 are classic beside a classic sibling', () => {
+  assert.deepEqual(toXGLevels([8, 35, 8.5, null]), [0.8, 3.5, 8.5, null]);
+  assert.deepEqual(toXGLevels([8, 9.1]), [8, 9.1]);
+  assert.deepEqual(toXGLevels(toXGLevels([8, 35, 99.9])), [0.8, 3.5, 9.99]);
 });
