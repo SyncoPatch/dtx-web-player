@@ -1521,8 +1521,12 @@ export function applySearchIndex(entries, searchIndex) {
 
 // Attach precomputed chart quality (catalog/quality.json, AUDIO_CONTRACT §9) and backfill
 // .dtx-harvested artist / genre / BPM / levels / noAudio. Keys are community.json uids,
-// with or without the 'community:' source prefix. Never overwrites a value the source listed.
+// with or without the 'community:' source prefix. Never overwrites a value the source listed, but
+// the chart's own #ARTIST replaces one the search index guessed (artistInferred).
 const QUALITY_MODES = { fm: 'full-mix', sm: 'stem', no: 'static' };
+
+// A harvested header value, or '' when it was decoded with the wrong charset (U+FFFD).
+const readable = (v) => { const s = String(v ?? '').trim(); return s.includes('\ufffd') ? '' : s; };
 
 export function applyQualityIndex(entries, qualityIndex) {
   const ratings = qualityIndex?.ratings || {};
@@ -1545,8 +1549,9 @@ export function applyQualityIndex(entries, qualityIndex) {
     }
     const m = uidKeyed(meta, e);
     if (!m) continue;
-    if (!e.artist && m.ar) { e.artist = String(m.ar).trim(); e.artistInferred = true; }
-    if (!e.genre && m.gn) { e.genre = String(m.gn).trim(); e.genreInferred = true; }
+    const ar = readable(m.ar), gn = readable(m.gn);
+    if (ar && (!e.artist || e.artistInferred)) { e.artist = ar; e.artistInferred = true; }
+    if (gn && !e.genre) { e.genre = gn; e.genreInferred = true; }
     const bpm = Number(m.bpm);
     if (e.bpm == null && Number.isFinite(bpm) && bpm > 0) e.bpm = bpm;
     if (m.lv && typeof m.lv === 'object' && (!e.levels || !Object.keys(e.levels).length)) {

@@ -58,6 +58,11 @@ def _with_pack(s, pack, pack_kind):
     return s
 
 
+def _names(s, **rules):
+    """How a source names its files (see source_title_artist): namePrefix, filenameOrder, artistFirst."""
+    return {**s, **rules}
+
+
 def _drive(id_, folder, charter, genre='', name=None, pack=None, packKind=None):  # noqa: N803 — source key name
     return _with_pack({'id': id_, 'name': name or charter, 'type': 'gdrive-folder', 'folderId': folder,
                        'charter': charter, 'genre': genre}, pack, packKind)
@@ -114,14 +119,22 @@ SOURCES = [
            pack='GITADORA GALAXY WAVE', packKind='game'),
     _drive('approved-gwd', '1wmJtoNqpuBl1JqHG47CIP0rEOy_jjz3e', 'APPROVED', 'GITADORA GALAXY WAVE DELTA', 'APPROVED — GITADORA GALAXY WAVE DELTA',
            pack='GITADORA GALAXY WAVE DELTA', packKind='game'),
-    _drive('raelin30', '1ZX6LMH-Irih6EGRyATWgtBaB6o0BodiE', 'Raelin30'),
+    # "005 - SHIORI - ClariS.zip"
+    _names(_drive('raelin30', '1ZX6LMH-Irih6EGRyATWgtBaB6o0BodiE', 'Raelin30'),
+           namePrefix=r'\d{3} - ', filenameOrder='title-artist'),
     _drive('ishiinu', '12GGDSc3P5188RbP-nU12mMHYwbiSHP6B', 'いしいぬ'),
-    _drive('hskuraki', '1NQ5gpRsQnku1_MbbxbM-W363q7l6gZHj', 'hskuraki'),
+    # "015 Good Morning - Minami.zip"; "014 Fix patch.zip" keeps its number (it says which song it patches)
+    _names(_drive('hskuraki', '1NQ5gpRsQnku1_MbbxbM-W363q7l6gZHj', 'hskuraki'),
+           namePrefix=r'\d{3} (?!Fix patch)', filenameOrder='title-artist'),
     _drive('bon', '144sLarEa6uOqnByjOJtq_Pm2D811D-aL', 'ぼん'),
     _drive('octopuscalvin', '13hn5x50EYxp2D_CebNWv-ZhAaWCtJ2gn', 'octopuscalvin'),
     _drive('subpardtx-drive', '12Shewp6QoQ4Yt0NPvq7h6gmV_M3PTwCq', 'subparDTX', name='OKTO (subparDTX) Drive'),
     _drive('favor-drive', '1VTun8b0nmw4Fv3DegWZvv788x5oV_Ol8', 'Favor', name='Favor Drive'),
-    _drive('nero', '1gSsPRJm2R4AT6GiuaMntlld96gimndTA', 'nero'),
+    # Mostly "Title - Artist.zip", but these artists are written first.
+    _names(_drive('nero', '1gSsPRJm2R4AT6GiuaMntlld96gimndTA', 'nero'), filenameOrder='title-artist',
+           artistFirst=('Architects', 'Galneryus', 'Intervals', 'Invent Animate', 'Josh De La Victoria & Stan Bicknell',
+                        'Monuments', 'Official髭男dism', 'Periphery', 'Sleep Token', 'The Ancient Mental',
+                        'The Contortionist')),
     _drive('sumbuddy', '1zjQd-q5sctZv_-7-X0LFZ0LvxoIAF0og', 'Sumbuddy'),
     _drive('sumbuddy-somewhere', '1A9AZ5QzjC3f3E8FGn04EJijH83MIremE', 'Sumbuddy', 'Origami Angel - Somewhere City', 'Sumbuddy — Somewhere City',
            pack='Origami Angel - Somewhere City', packKind='album'),
@@ -130,7 +143,9 @@ SOURCES = [
     _drive('yal', '1CDcahUcOLjGB69Cnz7yf3oiuVQImHtd_', 'yal'),
     _drive('ryokucha', '1slDn9ThvEJfNpnFCAHkZYyu4U3S-jqDu', '緑茶シンドローム'),
     _drive('itsxosm', '1jkxxWprEr0hwMPsSJ04rVSTV63hDBFkw', 'itsxosm', 'Rock Band / C3'),
-    _drive('theawkwardtofu', '1etGXzcNoS_IohjMlep9I59fvPnR4x3ve', 'TheAwkwardTofu'),
+    # "[Tofu018]Shishamo - Ashita wanai.rar"
+    _names(_drive('theawkwardtofu', '1etGXzcNoS_IohjMlep9I59fvPnR4x3ve', 'TheAwkwardTofu'),
+           namePrefix=r'\[(?:UnPub)?Tofu\d+\]'),
     _drive('dsct', '11GhiD-lzDWRYE3Okya4EgcgnEZBzv0jy', 'DSCT'),
     _drive('johnsmith', '1e7v_6y3unMYXa3kUVHVUow_BxFj4jBgO', 'John Smith'),
     _drive('kenny01', '1Ju1zFSZ_mlreSJ3Dv7uFy1Kqg5yyIwyw', 'kenny01'),
@@ -164,7 +179,9 @@ SOURCES = [
               name='keiiitttt (Letmewinpls / OneDrive)', songFolders=True),
 
     _mega('mega-chronon', 'https://mega.nz/folder/ntkynI4T#lQqyYxVFap5bs1itkNgvZg', 'chronon'),
-    _mega('mega-fung', 'https://mega.co.nz/#F!5x4BiDgQ!EfjomwvurQZMVau2K3OxYg', 'Fung'),
+    # "【Fung】五月天 - 入陣曲.rar"; the other two tags mean "not made by me" and "chart converted to XG"
+    _names(_mega('mega-fung', 'https://mega.co.nz/#F!5x4BiDgQ!EfjomwvurQZMVau2K3OxYg', 'Fung'),
+           namePrefix=r'【Fung】|【譜面XG化】|\(非本人製作\)'),
     _mega('mega-maoke', 'https://mega.nz/folder/NZtjERxB#x4RlJvddFMh7_do-aB_zjw', 'Maoke Jackson'),
     _mega('mega-bluu', 'https://mega.nz/folder/P7RAHBpQ#OLjYz4qOXA9mMWiFPJk9KA', 'bluu'),
     _mega('mega-superpeephole', 'https://mega.nz/folder/s7E1RQ6Z#cGYF37SB5FR4XWLsaPdbzA', 'superpeephole',
@@ -1033,15 +1050,32 @@ TA_STRICT_RE = re.compile(r'^(.+?)\s+/\s+(.+)$')
 TA_LOOSE_RE = re.compile(r'^(.+?)(?:\s+[/／]\s*|\s*[/／]\s+|\s*／\s*)(.+)$')
 
 
-def split_title_artist(s, loose=True):
-    """'Title / Artist' -> (title, artist), or None (links, BPM / level lines)."""
+def join_slash_lines(lines):
+    """Rejoin a "Title / Artist" that the post's HTML breaks at the slash: ['Title', '/ Artist'] or
+    ['Title /', 'Artist'] -> ['Title / Artist']."""
+    out = []
+    for ln in lines:
+        if out and 'http' not in out[-1] and (ln[0] in '/／' or out[-1][-1] in '/／'):
+            out[-1] += ' ' + ln
+        else:
+            out.append(ln)
+    return out
+
+
+def split_title_artist(s, loose=True, title=''):
+    """'Title / Artist' -> (title, artist), or None (links, BPM / level lines).
+
+    A side without letters looks like a level list, unless the left side is the known `title`:
+    'COMMANDO / 96', '101 / 三月のパンタシア'."""
     if not s or 'http' in s or BPM_RE.search(s) or len(s) >= 200:
         return None
     m = (TA_LOOSE_RE if loose else TA_STRICT_RE).match(s.strip())
     if not m:
         return None
     t, a = m.group(1).strip(), m.group(2).strip()
-    if not t or not a or not re.search(r'[^\d\s./\-]', t) or not re.search(r'[^\d\s./\-]', a):
+    if not t or not a:
+        return None
+    if not (title and norm_text(t) == norm_text(title)) and not all(re.search(r'[^\d\s./\-]', x) for x in (t, a)):
         return None
     return t, a
 
@@ -1113,8 +1147,8 @@ def parse_blog_post(entry, source):
         if pair:
             title, artist = pair
         else:
-            for ln in lines[:8]:
-                pair = split_title_artist(ln)
+            for ln in join_slash_lines(lines[:8]):
+                pair = split_title_artist(ln, title=title)
                 if pair:
                     title, artist = pair
                     break
@@ -1203,8 +1237,26 @@ def title_from_filename(name, order='artist-title'):
     return base, ''
 
 
+def source_title_artist(name, source):
+    """title_from_filename with the source's own naming rules:
+
+    namePrefix     regex of a leading tag or release number to drop ("【Fung】", "005 - ")
+    filenameOrder  'artist-title' (default) or 'title-artist'
+    artistFirst    artists a 'title-artist' source writes first anyway"""
+    if source.get('namePrefix'):
+        name = re.sub(rf"^(?:{source['namePrefix']})\s*", '', name)
+    order = source.get('filenameOrder', 'artist-title')
+    title, artist = title_from_filename(name, order)
+    if order == 'title-artist' and artist:
+        if title in source.get('artistFirst', ()):
+            return artist, title
+        if re.search(r'\bver(?:sion)?\.?$', artist, re.I):  # "The SAFARI - NEETs Ver": no artist
+            return f'{title} - {artist}', ''
+    return title, artist
+
+
 def drive_file_song(f, path, source):
-    title, artist = title_from_filename(f['name'], source.get('filenameOrder', 'artist-title'))
+    title, artist = source_title_artist(f['name'], source)
     return {
         'id': f['id'],
         'title': title,
@@ -1234,7 +1286,7 @@ def parse_drive_folder_title(text):
 
 def drive_song_folder(fid, name, parent_path, source):
     """A folder of loose chart + audio files (no archive) -> one song."""
-    title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+    title, artist = source_title_artist(name, source)
     return {
         'id': fid,
         'title': title,
@@ -1462,7 +1514,7 @@ def clean_od_genre(name):
 
 def onedrive_file_song(item, path, source, url):
     name = item.get('name') or ''
-    title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+    title, artist = source_title_artist(name, source)
     m = ARCHIVE_EXT_RE.search(name)
     return {
         'id': item.get('id'),
@@ -1499,7 +1551,7 @@ def walk_onedrive(root, sid, source, list_children, max_depth=DRIVE_MAX_DEPTH, d
                 if ARCHIVE_EXT_RE.search(c.get('name') or ''):
                     out.append(onedrive_file_song(c, [], source, onedrive_child_url(cdrive, c['id'], sid)))
             elif (c.get('folder') or {}).get('childCount', 1) > 0 and c.get('name'):
-                title, artist = title_from_filename(c['name'], source.get('filenameOrder', 'artist-title'))
+                title, artist = source_title_artist(c['name'], source)
                 out.append({
                     'id': c['id'],
                     'title': title,
@@ -1779,7 +1831,7 @@ def parse_mega_folder_nodes(nodes, folder_id, folder_key_b64, source):
         if h not in song_dirs or inside_song_dir(n):
             continue  # a sub-folder of a song folder downloads with it
         parent_path = path_of(n)
-        title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+        title, artist = source_title_artist(name, source)
         out.append({
             'id': h,
             'title': title,
@@ -1798,7 +1850,7 @@ def parse_mega_folder_nodes(nodes, folder_id, folder_key_b64, source):
         if n.get('t') != 0 or not name or not ARCHIVE_EXT_RE.search(name):
             continue
         path = path_of(n)
-        title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+        title, artist = source_title_artist(name, source)
         out.append({
             'id': h,
             'title': title,
@@ -1964,7 +2016,7 @@ def walk_mediafire(source, get_json, max_depth=MF_MAX_DEPTH, max_requests=MF_MAX
             name = str(f.get('filename') or '')
             if not f.get('quickkey') or not ARCHIVE_EXT_RE.search(name):
                 continue
-            title, artist = title_from_filename(name, source.get('filenameOrder', 'artist-title'))
+            title, artist = source_title_artist(name, source)
             size = str(f.get('size') or '')
             out.append({
                 'id': f['quickkey'],

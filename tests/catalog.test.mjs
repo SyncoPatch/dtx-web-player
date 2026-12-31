@@ -1776,6 +1776,16 @@ test('applyQualityIndex backfills .dtx metadata without overwriting source value
   assert.equal(keep.noAudio, true); // na: true flags a chart-only package
 });
 
+test("applyQualityIndex: the chart's own #ARTIST replaces a guessed one, never a listed one", () => {
+  const guessed = pe('g1'), listed = pe('g2', { artist: 'Ave Mujica' }), garbled = pe('g3'), empty = pe('g4');
+  const entries = [guessed, listed, garbled, empty];
+  applySearchIndex(entries, { songs: { g1: { ar: 'U2' }, g2: { ar: 'U2' }, g3: { ar: 'U2' } } });
+  const meta = { g1: { ar: 'Ave Mujica' }, g2: { ar: 'Someone' }, g3: { ar: '\ufffd\u070c' }, g4: { ar: '\ufffd' } };
+  applyQualityIndex(entries, { ratings: {}, meta });
+  assert.deepEqual(entries.map((e) => e.artist), ['Ave Mujica', 'Ave Mujica', 'U2', '']);
+  assert.deepEqual(entries.map((e) => e.artistInferred), [true, undefined, true, undefined]);
+});
+
 test('filterCatalog: rating sort ranks stem first (desc), full-mix first (asc), unrated last; minRating filter', () => {
   const entries = [
     pe('fm1', { title: 'A' }),
