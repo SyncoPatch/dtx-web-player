@@ -142,7 +142,7 @@ repeat), or click the value and type any number in range.
 
 - **Scroll** (0.25x–10x, 0.25 steps) — visual note-scroll speed.
 - **Count-in** (song options: Off / 1 / 2 / 4 bars) — clicks
-  that count you in at the bar where you come in. **Enter at bar** is Auto
+  that count you in at the bar where you come in. **Enter at** is Auto
   (the first measure with drum notes) or a measure number as the lanes show
   it (**Playhead** picks the one under the playhead). The clicks play over
   the bars before it while the music runs, one per quarter note in each
@@ -152,9 +152,9 @@ repeat), or click the value and type any number in range.
   count-in, silent bars make up the difference; when you start at or after
   that bar (Play, Restart, each pass of a practice loop), the full count-in
   is played as silent bars before the start point instead; the notes scroll
-  in and earlier ones are dimmed. **Count in on** picks when: **Start**
+  in and earlier ones are dimmed. The boxes beside it pick when: **Start**
   (from the top and Restart, and the clicks over the intro), **After pause**
-  (Play from anywhere else), **Loop passes** (each pass, and with a loop on,
+  (Play from anywhere else), **Loop** (each pass, and with a loop on,
   Play after a pause goes back to the loop start and counts in; Restart
   still goes to the top). Seeking while playing and
   speed changes don't count in; a change made while playing applies from

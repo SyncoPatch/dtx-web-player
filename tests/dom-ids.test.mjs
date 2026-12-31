@@ -150,6 +150,9 @@ test('song-specific options live in the song options, not in the app-wide Settin
   for (const id of ['sync-opts', 'feet-opts']) assert.ok(!ID_SET.has(id), `no #${id} in Settings`);
   const body = (name) => MAIN.match(new RegExp(`^(?:async )?function ${name}\\(.*?^}`, 'ms'))[0];
   assert.doesNotMatch(body('buildPlaybackSection'), /offsetChart|CountIn/);
+  // Count-in and offset are steppers like Scroll / Speed; everything else is in one dropdown.
+  assert.match(body('buildSongOptions'), /makeStepper\('countIn', t\)[\s\S]*makeStepper\('offsetChart', t\)/);
+  assert.equal((MAIN.match(/className = 'song-opts-sec'/g) || []).length, 1);
   // Leaving the stage forgets the open chart, so nothing can edit it from the library.
   assert.match(body('stopStage'), /current = null;\s+currentChartKey = null;/);
   // Saves name their song instead of writing to whichever chart was open last.

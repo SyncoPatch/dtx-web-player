@@ -255,7 +255,50 @@
   #song-opts-name { overflow-wrap: anywhere; }
   .song-opts .opts-list { display: flex; flex-direction: column; }
   .song-opts .display-row > :last-child { margin-left: auto; } /* rows labelled by bare text too */
-  .song-opts .countin-entry input { width: 128px; } /* "Auto (001)" */
+  /* Count-in and Offset side by side, like the stage bar's Scroll / Speed (.speed-ctl). */
+  .song-opts { container-type: inline-size; }
+  .song-opts-ctls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2) var(--sp-4);
+    padding: var(--sp-2) var(--sp-3);
+  }
+  .song-opts-ctls[hidden] { display: none; }
+  .song-opts-ctls.countin-more { padding-top: 0; }
+  .song-opts-ctls .speed-ctl { gap: var(--sp-2); }
+  .song-opts-ctls .ctl-label { white-space: nowrap; }
+  .song-opts .countin-entry input {
+    width: 112px; /* "Auto (001)" */
+    min-height: 0;
+    height: calc(var(--control-h-sm) + 4px); /* as tall as a stepper */
+    padding: 0 var(--sp-2);
+    font-size: var(--fs-sm);
+  }
+  .song-opts .countin-when { justify-content: flex-start; }
+  /* Narrow: still side by side, with the labels on top. */
+  @container (max-width: 400px) {
+    .song-opts-ctls:not(.countin-more) { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); }
+    .song-opts-ctls:not(.countin-more) .speed-ctl { flex-direction: column; align-items: stretch; gap: var(--sp-1); }
+    .song-opts-ctls:not(.countin-more) .stepper { display: flex; }
+    .song-opts-ctls:not(.countin-more) .stepper-val { flex: 1; width: 0; }
+  }
+  @media (pointer: coarse) {
+    .song-opts-ctls .stepper button { width: 44px; height: 44px; }
+    .song-opts-ctls .stepper .stepper-val { height: 44px; }
+    .song-opts .countin-entry input { height: 44px; font-size: 16px; }
+    .song-opts .countin-when label { min-height: 44px; }
+  }
+  @media (pointer: coarse) {
+    /* The same for touch-sized buttons, which run out of room sooner. */
+    @container (max-width: 520px) {
+      .song-opts-ctls:not(.countin-more) { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); }
+      .song-opts-ctls:not(.countin-more) .speed-ctl { flex-direction: column; align-items: stretch; gap: var(--sp-1); }
+      .song-opts-ctls:not(.countin-more) .stepper { display: flex; }
+      .song-opts-ctls:not(.countin-more) .stepper-val { flex: 1; width: 0; }
+    }
+  }
   .song-opts-sec { border-top: 1px solid var(--border); }
   .song-opts-sec > summary {
     display: flex;
@@ -282,7 +325,6 @@
     white-space: nowrap;
   }
   .song-opts-sec > .opts-list { border-top: 1px solid var(--border); }
-  .song-opts-chart { color: var(--text-3); font-size: var(--fs-xs); }
 
   /* Lane order & grouping */
   #lane-order {
