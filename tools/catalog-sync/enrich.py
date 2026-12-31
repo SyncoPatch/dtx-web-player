@@ -427,12 +427,16 @@ def apply_wiki_artists(songs, artists):
     """Fill missing artists of official game-pack songs. artists: bemaniwiki.SongArtists.
 
     -> (songs, { uid: {'ar'} }), copied like apply_quality_meta."""
+    packs = defaultdict(list)
+    for s in songs:
+        if _s(s.get('packKind')) == 'game' and bemaniwiki.OFFICIAL_PACK_RE.search(_s(s.get('pack'))):
+            packs[_s(s['pack'])].append(_s(s.get('title')))
+    found = {pack: artists.fill(pack, titles) for pack, titles in packs.items()}
     out, recs = [], {}
     for s in songs:
-        pack, uid = _s(s.get('pack')), _s(s.get('uid') or s.get('id'))
-        if (uid and not _s(s.get('artist')) and _s(s.get('packKind')) == 'game'
-                and bemaniwiki.OFFICIAL_PACK_RE.search(pack)):
-            ar = artists.lookup(_s(s.get('title')), pack)
+        uid = _s(s.get('uid') or s.get('id'))
+        if uid and not _s(s.get('artist')) and _s(s.get('packKind')) == 'game':
+            ar = found.get(_s(s.get('pack')), {}).get(_s(s.get('title')))
             if ar:
                 s = {**s, 'artist': ar}
                 recs[uid] = {'ar': ar}

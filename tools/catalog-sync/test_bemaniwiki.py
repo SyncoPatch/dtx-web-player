@@ -23,29 +23,46 @@ V4 = """<table><tr><td rowspan="2" colspan="2">曲名</td><td rowspan="2">アー
 <tr><td></td><td>Two Parts II</td><td>230</td><td>1</td><td>2</td></tr></table>"""
 EX = """<table><tr><th>分類</th><th>曲名</th><th>アーティスト</th><th>BPM</th></tr>
 <tr><td>版</td><td>ヨルニカケル</td><td>(YOASOBI)</td><td>130</td></tr>
+<tr><td colspan="4">GuitarFreaks &amp; DrumMania V4 Яock×Rock</td></tr>
 <tr><td></td><td>一網打尽</td><td>96</td><td>145</td></tr></table>"""
 PAGES = {wiki.INDEX_URL: INDEX, wiki.BASE + '?V4/new': V4, wiki.BASE + '?EX/old': EX}
 
 
 def artists(*rows):
-    return wiki.SongArtists(rows, enrich.key_of, lambda s: enrich.kana_to_romaji(s) if enrich.RE_KANA.search(s) else None,
+    """rows: (title, artist, releases, listings=1)"""
+    return wiki.SongArtists([(*r, 1)[:4] for r in rows], enrich.key_of, lambda s: enrich.kana_to_romaji(s) if enrich.RE_KANA.search(s) else None,
                             enrich._edit_close)
 
 
 class TestReading(unittest.TestCase):
     def test_only_the_song_lists_of_these_games(self):
-        self.assertEqual(wiki.list_pages(INDEX), [('GuitarFreaksV4&DrumManiaV4', wiki.BASE + '?V4/new'),
-                                                  ('GITADORA EXCHAIN', wiki.BASE + '?EX/old')])
+        self.assertEqual(wiki.list_pages(INDEX), [('GuitarFreaksV4&DrumManiaV4/新曲リスト', wiki.BASE + '?V4/new'),
+                                                  ('GITADORA EXCHAIN/旧曲リスト', wiki.BASE + '?EX/old')])
 
-    def test_tables_with_spans(self):
-        self.assertEqual(wiki.parse_song_lists(V4), [('Vertigo', 'Sis Bond Chit'), ('SEPTEMBER', 'Earth,Wind & Fire'),
-                                                     ('Two Parts', 'Same Band'), ('Two Parts II', 'Same Band')])
-        self.assertEqual(wiki.parse_song_lists(EX), [('ヨルニカケル', 'YOASOBI'), ('一網打尽', '96')])
+    def test_release_key(self):
+        for key, names in {'v4': ('DrumMania V4', 'GuitarFreaksV4＆DrumManiaV4', 'GuitarFreaks & DrumMania V4 Яock×Rock', 'GFV4&DMV4'),
+                           'v': ('DrumMania V', 'GuitarFreaks & DrumMania V', 'GFV&DMV'),
+                           'xg3': ('DrumMania XG3', 'GuitarFreaksXG3＆DrumManiaXG3'),
+                           'dm10': ('drummania 10thMIX', 'GUITARFREAKS 11thMIX & drummania 10thMIX', 'GF11th&dm10th'),
+                           'dm1': ('drummania', 'GF2nd&dm1st'), 'gf1': ('GUITARFREAKS 1st', 'GF1st'),
+                           'eemall': ("ee' MALL 2nd avenue", "ee'MALL 2nd avenue"), 'gitadora': ('GITADORA',),
+                           'triboostreevolve': ('GITADORA Tri-Boost Re:EVOLVE', 'GITADORA Tri-Boost Re：EVOLVE'),
+                           '': ('GITADORA(アプリ)', 'CS GuitarFreaksV3＆DrumManiaV3', '隠し曲', 'GFDM Classic')}.items():
+            for name in names:
+                self.assertEqual(wiki.release_key(name), key, name)
+
+    def test_tables_with_spans_and_releases(self):
+        self.assertEqual(wiki.parse_song_lists(V4, 'GuitarFreaksV4&DrumManiaV4/新曲リスト'),
+                         [('Vertigo', 'Sis Bond Chit', 'v4'), ('SEPTEMBER', 'Earth,Wind & Fire', 'v4'),
+                          ('Two Parts', 'Same Band', 'v4'), ('Two Parts II', 'Same Band', 'v4')])
+        # a list of older songs: the section row above a song names its release
+        self.assertEqual(wiki.parse_song_lists(EX, 'GITADORA EXCHAIN/旧曲リスト'),
+                         [('ヨルニカケル', 'YOASOBI', ''), ('一網打尽', '96', 'v4')])
 
     def test_fetch_rows(self):
         waits = []
         rows = wiki.fetch_rows(lambda url, t: PAGES[url], waits.append, lambda m: None)
-        self.assertIn(['Vertigo', 'Sis Bond Chit', ['GuitarFreaksV4&DrumManiaV4']], rows)
+        self.assertIn(['Vertigo', 'Sis Bond Chit', ['v4'], 1], rows)
         self.assertEqual(waits, [wiki.DELAY] * 2)
 
     def test_an_unreadable_wiki_gives_nothing(self):
@@ -56,25 +73,46 @@ class TestReading(unittest.TestCase):
         self.assertIsNone(wiki.fetch_rows(blocked, lambda s: None, lambda m: None))
 
 
-class TestLookup(unittest.TestCase):
-    def test_the_packs_own_game_decides(self):
-        a = artists(['Escape', 'Chelsy', ['GITADORA Tri-Boost']], ['Escape', 'Hemenway', ['GuitarFreaksXG3&DrumManiaXG3']])
-        self.assertEqual(a.lookup('escape', 'GITADORA Tri-Boost'), 'Chelsy')
-        self.assertEqual(a.lookup('ESCAPE', 'DrumMania XG3'), 'Hemenway')
-        self.assertIsNone(a.lookup('Escape', 'GITADORA'))       # two songs, neither from this game
+class TestMatching(unittest.TestCase):
+    def one(self, a, title, pack):
+        return a.fill(pack, [title]).get(title)
 
-    def test_spelling_variants_are_one_artist(self):
-        a = artists(['Infinite', 'PARALLEL FLOATERS', ['A', 'B']], ['Infinite', 'PARARREL FLOATERS', ['C']])
-        self.assertEqual(a.lookup('Infinite', 'drummania 7thMIX'), 'PARALLEL FLOATERS')
-        a = artists(['X-ray', 'BEMANI Sound Team "あさき"', ['A']], ['X-ray', 'BEMANI Sound Team "96"', ['B']])
-        self.assertIsNone(a.lookup('X-ray', 'GITADORA'))
+    def test_the_packs_own_release_decides(self):
+        a = artists(['Escape', 'Chelsy', ['triboost']], ['Escape', 'Hemenway', ['xg3']])
+        self.assertEqual(self.one(a, 'escape', 'GITADORA Tri-Boost'), 'Chelsy')
+        self.assertEqual(self.one(a, 'ESCAPE', 'DrumMania XG3'), 'Hemenway')
+        self.assertIsNone(self.one(a, 'Escape', 'GITADORA'))        # two songs, neither from this release
+
+    def test_spellings_of_one_artist(self):
+        a = artists(['Infinite', 'PARALLEL FLOATERS', ['dm7'], 3], ['Infinite', 'PARARREL FLOATERS', ['dm7']])
+        self.assertEqual(self.one(a, 'Infinite', 'drummania 7thMIX'), 'PARALLEL FLOATERS')
+        a = artists(['Kotoba', 'SPITZ', ['v4'], 1], ['Kotoba', 'スピッツ', ['v4'], 16])
+        self.assertEqual(self.one(a, 'Kotoba', 'DrumMania V4'), 'スピッツ')
+        self.assertIsNone(self.one(a, 'Kotoba', 'DrumMania V5'))
+        a = artists(['Kotoba', 'School', ['v4'], 5], ['Kotoba', 'good-cool', ['v4'], 9])
+        self.assertIsNone(self.one(a, 'Kotoba', 'DrumMania V4'))     # no clear favourite
+        a = artists(['X-ray', 'BEMANI Sound Team "あさき"', ['v']], ['X-ray', 'BEMANI Sound Team "96"', ['v2']])
+        self.assertIsNone(self.one(a, 'X-ray', 'GITADORA'))
 
     def test_romanized_and_edition_titles(self):
-        a = artists(['ヨルニカケル', 'YOASOBI', ['G']], ['ANEMONE (GITADORA EDITION)', 'Yvya', ['G']], ['うそ', 'SID', ['G']])
-        self.assertEqual(a.lookup('Yoru ni Kakeru', 'GITADORA'), 'YOASOBI')
-        self.assertEqual(a.lookup('ANEMONE GITADORA EDITION-', 'GITADORA'), 'Yvya')
-        self.assertIsNone(a.lookup('Uso', 'GITADORA'))          # too short to trust a reading
-        self.assertIsNone(a.lookup('Something else', 'GITADORA'))
+        a = artists(['ヨルニカケル', 'YOASOBI', ['v']], ['ANEMONE (GITADORA EDITION)', 'Yvya', ['v']], ['うそ', 'SID', ['v']])
+        self.assertEqual(self.one(a, 'Yoru ni Kakeru', 'GITADORA'), 'YOASOBI')
+        self.assertEqual(self.one(a, 'ANEMONE GITADORA EDITION-', 'GITADORA'), 'Yvya')
+        self.assertEqual(self.one(a, 'Uso', 'DrumMania V'), 'SID')
+        self.assertIsNone(self.one(a, 'Uso', 'GITADORA'))           # too short to trust outside its release
+        self.assertIsNone(self.one(a, 'Something else', 'DrumMania V'))
+
+    def test_near_spelling_only_within_the_release(self):
+        a = artists(['ミケネコロックンロール', 'A', ['gitadora']], ['アオイツキ', 'B', ['gitadora']])
+        self.assertEqual(self.one(a, "Mikeneko Rock n roll", 'GITADORA'), 'A')
+        self.assertIsNone(self.one(a, "Mikeneko Rock n roll", 'GITADORA Matixx'))
+
+    def test_near_spelling_needs_one_clear_winner(self):
+        a = artists(['Moonlight Dance 1', 'A', ['v']], ['Moonlight Dance 2', 'B', ['v']])
+        self.assertIsNone(self.one(a, 'Moonlight Dancer', 'DrumMania V'))
+        # the pack's exact match is taken first, which leaves one
+        self.assertEqual(a.fill('DrumMania V', ['Moonlight Dancer', 'Moonlight Dance 1']),
+                         {'Moonlight Dance 1': 'A', 'Moonlight Dancer': 'B'})
 
 
 class TestEnrich(unittest.TestCase):
@@ -100,7 +138,7 @@ class TestEnrich(unittest.TestCase):
     def test_cache(self):
         def fail(url, t):
             raise AssertionError('no request expected')
-        fresh = {'bemaniwiki': {'v': wiki.VERSION, 'ts': NOW - 86400, 'rows': [['Vertigo', 'Cached', ['V4']]]}}
+        fresh = {'bemaniwiki': {'v': wiki.VERSION, 'ts': NOW - 86400, 'rows': [['Vertigo', 'Cached', ['v4'], 1]]}}
         self.assertEqual(self.run_it(fresh, fail)[1]['od:1']['ar'], 'Cached')
         old = {'bemaniwiki': {**fresh['bemaniwiki'], 'ts': NOW - wiki.REFRESH_S}}
         self.assertEqual(self.run_it(old, fail, refresh=False)[1]['od:1']['ar'], 'Cached')

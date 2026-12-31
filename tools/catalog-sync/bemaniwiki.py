@@ -4,7 +4,10 @@ APPROVED's official packs name their files by title only. https://bemaniwiki.com
 artist for every version, so enrich.py --bemaniwiki reads those tables (about 55 pages, one per
 second, at most once per REFRESH_S) into enrich-cache.json and looks the missing artists up there.
 
-    rows: [[title, artist, [game, ...]], ...]      e.g. ["Vertigo", "Sis Bond Chit", ["GuitarFreaksV4&DrumManiaV4"]]
+    rows: [[title, artist, [release, ...], listings], ...]      e.g. ["Vertigo", "Sis Bond Chit", ["v4"], 12]
+
+The lists of older songs are divided by the release a song first appeared in, like APPROVED's packs,
+so a pack's titles are matched against that release's own songs first.
 
 Standard library only."""
 from __future__ import annotations
@@ -16,6 +19,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from difflib import SequenceMatcher
 
 BASE = 'https://bemaniwiki.com/'
 INDEX_URL = BASE + 'index.php?cmd=list'
@@ -26,9 +30,31 @@ MAX_FAILS = 3           # consecutive errors before giving up for this run
 MIN_PAGES = 0.8         # share of the lists that must load before they replace the cached ones
 VERSION = 1
 
-LIST_PAGE_RE = re.compile(r'^((?:CS )?(?:GITADORA|GuitarFreaks).*?)/(?:新曲|旧曲|削除曲|収録曲)リスト$', re.I)
+LIST_PAGE_RE = re.compile(r'^((?:CS )?(?:GITADORA|GuitarFreaks).*?/(?:新曲|旧曲|削除曲|収録曲)リスト)$', re.I)
 # Packs of official charts; other games' packs (beatmania IIDX, …) are not in these lists.
 OFFICIAL_PACK_RE = re.compile(r"gitadora|drum\s*mania|guitar\s*freaks|gf\s*/?\s*dm|ee' ?mall", re.I)
+
+
+_GITADORA = ('overdrive', 'triboostreevolve', 'triboost', 'matixx', 'exchain', 'nexage', 'highvoltage', 'fuzzup',
+             'galaxywavedelta', 'galaxywave')
+
+
+def release_key(name):
+    """One id for a release however it is written: "DrumMania V4", "GuitarFreaksV4＆DrumManiaV4", "GFV4&DMV4"
+    -> 'v4'; "drummania 5thMIX", "GF6th&dm5th" -> 'dm5'; "GITADORA Tri-Boost" -> 'triboost'. '' when it is none."""
+    n = unicodedata.normalize('NFKC', name).lower()
+    if 'アプリ' in n or n.startswith('cs '):
+        return ''
+    n = re.sub(r'[^a-z0-9]', '', n)
+    if n.startswith('eemall'):
+        return 'eemall'
+    if n.startswith('gitadora'):
+        rest = n[len('gitadora'):]
+        return 'gitadora' if not rest else rest if rest in _GITADORA else ''
+    m = re.match(r'(?:(?:gf|guitarfreaks).*?)?(?:dm|drummania)(?:(v|xg)(\d?)|(\d+)(?:st|nd|rd|th)|$)', n)
+    if m:
+        return m.group(1) + m.group(2) if m.group(1) else f"dm{m.group(3) or 1}"
+    return 'gf1' if re.match(r'(?:gf|guitarfreaks)1st', n) else ''
 
 
 def http_text(url, timeout=30):
@@ -46,7 +72,7 @@ def _text(h):
 
 
 def list_pages(index_html):
-    """The wiki's page index -> [(game, url)] of every GITADORA / GuitarFreaks & DrumMania song list."""
+    """The wiki's page index -> [(page name, url)] of every GITADORA / GuitarFreaks & DrumMania song list."""
     out = {}
     for href, label in re.findall(r'<a href="([^"]+)"[^>]*>(.*?)</a>', index_html, re.S):
         m = LIST_PAGE_RE.match(_text(label))
@@ -80,25 +106,31 @@ def _grid(table_html):
         yield cells
 
 
-def parse_song_lists(page_html):
-    """[(title, artist)] from every table with 曲名 and アーティスト columns."""
+def parse_song_lists(page_html, page_name=''):
+    """[(title, artist, release)] from every table with 曲名 and アーティスト columns. release: the page's own
+    for a new-song list, else the one named by the section row above the song ('' when unknown)."""
     out = []
+    is_new = page_name.endswith('/新曲リスト')
+    page_release = release_key(page_name.split('/')[0]) if is_new else ''
     for table in re.findall(r'(?is)<table\b.*?</table>', page_html):
         ti = ai = None
+        release = page_release
         for cells in _grid(table):
             at = {text: c for c, (_, text) in sorted(cells.items())}    # last column of a colspan
             if '曲名' in at and 'アーティスト' in at:
                 ti, ai = at['曲名'], at['アーティスト']
                 continue
+            if not is_new and len(set(cells.values())) == 1:
+                release = release_key(cells[0][1])      # a section row: "GuitarFreaks & DrumMania V4"
             if ti is None or ti not in cells or ai not in cells or cells[ti] == cells[ai]:
-                continue        # before the header, or a section row ("2026/04/22配信")
+                continue        # before the header, or a section row
             title = cells[ti][1]
             # "HIGH and MIGHTY COLOR（版権）": the license note is not part of the name
             artist = re.sub(r'\s*[（(](?:版権|提供|移植)[^）)]*[）)]\s*$', '', cells[ai][1])
             # "(YOASOBI)": an in-game cover, credited to the original artist
             artist = re.sub(r'^[（(]([^（()）]+)[）)]$', r'\1', artist).strip()
             if title and re.search(r'[^\W_]', artist):
-                out.append((title, artist))
+                out.append((title, artist, release))
     return out
 
 
@@ -111,27 +143,28 @@ def fetch_rows(get=None, sleep=time.sleep, log=print, timeout=30):
         log(f'  bemaniwiki: page index: {e}')
         return None
     songs, ok, fails = {}, 0, 0
-    for game, url in pages:
+    for name, url in pages:
         sleep(DELAY)
         try:
-            found = parse_song_lists(get(url, timeout))
+            found = parse_song_lists(get(url, timeout), name)
         except Exception as e:  # noqa: BLE001
-            log(f'  bemaniwiki: {game}: {e}')
+            log(f'  bemaniwiki: {name}: {e}')
             fails += 1
             if fails >= MAX_FAILS:
                 break
             continue
         fails = 0
         ok += 1
-        for title, artist in found:
-            games = songs.setdefault((title, artist), [])
-            if game not in games:
-                games.append(game)
+        for title, artist, release in found:
+            row = songs.setdefault((title, artist), [title, artist, [], 0])
+            row[3] += 1
+            if release and release not in row[2]:
+                row[2].append(release)
     if not songs or ok < MIN_PAGES * len(pages):
         log(f'  bemaniwiki: only {ok} of {len(pages)} lists loaded, not used')
         return None
     log(f'  bemaniwiki: {len(songs)} title / artist pairs from {ok} lists')
-    return [[t, a, g] for (t, a), g in songs.items()]
+    return list(songs.values())
 
 
 def is_stale(cached, now):
@@ -155,28 +188,36 @@ def _title_forms(title):
 
 def loose_romaji(key):
     """One spelling for romanizations of the same reading: "kiseki wo" / "kisekio", "Jouro" / "Joro"."""
-    for a, b in (('ou', 'o'), ('ei', 'e'), ('tch', 'cch'), ('dzu', 'zu'), ('wo', 'o')):
+    for a, b in (('ou', 'o'), ('ei', 'e'), ('tch', 'cch'), ('dzu', 'zu'), ('wo', 'o'), ('jy', 'j'), ('mp', 'np'), ('mb', 'nb')):
         key = key.replace(a, b)
     return re.sub(r'(.)\1+', r'\1', key)
 
 
+NEAR, NEAR_LEAD = 0.75, 0.1      # how alike a near match is, and how far ahead of the next song
+
+
 class SongArtists:
-    """lookup(title, pack) -> artist or None. key: enrich.key_of; romaji: text -> romaji or None;
+    """fill(pack, titles) -> {title: artist}. key: enrich.key_of; romaji: text -> romaji or None;
     close: do two keys differ only by a typo?"""
 
     def __init__(self, rows, key, romaji, close):
         self.key, self.close = key, close
-        self.exact, self.roman = defaultdict(list), defaultdict(list)
-        for title, artist, games in rows:
-            row = (artist, frozenset(key(g) for g in games))
-            for f in _title_forms(title):
-                self._add(self.exact, key(f), row)
-                self._add(self.roman, loose_romaji(key(romaji(f) or f)), row)
+        self.rows = [(artist, frozenset(releases), n) for _, artist, releases, n in rows]
+        self.titles = [key(_title_forms(row[0])[-1]) for row in rows]
+        self.exact, self.roman = defaultdict(list), defaultdict(list)       # form -> [row number]
+        self.forms = []                                                     # row number -> loose romaji forms
+        for i, row in enumerate(rows):
+            forms = _title_forms(row[0])
+            for f in forms:
+                self._add(self.exact, key(f), i)
+            self.forms.append([k for k in dict.fromkeys(loose_romaji(key(romaji(f) or f)) for f in forms) if k])
+            for k in self.forms[-1]:
+                self._add(self.roman, k, i)
 
     @staticmethod
-    def _add(table, k, row):
-        if k and row not in table[k]:
-            table[k].append(row)
+    def _add(table, k, i):
+        if k and i not in table[k]:
+            table[k].append(i)
 
     def _artist_key(self, a):
         return self.key(_TEAM.sub('', a)) or self.key(a)
@@ -184,22 +225,60 @@ class SongArtists:
     def _same(self, a, b):
         return a == b or (min(len(a), len(b)) >= 3 and (a in b or b in a)) or self.close(a, b)
 
-    def _pick(self, rows, pack_key):
-        """The one artist these rows agree on. The pack's own game decides first; two different
-        songs with the same title give None."""
-        own = [r for r in rows if any(g.endswith(pack_key) for g in r[1])]
-        rows = sorted(own or rows, key=lambda r: -len(r[1]))
-        best = self._artist_key(rows[0][0])
-        return rows[0][0] if all(self._same(self._artist_key(a), best) for a, _ in rows[1:]) else None
-
-    def lookup(self, title, pack):
-        pack_key = self.key(pack)
-        for f in _title_forms(title):
-            k = self.key(f)
-            if self.exact.get(k):
-                return self._pick(self.exact[k], pack_key)
-        for f in _title_forms(title):
-            k = loose_romaji(self.key(f))
-            if len(k) >= 4 and self.roman.get(k):
-                return self._pick(self.roman[k], pack_key)
+    def _pick(self, found, release):
+        """The one artist these rows agree on, as most lists write it. Songs of the pack's own release
+        decide first; two different songs with the same title give None."""
+        own = [i for i in found if release in self.rows[i][1]]
+        found = sorted(own or found, key=lambda i: -self.rows[i][2])
+        artist, _, listings = self.rows[found[0]]
+        best = self._artist_key(artist)
+        other = [i for i in found if not self._same(self._artist_key(self.rows[i][0]), best)]
+        if not other:
+            return artist
+        # One title in one release is one song, so this is スピッツ / SPITZ: take the usual spelling.
+        if own and len({self.titles[i] for i in found}) == 1 and listings >= 2 * self.rows[other[0]][2]:
+            return artist
         return None
+
+    def _find(self, title, release):
+        """Rows with this title, by spelling, then by reading (a short reading only within the release)."""
+        forms = _title_forms(title)
+        for f in forms:
+            if self.exact.get(self.key(f)):
+                return self.exact[self.key(f)]
+        for f in forms:
+            k = loose_romaji(self.key(f))
+            found = self.roman.get(k) or []
+            own = [i for i in found if release in self.rows[i][1]]
+            if own or (len(k) >= 4 and found):
+                return own or found
+        return []
+
+    def _nearest(self, title, rows):
+        """The row numbers of the one song in `rows` spelled most like the title, or []."""
+        forms = [k for k in (loose_romaji(self.key(f)) for f in _title_forms(title)) if len(k) >= 5]
+        scored = defaultdict(list)
+        for i in rows:
+            score = max((SequenceMatcher(None, a, b, autojunk=False).ratio() for a in forms for b in self.forms[i]), default=0)
+            scored[self.forms[i][0] if self.forms[i] else i].append((score, i))
+        ranked = sorted(((max(v)[0], [i for _, i in v]) for v in scored.values()), reverse=True)
+        if not ranked or ranked[0][0] < NEAR or (len(ranked) > 1 and ranked[0][0] - ranked[1][0] < NEAR_LEAD):
+            return []
+        return ranked[0][1]
+
+    def fill(self, pack, titles):
+        """titles: every title of the pack, so songs that match by name are out of the way before the
+        rest are compared with what is left of the release."""
+        release = release_key(pack)
+        found = {t: self._find(t, release) for t in titles}
+        taken = {k for rows in found.values() for i in rows for k in self.forms[i]}
+        left = [i for i, r in enumerate(self.rows) if release and release in r[1] and not taken & set(self.forms[i])]
+        out = {}
+        for t, rows in found.items():
+            artist = self._pick(rows, release) if rows else None
+            if not rows:
+                near = self._nearest(t, left)
+                artist = self._pick(near, release) if near else None
+            if artist:
+                out[t] = artist
+        return out

@@ -217,9 +217,12 @@ source lists:
 4. iTunes, except for game songs
 
 With `--bemaniwiki`, the wiki's lists (about 55 pages, one per second) are read
-into `enrich-cache.json` at most once a month. Romanized titles are matched to
-the Japanese ones, better with `pykakasi` installed. A title with two different
-artists is left blank. If the wiki can't be read, the cached lists stay in use.
+into `enrich-cache.json` at most once a month. The wiki files each song under the
+release it first appeared in, as the packs do, so a pack is compared with that
+release's songs first. Romanized titles are matched to the Japanese ones (better
+with `pykakasi` installed), and a near spelling counts only within the release and
+only when one song is clearly closest. A title with two different artists is left
+blank. If the wiki can't be read, the cached lists stay in use.
 
 `rate.mjs --search-index <search-index.json>` spends up to half of each run on
 official songs that still have no artist, so their `#ARTIST` is read first.
