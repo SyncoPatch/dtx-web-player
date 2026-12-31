@@ -1059,7 +1059,16 @@
   .pvb-meta > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #pvb-title { font-size: var(--fs-sm); font-weight: var(--fw-semibold); }
   #pvb-sub { color: var(--text-2); }
-  .pvb-levels { display: flex; gap: 4px; }
+  .pvb-levels {
+    position: relative; /* main.js scrolls the picked pill into view */
+    display: flex;
+    gap: 4px;
+    max-width: 360px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .pvb-levels::-webkit-scrollbar { display: none; }
+  .pvb-levels > * { flex: none; }
   .pvb-levels:empty { display: none; }
   .pvb-act { flex: none; display: inline-flex; }
   /* A failed download shows only Retry here; its tooltip has the reason. */
@@ -1070,7 +1079,7 @@
   @media (max-width: 760px) {
     /* Levels take a second row, so the title keeps its space. */
     .preview-bar { flex-wrap: wrap; }
-    .preview-bar > .pvb-levels { order: 1; flex: 0 0 100%; }
+    .preview-bar > .pvb-levels { order: 1; flex: 0 0 100%; max-width: none; }
   }
   @media (max-width: 640px) {
     .preview-bar {

@@ -142,6 +142,9 @@ test('#preview-bar sits in .app (it needs --nav-w) and its cover is the play / p
   assert.match(HTML, /<button id="pvb-cover"/);
   for (const id of ['pvb-levels', 'pvb-act', 'pvb-close']) assert.ok(ID_SET.has(id), `#${id}`);
   assert.ok(!ID_SET.has('pvb-toggle'), 'no separate stop button');
+  // The card picks, the bar plays: no second play button on the Modern cards.
+  assert.doesNotMatch(read('js/ui/library-views.js'), /'art-play'/);
+  assert.doesNotMatch(read('css/screens/library.css'), /\.art-play\b/);
 });
 
 test('main.js wires the Arcade catalog monitor and the menu-skin CSS vars', () => {

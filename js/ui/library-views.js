@@ -104,7 +104,7 @@ const levelNum = (l) => (l == null ? -1 : normLevel(l));
 export function tieredCharts(song) {
   return (song?.dtxs || []).map((d, i) => ({ d, i, tier: diffTier(chartName(d), i) }));
 }
-export function hardestChart(song) {
+function hardestChart(song) {
   const list = song?.dtxs || [];
   let best = list[0] || null;
   for (const d of list) if (levelNum(d.level) > levelNum(best?.level)) best = d;
@@ -965,11 +965,11 @@ function previewEqOverlay() {
 
 // Makes a cover art box play / stop the preview on click, Enter or Space,
 // without triggering whatever the surrounding row or card does.
-function previewToggle(node, toggle) {
+function previewToggle(node, toggle, title = 'Play / stop preview') {
   node.classList.add('preview-cover');
   node.setAttribute('role', 'button');
   node.tabIndex = 0;
-  node.title = 'Play / stop preview';
+  node.title = title;
   node.setAttribute('aria-label', node.title);
   node.append(previewEqOverlay());
   node.addEventListener('click', (e) => {
@@ -997,7 +997,7 @@ function songPreviewCover(node, song, previewing, onPreview) {
 export function renderSongItem(song, aesthetic = 'modern', {
   pathChip = false, boxPathText = '', matchHint = null, selected = false, previewing = false,
   preferredTier = null, fmtSize, fmtLevel, songInfoText, onOpenChart, onSelectSong, onPreviewSong = null,
-  onMenu, onOpenBox, selectedChart = null, onPlaySelected = null, jacketUrl = null,
+  onMenu, onOpenBox, selectedChart = null, onPlaySelected = null, onPickChart = null, jacketUrl = null,
 } = {}) {
   const li = el('li');
   li.dataset.songId = song.id;
@@ -1106,26 +1106,17 @@ export function renderSongItem(song, aesthetic = 'modern', {
 
   // modern
   li.className = 'song-card' + (selected ? ' is-selected' : '') + (previewing ? ' is-previewing' : '');
-  // First click selects and previews; a click on a selected card (outside the
-  // cover, which only toggles the preview) goes to the player.
+  // The card picks, the now-previewing bar plays: the first click selects and
+  // previews, the cover plays / pauses, a level pill picks that difficulty. A click
+  // on a selected card is the shortcut into the player, at the picked difficulty.
   li.addEventListener('click', (ev) => {
     if (ev.target.closest('button, a, input, label, select, textarea')) return;
     if (window.getSelection?.().toString()) return;
-    const d = hardestChart(song);
-    if (li.classList.contains('is-selected') && d) onOpenChart?.(song, d);
+    if (li.classList.contains('is-selected') && song.dtxs?.length) onPlaySelected?.(song);
     else { onSelectSong?.(song); onPreviewSong?.(song, { toggle: false }); }
   });
   const art = artTile(song, 'art', { jacketUrl, jacket: true });
-  const hover = el('button', 'art-play');
-  hover.type = 'button';
-  const def = hardestChart(song);
-  hover.title = def ? `Play ${chartName(def)}` : 'Play';
-  hover.setAttribute('aria-label', hover.title);
-  hover.append(icon('play'));
-  hover.disabled = !def;
-  hover.addEventListener('click', (e) => { e.stopPropagation(); if (def) onOpenChart?.(song, def); });
-  if (onPreviewSong) previewToggle(art, () => { onSelectSong?.(song); onPreviewSong(song, { toggle: true }); });
-  art.append(hover);
+  if (onPreviewSong) previewToggle(art, () => { onSelectSong?.(song); onPreviewSong(song, { toggle: true }); }, 'Play / pause preview');
   const head = el('div', 'song-head');
   const title = el('span', 'song-title', song.title);
   title.title = song.title;
@@ -1147,13 +1138,15 @@ export function renderSongItem(song, aesthetic = 'modern', {
     const chip = el('button', 'modern-lv-chip');
     chip.type = 'button';
     chip.dataset.diff = tier;
-    const label = `Play ${name}${lvl ? ` ${lvl}` : ''}`;
+    chip.dataset.path = d.path;
+    chip.setAttribute('aria-pressed', 'false'); // main.js marks the picked one
+    const label = `Select ${name}${lvl ? ` ${lvl}` : ''}`;
     chip.title = label;
     chip.setAttribute('aria-label', label);
     const dot = el('span', 'modern-lv-dot');
     dot.setAttribute('aria-hidden', 'true');
     chip.append(dot, el('span', 'modern-lv-val', lvl || TIER_SHORT[tier]));
-    chip.addEventListener('click', (e) => { e.stopPropagation(); onOpenChart?.(song, d); });
+    chip.addEventListener('click', (e) => { e.stopPropagation(); onPickChart?.(song, d); });
     charts.append(chip);
   }
   li.append(infoEl, meta, charts);

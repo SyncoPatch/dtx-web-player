@@ -735,10 +735,6 @@
     height: 100%;
     object-fit: cover;
   }
-  [data-style="modern"] .song-grid[data-view="grid"] .art-play {
-    width: 42px;
-    height: 42px;
-  }
   [data-style="modern"] .song-grid[data-view="grid"] .song-card .path-chip,
   [data-style="modern"] .song-grid[data-view="grid"] .song-card > .cat-match-hint { grid-column: 1; }
   [data-style="modern"] .song-grid[data-view="grid"] .song-title {
@@ -847,6 +843,13 @@
   [data-mode="light"][data-style="modern"] .modern-lv-dot {
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--diff) 70%, #000);
   }
+  /* The picked difficulty: same pill on the selected card and in the bar. */
+  [data-style="modern"] .modern-lv-chip[aria-pressed="true"],
+  [data-mode="light"][data-style="modern"] .modern-lv-chip[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--diff) 38%, var(--surface-1));
+    border-color: var(--diff);
+    box-shadow: inset 0 0 0 1px var(--diff);
+  }
   @media (pointer: coarse) {
     [data-style="modern"] .modern-lv-chip { height: 32px; padding: 0 10px; font-size: 12.5px; }
   }
@@ -859,38 +862,6 @@
   [data-style="modern"] .song-grid[data-view="grid"] .box-card .art { width: 100%; margin-bottom: var(--sp-2); }
   [data-style="modern"] .song-grid[data-view="grid"] .box-card .song-meta ~ .song-meta { grid-column: 1; }
 
-  /* Hover play button over the artwork */
-  .art-play {
-    position: absolute;
-    right: 8px;
-    bottom: 8px;
-    z-index: 3;
-    display: grid;
-    place-items: center;
-    width: 44px;
-    height: 44px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: var(--accent-contrast);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
-    opacity: 0;
-    transform: translateY(6px) scale(0.92);
-    transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out);
-  }
-  [data-style="modern"] .song-grid[data-view="grid"] .art-mono-mark {
-    transition: opacity var(--dur-1) var(--ease-out);
-  }
-  @media (hover: hover) {
-    [data-style="modern"] .song-grid[data-view="grid"] .song-card:hover .art-mono-mark,
-    [data-style="modern"] .song-grid[data-view="grid"] .song-card:focus-within .art-mono-mark {
-      opacity: 0;
-    }
-  }
-  @media (hover: none) {
-    [data-style="modern"] .song-grid[data-view="grid"] .art-mono-mark {
-      opacity: 0;
-    }
-  }
   /* Modern: the picked song (another click on the card plays it). */
   [data-style="modern"] .song-card.is-selected {
     background: color-mix(in srgb, var(--accent) 9%, var(--surface-1));
@@ -947,8 +918,10 @@
   .is-previewing .art-preview-fx > .art-fx-play { display: none; }
   .is-previewing .art-preview-fx > .art-eq { display: flex; }
   .preview-cover:is(:hover, :focus-visible) .art-preview-fx { opacity: 1; }
-  /* Paused preview (Modern): the equalizer freezes. */
-  .preview-paused :is(.art-eq, .cat-eq) > i { animation-play-state: paused; }
+  /* Paused preview (Modern): ▶ on the library cover, a frozen equalizer in the catalog. */
+  .preview-paused .cat-eq > i { animation-play-state: paused; }
+  .preview-paused .is-previewing .art-preview-fx > .art-eq { display: none; }
+  .preview-paused .is-previewing .art-preview-fx > .art-fx-play { display: block; }
   /* Now-previewing bar cover: ▶ while paused / ended, ⏸ on hover while playing. */
   .pvb-cover:not(:disabled) .art-preview-fx { opacity: 1; }
   .pvb-cover .pvb-fx-pause { display: none; width: 18px; height: 18px; color: #fff; fill: #fff; }
@@ -965,19 +938,6 @@
   .song-grid[data-view="grid"] .song-card.is-previewing .art-mono-mark { opacity: 0; }
   .arcade-row.is-previewing .arc-row-thumb { position: relative; overflow: hidden; }
 
-  .art-play .icon { width: 20px; height: 20px; margin-left: 2px; }
-  .song-card:hover .art-play,
-  .song-card:focus-within .art-play,
-  .art-play:focus-visible {
-    opacity: 1;
-    transform: none;
-  }
-  @media (hover: none) {
-    .art-play { opacity: 0.92; transform: none; width: 38px; height: 38px; }
-  }
-  /* List rows are too small for two targets: the cover is the preview toggle
-     and charts open from the row's chips. */
-  .song-grid[data-view="list"] .art-play { display: none; }
   .song-grid[data-view="list"] .art-mono { font-size: 14px; }
 
   /* Modern list = Spotify tracklist */
